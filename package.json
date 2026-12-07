@@ -1,6 +1,6 @@
 {
   "name": "relay",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "description": "Relay - 个人 AI 助手",
   "main": "main.js",
   "author": "g0at",
@@ -41,6 +41,7 @@
     "test:scheduler-ui": "electron test/scheduler-page-smoke.cjs",
     "test:plugins": "electron test/plugins-page-smoke.cjs",
     "test:skill-draft-ui": "electron test/skill-draft-ui-smoke.cjs",
+    "test:skill-learning-ui": "electron test/skill-learning-completion-smoke.cjs",
     "test:plugins-polish": "electron test/plugins-polish-smoke.cjs",
     "test:responsive-layout": "electron test/responsive-layout-smoke.cjs",
     "test:agent-entry": "electron test/agent-entry-smoke.cjs",
@@ -106,10 +107,12 @@
     "build:sdk-process-tree": "node build/build-sdk-process-tree.cjs"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.299",
+    "@anthropic-ai/claude-agent-sdk": "0.3.326",
     "@anthropic-ai/sdk": "0.115.0",
     "@modelcontextprotocol/sdk": "1.30.0",
     "electron-updater": "^6.3.9",
+    "http-proxy-agent": "^7.0.2",
+    "https-proxy-agent": "^7.0.6",
     "js-yaml": "4.1.1",
     "node-pty": "1.1.0",
     "zod": "4.4.3"
@@ -193,8 +196,14 @@
       }
     ],
     "asarUnpack": [
+      "src/main/storage/**/*.js",
+      "src/main/projects/workspace-identity.js",
+      "src/main/projects/owned-directory-cleanup.js",
+      "src/main/app/history-page-index-worker.js",
+      "src/main/app/history-json-bytes.js",
       "src/main/app/history-search-worker.js",
       "src/main/app/history-search-core.js",
+      "src/main/app/history-record.js",
       "src/main/projects/legacy-output-recovery.js",
       "src/main/tasks/task-event-journal.js",
       "src/main/app/paths.js",
@@ -202,6 +211,7 @@
       "src/main/tasks/task-progress-store.js",
       "src/main/tasks/task-protocol.js",
       "renderer/activity-stream.js",
+      "renderer/subagent-identity.js",
       "renderer/browser-activity.js",
       "renderer/assistant-output.js",
       "renderer/task-continuity.js",
@@ -209,7 +219,9 @@
       "renderer/history-search-text.js",
       "renderer/vendor/marked.umd.js",
       "src/main/skills/skill-draft-worker.js",
+      "src/main/skills/skill-generation-workspace.js",
       "src/main/skills/skill-draft-service.js",
+      "src/main/skills/skill-learning-evidence.js",
       "src/main/sdk/sdk-native-events.js",
       "src/main/skills/skill-usage-worker.js",
       "**/node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/**",

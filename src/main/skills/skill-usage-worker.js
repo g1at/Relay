@@ -3,6 +3,7 @@
 const { parentPort, workerData } = require('worker_threads');
 const fs = require('fs');
 const path = require('path');
+const { StringDecoder } = require('node:string_decoder');
 
 const INDEX_VERSION = 2;
 const MEMORY_ROOT = workerData.memoryDir ? path.resolve(String(workerData.memoryDir)) : '';
@@ -138,46 +139,41 @@ function textBlocks(content) {
     .map((block) => block.text).join('\n');
 }
 
-function scanJsonlText(text, skillStats, memoryStats, context, integrity) {
-  for (const line of String(text || '').split('\n')) {
-    if (!line.trim()) continue;
-    let data;
-    try { data = JSON.parse(line); } catch (_) { integrity.parseErrors++; continue; }
-    const message = data && data.message;
-    const blocks = message && Array.isArray(message.content) ? message.content : null;
-    if (!blocks) continue;
-    const timestamp = typeof data.timestamp === 'string' ? data.timestamp : null;
-    for (const block of blocks) {
-      if (block && block.type === 'tool_use' && block.name === 'Skill') {
-        const skill = block.input && block.input.skill;
-        if (typeof skill === 'string' && skill) {
-          bumpSkillUse(skillStats, skill, timestamp);
-          if (!context.activeSkills.includes(skill)) context.activeSkills.push(skill);
-        }
-      }
-      if (block && block.type === 'tool_use' && block.name === 'Read') {
-        const file = memoryFileFromInput(block.input);
-        if (file) bumpMemoryRead(memoryStats, file, timestamp);
+function recordUsage(data, skillStats, memoryStats, context) {
+  const message = data && data.message;
+  const blocks = message && Array.isArray(message.content) ? message.content : null;
+  if (!blocks) return;
+  const timestamp = typeof data.timestamp === 'string' ? data.timestamp : null;
+  for (const block of blocks) {
+    if (block && block.type === 'tool_use' && block.name === 'Skill') {
+      const skill = block.input && block.input.skill;
+      if (typeof skill === 'string' && skill) {
+        bumpSkillUse(skillStats, skill, timestamp);
+        if (!context.activeSkills.includes(skill)) context.activeSkills.push(skill);
       }
     }
-
-    const role = message.role || data.type;
-    if (role !== 'user') continue;
-    const toolErrors = blocks.filter((block) => block && block.type === 'tool_result' && block.is_error);
-    if (toolErrors.length && context.activeSkills.length) {
-      for (let i = 0; i < toolErrors.length; i++) bumpSkillSignal(skillStats, context.activeSkills, 'toolErrorCount', timestamp);
+    if (block && block.type === 'tool_use' && block.name === 'Read') {
+      const file = memoryFileFromInput(block.input);
+      if (file) bumpMemoryRead(memoryStats, file, timestamp);
     }
-    const userText = normalizeUserText(textBlocks(blocks));
-    if (!userText) continue; // tool_result 不是新一轮用户反馈
-    if (context.activeSkills.length) {
-      bumpSkillSignal(skillStats, context.activeSkills, 'feedbackOpportunities', timestamp);
-      if (CORRECTION_RE.test(userText)) bumpSkillSignal(skillStats, context.activeSkills, 'correctionCount', timestamp);
-      if (textSimilarity(userText, context.lastUserText) >= 0.72) bumpSkillSignal(skillStats, context.activeSkills, 'retryCount', timestamp);
-      if (POSITIVE_RE.test(userText)) bumpSkillSignal(skillStats, context.activeSkills, 'positiveCount', timestamp);
-    }
-    context.activeSkills = [];
-    context.lastUserText = userText;
   }
+
+  const role = message.role || data.type;
+  if (role !== 'user') return;
+  const toolErrors = blocks.filter((block) => block && block.type === 'tool_result' && block.is_error);
+  if (toolErrors.length && context.activeSkills.length) {
+    for (let i = 0; i < toolErrors.length; i++) bumpSkillSignal(skillStats, context.activeSkills, 'toolErrorCount', timestamp);
+  }
+  const userText = normalizeUserText(textBlocks(blocks));
+  if (!userText) return; // tool_result 不是新一轮用户反馈
+  if (context.activeSkills.length) {
+    bumpSkillSignal(skillStats, context.activeSkills, 'feedbackOpportunities', timestamp);
+    if (CORRECTION_RE.test(userText)) bumpSkillSignal(skillStats, context.activeSkills, 'correctionCount', timestamp);
+    if (textSimilarity(userText, context.lastUserText) >= 0.72) bumpSkillSignal(skillStats, context.activeSkills, 'retryCount', timestamp);
+    if (POSITIVE_RE.test(userText)) bumpSkillSignal(skillStats, context.activeSkills, 'positiveCount', timestamp);
+  }
+  context.activeSkills = [];
+  context.lastUserText = userText;
 }
 
 async function collectJsonlFiles(root, integrity) {
@@ -197,42 +193,58 @@ async function collectJsonlFiles(root, integrity) {
   return files;
 }
 
-async function readRange(file, start, end) {
-  const length = Math.max(0, end - start);
-  if (!length) return Buffer.alloc(0);
-  const handle = await fs.promises.open(file, 'r');
-  try {
-    const buffer = Buffer.allocUnsafe(length);
-    let read = 0;
-    while (read < length) {
-      const result = await handle.read(buffer, read, length - read, start + read);
-      if (!result.bytesRead) break;
-      read += result.bytesRead;
-    }
-    return read === length ? buffer : buffer.subarray(0, read);
-  } finally {
-    await handle.close();
-  }
-}
-
-function parseCompleteBuffer(buffer, skillStats, memoryStats, context, integrity) {
-  if (!buffer.length) return 0;
-  const lastNewline = buffer.lastIndexOf(0x0a);
-  let consumed = lastNewline >= 0 ? lastNewline + 1 : 0;
-
-  if (consumed > 0) scanJsonlText(buffer.subarray(0, consumed).toString('utf8'), skillStats, memoryStats, context, integrity);
-
-  // Claude 的 JSONL 通常以换行结束。若最后一行已经是完整 JSON，也立即纳入；
-  // 若仍在写入则保留 offset，下一次从这行开头继续读取。
-  if (consumed < buffer.length) {
-    const tail = buffer.subarray(consumed).toString('utf8');
+// Read only the snapshotted byte range. Keep the tail of one unfinished record
+// between reads, including any incomplete UTF-8 sequence. Checkpoints use the
+// original byte positions even when the input contains invalid UTF-8. This
+// dedicated worker can read synchronously without blocking the UI or main loop.
+function scanRange(file, start, end, buffer, skillStats, memoryStats, context) {
+  let position = start, offset = start, parseErrors = 0;
+  const pending = [];
+  const decoder = new StringDecoder('utf8');
+  if (position < end) {
+    const handle = fs.openSync(file, 'r');
     try {
-      JSON.parse(tail);
-      scanJsonlText(tail, skillStats, memoryStats, context, integrity);
-      consumed = buffer.length;
-    } catch (_) {}
+      while (position < end) {
+        const length = Math.min(buffer.length, end - position);
+        const bytesRead = fs.readSync(handle, buffer, 0, length, position);
+        if (!bytesRead) break;
+        const chunk = buffer.subarray(0, bytesRead);
+        const lastNewline = chunk.lastIndexOf(0x0a);
+        if (lastNewline >= 0) {
+          const complete = decoder.write(chunk.subarray(0, lastNewline + 1));
+          const lines = complete.split('\n');
+          if (pending.length) {
+            pending.push(lines[0]);
+            lines[0] = pending.join('');
+            pending.length = 0;
+          }
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            let data;
+            try { data = JSON.parse(line); } catch (_) { parseErrors++; continue; }
+            recordUsage(data, skillStats, memoryStats, context);
+          }
+          offset = position + lastNewline + 1;
+        }
+        if (lastNewline + 1 < bytesRead) pending.push(decoder.write(chunk.subarray(lastNewline + 1)));
+        position += bytesRead;
+      }
+    } finally {
+      fs.closeSync(handle);
+    }
   }
-  return consumed;
+  // A valid final record need not end in a newline. Leave an incomplete tail
+  // uncommitted so a later scan can pick it up once the writer finishes.
+  if (offset < position) {
+    pending.push(decoder.end());
+    let data;
+    try { data = JSON.parse(pending.join('')); } catch (_) { /* still being written */ }
+    if (data !== undefined) {
+      recordUsage(data, skillStats, memoryStats, context);
+      offset = position;
+    }
+  }
+  return { scanned: position - start, offset, parseErrors };
 }
 
 async function scan() {
@@ -247,6 +259,7 @@ async function scan() {
   let changed = previous.version !== INDEX_VERSION;
   let scannedFiles = 0;
   let scannedBytes = 0;
+  const readBuffer = Buffer.allocUnsafe(64 * 1024);
 
   for (const file of targets) {
     const relative = path.relative(projectsRoot, file);
@@ -278,24 +291,24 @@ async function scan() {
           activeSkills: Array.isArray(old.context.activeSkills) ? [...old.context.activeSkills] : [],
         }
       : { lastUserText: '', activeSkills: [] };
-    let buffer;
-    try { buffer = await readRange(file, start, stat.size); } catch (_) { integrity.fileErrors++; continue; }
-    scannedBytes += buffer.length;
-    const errorsBefore = integrity.parseErrors;
-    const consumed = parseCompleteBuffer(buffer, skillStats, memoryStats, context, integrity);
-    let stable = buffer.length === stat.size - start;
+    let range;
+    try { range = scanRange(file, start, stat.size, readBuffer, skillStats, memoryStats, context); }
+    catch (_) { integrity.fileErrors++; continue; }
+    scannedBytes += range.scanned;
+    integrity.parseErrors += range.parseErrors;
+    let stable = range.scanned === stat.size - start;
     try {
       const after = await fs.promises.stat(file);
       stable = stable && after.size === stat.size && after.mtimeMs === stat.mtimeMs;
     } catch (_) { stable = false; }
     if (!stable) integrity.fileErrors++;
-    const complete = stable && consumed === buffer.length && integrity.parseErrors === errorsBefore;
+    const complete = stable && range.offset === stat.size && range.parseErrors === 0;
     if (!complete) integrity.incompleteFiles++;
     nextFiles[relative] = {
       complete,
       size: stat.size,
       mtimeMs: stat.mtimeMs,
-      offset: start + consumed,
+      offset: range.offset,
       skills: statsMapToArray(skillStats),
       memories: memoryMapToArray(memoryStats),
       context,

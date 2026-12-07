@@ -75,15 +75,15 @@ test('UserPromptSubmit refreshes file context on resumed and repeated live turns
 test('completion uses Markdown links including references and Chinese parenthesized paths, excluding code and URLs', () => {
   const message = `${answer}\n\n[引用][result]\n\n[result]: <C:/outside/源 文件.md>\n\n` +
     '`[sample](C:/outside/sample.md)`\n\n```md\n[code](C:/outside/code.md)\n```\n\n[web](https://example.test/file.md)';
-  assert.deepEqual(outsideLinks(message, cwd, scratchDir), [output, 'C:/outside/源 文件.md']);
-  assert.deepEqual(outsideLinks('[报告](<D:/Cybersecurity/SRC/report.md>)\n[scratch](<C:/Relay Data/conversation-scratch/session/input.txt>)', cwd, scratchDir), []);
+  assert.deepEqual(outsideLinks(message, cwd), [output, 'C:/outside/源 文件.md']);
+  assert.deepEqual(outsideLinks('[报告](<D:/Cybersecurity/SRC/report.md>)\n[scratch](<C:/Relay Data/conversation-scratch/session/input.txt>)', cwd), ['C:/Relay Data/conversation-scratch/session/input.txt']);
 });
 
 test('Windows and WSL drive paths resolve to the same selected project without sibling-prefix leaks', () => {
   const message = '[a](<d:/CYBERSECURITY/src/报告.md>) [b](/mnt/d/Cybersecurity/SRC/a.md) [c](./报告.md)';
-  assert.deepEqual(outsideLinks(message, cwd, scratchDir), []);
-  assert.deepEqual(outsideLinks(message, '/mnt/d/Cybersecurity/SRC', '/mnt/c/Relay Data/conversation-scratch/session'), []);
-  assert.deepEqual(outsideLinks('[sibling](D:/Cybersecurity/SRC-old/a.md) [parent](../outside.md)', cwd, scratchDir), ['D:/Cybersecurity/SRC-old/a.md', '../outside.md']);
+  assert.deepEqual(outsideLinks(message, cwd), []);
+  assert.deepEqual(outsideLinks(message, '/mnt/d/Cybersecurity/SRC'), []);
+  assert.deepEqual(outsideLinks('[sibling](D:/Cybersecurity/SRC-old/a.md) [parent](../outside.md)', cwd), ['D:/Cybersecurity/SRC-old/a.md', '../outside.md']);
 });
 
 test('completion review blocks once per prompt and preserves explicit user and source exemptions in feedback', async () => {
@@ -146,8 +146,8 @@ test('prepared WSL location remains authoritative even after a tool reports a di
 });
 
 test('completion review is bounded and does nothing for a response without local deliverable links', async () => {
-  assert.equal(outsideLinks(Array.from({ length: 20 }, (_, i) => `[file](/outside/${i}.md)`).join('\n'), '/project', '/scratch').length, 8);
-  assert.deepEqual(outsideLinks('x'.repeat(256 * 1024 + 1) + answer, cwd, scratchDir), []);
+  assert.equal(outsideLinks(Array.from({ length: 20 }, (_, i) => `[file](/outside/${i}.md)`).join('\n'), '/project').length, 8);
+  assert.deepEqual(outsideLinks('x'.repeat(256 * 1024 + 1) + answer, cwd), []);
   const policy = createTaskFilePolicy({ cwd, scratchDir });
   assert.deepEqual(await policy.stop({ last_assistant_message: 'Done.' }), {});
   assert.deepEqual(await policy.stop({ last_assistant_message: '[file](D:/Cybersecurity/SRC/file.md)' }), {});

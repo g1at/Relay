@@ -53,6 +53,7 @@ test('video title uses the submitted conversation while another image conversati
       history: { load: async id => { assert.equal(id, target.id); return copy(target); }, save: async value => { saved = copy(value); } } } },
     refreshHistoryList: async () => {},
   };
+  context.window.RelayHistoryWrites = require('../renderer/history-writes')(context.window.api.history);
   vm.runInNewContext(section(renderer, 'async function maybeTitleCreateConv(', '// 收集"当前对话里所有结果图"'), context);
   await context.maybeTitleCreateConv('缓慢旋转', target);
   assert.equal(titleInput, '用户想生成的视频:缓慢旋转'); assert.equal(saved.id, target.id);
@@ -85,10 +86,26 @@ test('renderer completion retains service media type and provider route in histo
     window: { api: { history: { load: async () => copy(conversation), save: async value => { saved = copy(value); } } } },
     currentCreateConv: null, activeView: 'chat', cvSyncGenerateBtn() {}, refreshHistoryList() {},
   };
+  context.window.RelayHistoryWrites = require('../renderer/history-writes')(context.window.api.history);
   vm.runInNewContext(section(renderer, 'async function cvFinishTurn(', '// 给创作会话生成简短标题'), context);
   await context.cvFinishTurn('creation', 0, 'prompt', { ok: false, error: 'Invalid request', mediaKind: 'video', taskId: 'task-video' }, null);
   assert.equal(saved.turns[0].mediaKind, 'video'); assert.equal(saved.turns[0].model, conversation.turns[0].model);
   assert.equal(saved.turns[0].error, 'Invalid request'); assert.equal(saved.turns[0].mediaTaskId, 'task-video');
+});
+
+test('a legacy media turn without run or timestamp uses its loaded revision before patching its result', async () => {
+  const conversation = { id: 'creation', historyRevision: 'prior-turns', historyTailRevision: 'latest-turn',
+    turns: [{ prompt: 'historical media prompt', model: 'original-model' }] };
+  let delta;
+  const history = { supportsDelta: true, load: async () => copy(conversation),
+    save: () => assert.fail('must not overwrite a legacy conversation snapshot'),
+    saveDelta: async value => { delta = copy(value); return { id: 'creation' }; } };
+  const context = { window: { api: { history }, RelayHistoryWrites: require('../renderer/history-writes')(history) },
+    currentCreateConv: null, activeView: 'chat', cvSyncGenerateBtn() {}, refreshHistoryList() {} };
+  vm.runInNewContext(section(renderer, 'async function cvFinishTurn(', '// 给创作会话生成简短标题'), context);
+  await context.cvFinishTurn('creation', 0, 'prompt', { ok: true, paths: ['one.png'] }, null);
+  assert.equal(delta.knownRevision, 'prior-turns'); assert.equal(delta.knownTailRevision, 'latest-turn');
+  assert.deepEqual(delta.turns, [{ index: 0, fields: { resultPaths: ['one.png'] }, unset: ['error'] }]);
 });
 
 function mediaHistory(t, record) {

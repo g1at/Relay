@@ -1,9 +1,9 @@
 'use strict';
 
-const { isNotificationOnlyResult } = require('./live-turn-router');
+const { isNotificationOnlyResult, isAgentTool, toolUses } = require('./live-turn-router');
 
 // Claude Agent SDK 的 task_* 事件同时覆盖后台 Bash、子 Agent 与工作流。
-// Relay 只需要为会继续产出最终回复的 Agent/工作流保持当前 turn；后台命令不应阻塞收尾。
+// Agent/工作流有独立的续做事件；交互轮次的 Bash 与 Monitor 由 LiveOwnedCommandTracker 处理。
 const AGENT_TASK_TYPE = /^(?:(?:local|remote)_)?(?:agent|workflow)$/i;
 
 function isAgentTask(task) {
@@ -28,18 +28,20 @@ function toolResultText(block) {
     .join('');
 }
 
-function asyncAgentLaunches(event) {
+function asyncAgentLaunches(event, mayLaunch) {
   if (!event || event.type !== 'user' || !event.message || !Array.isArray(event.message.content)) return [];
   const results = event.message.content.filter((item) => item && item.type === 'tool_result' && item.tool_use_id);
   if (!results.length) return [];
   const structured = event.tool_use_result || event.toolUseResult || {};
   return results
     .filter((result) => {
+      if (result.is_error || !mayLaunch(result.tool_use_id)) return false;
       const structuredAsync = results.length === 1
         && (structured.isAsync === true
           || structured.status === 'async_launched'
           || structured.status === 'remote_launched');
-      return structuredAsync || /Async agent launched successfully/i.test(toolResultText(result));
+      return structuredAsync || (!(results.length === 1 && structured.status)
+        && /^\s*Async agent launched successfully\b/i.test(toolResultText(result)));
     })
     .map((result) => ({
       toolUseId: result.tool_use_id,
@@ -60,12 +62,14 @@ function taskStatusIsRunning(status) {
 class TaskRunIndex {
   constructor() {
     this.latest = new Map();
+    this.ended = new Set();
     this.tools = new Map();
     this.retiredTools = new Set();
   }
 
   reset() {
     this.latest.clear();
+    this.ended.clear();
     this.tools.clear();
     this.retiredTools.clear();
   }
@@ -79,6 +83,7 @@ class TaskRunIndex {
     if (!taskId || typeof runId !== 'string' || !runId) return 'legacy';
     if (this.isStale(taskId, runId)) return 'stale';
     const latest = this.latest.get(taskId);
+    if (latest !== runId) this.ended.delete(taskId);
     this.latest.set(taskId, runId);
     return latest && runId > latest ? 'new' : 'current';
   }
@@ -87,6 +92,14 @@ class TaskRunIndex {
     if (!taskId || !toolUseId) return;
     this.tools.set(toolUseId, taskId);
     this.retiredTools.delete(toolUseId);
+  }
+
+  finishRun(taskId, runId) {
+    if (taskId && runId && this.latest.get(taskId) === runId) this.ended.add(taskId);
+  }
+
+  hasEnded(taskId, runId) {
+    return !!runId && this.latest.get(taskId) === runId && this.ended.has(taskId);
   }
 
   forgetTask(taskId) {
@@ -108,9 +121,8 @@ function userTaskNotification(event) {
   return { taskId, toolUseId, status, runId: event.origin && event.origin.runId };
 }
 
-// 与 Agent gate 分开保存 SDK 报告的“所有后台任务”。非 Agent 不阻塞最终 result，
-// 但若 result 到达时它仍存活，常驻 query 必须回收，否则它稍后的完成通知会自动开启一轮
-// assistant continuation，并可能串进下一条用户消息。
+// SDK 的后台任务清单供进程清理、状态查询和控制使用。任务从该清单移除时，
+// 命令的完成通知仍可能在队列里，交互会话另行跟踪这些通知所属的轮次。
 class LiveBackgroundTaskTracker {
   constructor() {
     this.tasks = new Map();
@@ -146,6 +158,7 @@ class LiveBackgroundTaskTracker {
 
   setTask(task) {
     if (!task || !task.task_id || !this.acceptRun(task.task_id, task.run_id)) return;
+    if (this.runs.hasEnded(task.task_id, task.run_id)) return;
     if (!task.run_id && this.runs.retiredTools.has(task.tool_use_id)) return;
     if (isAmbientTask(task)) {
       this.clearTask(task.task_id);
@@ -168,6 +181,7 @@ class LiveBackgroundTaskTracker {
 
   deleteTask(taskId, runId) {
     if (!this.acceptRun(taskId, runId)) return;
+    this.runs.finishRun(taskId, runId);
     this.clearTask(taskId);
   }
 
@@ -199,7 +213,7 @@ class LiveBackgroundTaskTracker {
     if (event.type === 'system' && event.subtype === 'task_notification') {
       if (!event.run_id && this.runs.retiredTools.has(event.tool_use_id)) return;
       const taskId = event.task_id || this.toolToTask.get(event.tool_use_id);
-      if (isAmbientTask(event) || !taskStatusIsRunning(event.status)) this.deleteTask(taskId, event.run_id);
+      if (!taskStatusIsRunning(event.status)) this.deleteTask(taskId, event.run_id);
       else this.setTask({ ...event, task_id: taskId });
       return;
     }
@@ -207,6 +221,10 @@ class LiveBackgroundTaskTracker {
       if (!event.run_id && this.runs.retiredTools.has(event.tool_use_id)) return;
       const previous = this.tasks.get(event.task_id);
       if (!this.acceptRun(event.task_id, event.run_id)) return;
+      if (event.patch?.status && !taskStatusIsRunning(event.patch.status)) {
+        this.deleteTask(event.task_id, event.run_id);
+        return;
+      }
       const agentProgress = event.subtype === 'task_progress' && isAgentTask(event) && !isAmbientTask(event);
       if (!previous && !agentProgress) return;
       // New-run updates can precede task_started. Keep task classification but
@@ -240,7 +258,11 @@ class LiveBackgroundTaskTracker {
     if (!results.length) return;
     const structured = event.tool_use_result || event.toolUseResult || {};
     const backgroundTaskId = structured.backgroundTaskId || structured.background_task_id || null;
-    const asyncToolUseIds = new Set(asyncAgentLaunches(event).map((launch) => launch.toolUseId));
+    const launches = asyncAgentLaunches(event, id => {
+      const task = this.tasks.get(this.toolToTask.get(id));
+      return !task?.task_type || isAgentTask(task);
+    });
+    const asyncToolUseIds = new Set(launches.map(launch => launch.toolUseId));
 
     for (const result of results) {
       if (this.runs.retiredTools.has(result.tool_use_id)) continue;
@@ -254,7 +276,9 @@ class LiveBackgroundTaskTracker {
           task_type: (this.tasks.get(backgroundTaskId) || {}).task_type || 'shell',
         });
       } else if (!asyncToolUseIds.has(result.tool_use_id)) {
-        this.deleteTask(mappedTaskId);
+        const runId = results.length === 1 && structured.status === 'completed'
+          ? this.runs.latest.get(mappedTaskId) : undefined;
+        this.deleteTask(mappedTaskId, runId);
       }
     }
   }
@@ -264,6 +288,7 @@ class LiveAsyncAgentTracker {
   constructor() {
     this.pending = new Set();
     this.taskToTracking = new Map();
+    this.toolKinds = new Map();
     this.runs = new TaskRunIndex();
   }
 
@@ -274,6 +299,7 @@ class LiveAsyncAgentTracker {
   reset() {
     this.pending.clear();
     this.taskToTracking.clear();
+    this.toolKinds.clear();
     this.runs.reset();
   }
 
@@ -323,6 +349,7 @@ class LiveAsyncAgentTracker {
 
   launch({ taskId, toolUseId, runId } = {}) {
     if (!this.acceptRun(taskId, runId)) return null;
+    if (this.runs.hasEnded(taskId, runId)) return null;
     if (toolUseId && this.runs.retiredTools.has(toolUseId) && !runId) return null;
     const mappedId = taskId ? this.taskToTracking.get(taskId) : null;
     const trackingId = toolUseId || mappedId || (taskId ? 'task:' + taskId : null);
@@ -350,6 +377,7 @@ class LiveAsyncAgentTracker {
       toolUseId || null,
       taskId ? 'task:' + taskId : null,
     ].filter(Boolean));
+    if (status !== 'ambient') this.runs.finishRun(taskId, runId);
     let changed = this.size !== previousSize;
     for (const id of candidates) changed = this.pending.delete(id) || changed;
     if (taskId) {
@@ -367,6 +395,7 @@ class LiveAsyncAgentTracker {
 
   ingest(event) {
     if (!event) return [];
+    for (const block of toolUses(event)) this.toolKinds.set(block.id, isAgentTool(block.name));
 
     if (event.type === 'system' && event.subtype === 'background_tasks_changed') {
       return [this.snapshot(event.tasks)];
@@ -426,8 +455,23 @@ class LiveAsyncAgentTracker {
       return transition ? [transition] : [];
     }
 
+    const results = event.type === 'user' && event.message?.content;
+    const structured = event.tool_use_result || event.toolUseResult;
+    if (Array.isArray(results) && structured?.status === 'completed') {
+      const receipts = results.filter(block => block?.type === 'tool_result');
+      const toolUseId = receipts.length === 1 && !receipts[0].is_error && receipts[0].tool_use_id;
+      const taskId = toolUseId && this.runs.tools.get(toolUseId);
+      if (taskId) {
+        // Foreground Agent output is the parent's inline completion receipt.
+        const transition = this.finish({ taskId, toolUseId, runId: this.runs.latest.get(taskId), status: 'completed' });
+        return transition ? [transition] : [];
+      }
+    }
     const launched = [];
-    for (const launch of asyncAgentLaunches(event)) {
+    for (const launch of asyncAgentLaunches(event, id => this.toolKinds.get(id) !== false)) {
+      // Tool receipts have no task generation. After an identified run ended,
+      // only a newer native start/progress/snapshot can establish its resume.
+      if (this.runs.ended.has(launch.taskId)) continue;
       const transition = this.launch(launch);
       if (transition) launched.push(transition);
     }
@@ -435,7 +479,7 @@ class LiveAsyncAgentTracker {
   }
 }
 
-function liveResultDisposition(event, tracker) {
+function liveResultDisposition(event, tracker, pendingAgentResult = false) {
   if (!event || event.type !== 'result') return null;
   // SDK interrupt can return subtype=success with an explicit aborted reason.
   // It terminates the current turn even when queued input or Agents remain.
@@ -447,12 +491,13 @@ function liveResultDisposition(event, tracker) {
   // shared model call's final result, even after the last Agent has finished.
   if (isNotificationOnlyResult(event)) return 'wait';
   if (Number(event.queued_turn_count || 0) > 0) return 'wait';
-  return tracker && tracker.size > 0 ? 'wait' : 'finish';
+  return tracker?.size || pendingAgentResult ? 'wait' : 'finish';
 }
 
 module.exports = {
   LiveBackgroundTaskTracker,
   LiveAsyncAgentTracker,
+  userTaskNotification,
   isAmbientTask,
   isAgentTask,
   liveResultDisposition,

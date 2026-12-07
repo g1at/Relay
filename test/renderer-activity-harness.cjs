@@ -58,8 +58,8 @@ function harness(mode = 'plain', { mounted = false } = {}) {
   vm.createContext(context);
   vm.runInContext(activitySource, context, { filename: 'activity-stream.js' });
   for (const name of [
-    'newActivityState', 'activityStateForTurn', 'activityOutputItems', 'outputStateForRun',
-    'syncRunOutputActivity', 'scheduleRunOutputActivity', 'activityEventNeedsRender',
+    'turnHasNotices', 'newActivityState', 'activityStateForTurn', 'boundedChildOutput', 'activityOutputItems', 'outputStateForRun',
+    'syncActivityDelta', 'syncRunOutputActivity', 'scheduleRunOutputActivity', 'activityEventNeedsRender',
     'hasSupplementTimeline', 'showRunError',
     'permissionDenialMessage', 'savedAssistantDisplay', 'activityEventsForClaudeEvent',
     'handleClaudeEvent', 'isFirstLogicalTask', 'taskSource', 'taskTurnLocation', 'finishRunUnsafe',

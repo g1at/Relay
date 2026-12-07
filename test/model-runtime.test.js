@@ -181,9 +181,9 @@ test('effort success after navigation never writes the old conversation snapshot
   assert.equal(h.context.currentConv.effort, undefined); assert.equal(h.context.currentEffort, 'low');
 });
 
-function backend() {
+function backend(initial = {}) {
   const calls = [], routes = tiers.map(t => route(t.value));
-  let record = { id: 'history-a', model: 'haiku', sessionId: 'session-a', updatedAt: '2026-09-28T07:00:00.000Z', turns: [] };
+  let record = { id: 'history-a', model: 'haiku', sessionId: 'session-a', updatedAt: '2026-09-28T07:00:00.000Z', turns: [], ...initial };
   const sess = { convId: 'history-a', busy: false, dead: false,
     launchSpec: { model: routes[0].modelId, routeTier: 'haiku', providerId: 'fixture', providerRevision: 1, effort: null },
     child: { supportedModels: async () => [clone(sdkAlias)], setModel: async value => calls.push(['model', value]), applyFlagSettings: async value => calls.push(['effort', clone(value)]) },
@@ -193,24 +193,27 @@ function backend() {
     Map, Set, JSON, Number, String, Array, Promise,
     console: { warn() {} }, RELAY_MODEL_TIERS: new Set(['haiku', 'sonnet', 'opus']), SDK_EFFORT_LEVELS: new Set(['low', 'medium', 'high', 'xhigh', 'max']),
     liveSessions: new Map([[sess.convId, sess]]), liveTombstones: new Map([[sess.convId, { sessionId: 'old-session' }]]), supportedModelsCache: new Map(),
+    loadConversation: () => clone(record), persistConversationRecord: value => { record = clone(value); },
+    ...require('../src/main/sdk/sdk-tool-compatibility'),
     withLiveControlTimeout: promise => promise, relayGitBashPath: () => '', readAppSettings: () => ({}),
     providerStore: {
       getRoutingView: () => ({ chatRoutes: routes, defaultModel: 'haiku' }),
-      getChatRuntime: tier => { const found = routes.find(r => r.tier === tier && r.configured && r.available); return found ? { id: found.providerId, revision: found.providerRevision, modelId: found.modelId, env: {} } : null; },
+      getChatRuntime: tier => { const found = routes.find(r => r.tier === tier && r.configured && r.available); return found ? { id: found.providerId, revision: found.providerRevision, tier, modelId: found.modelId, selectableModelIds: routes.filter(r => r.providerId === found.providerId).map(r => r.modelId), env: { ANTHROPIC_BASE_URL: found.baseUrl } } : null; },
     },
-    killLiveSession: async (value, reason) => { calls.push(['kill', reason]); value.dead = true; context.liveSessions.delete(value.convId); },
+    killLiveSession: async (value, reason) => { calls.push(['kill', reason]); value.dead = true; context.liveSessions.delete(value.convId); return { stopConfirmed: true }; },
     ipcMain: { handle(name, fn) { assert.equal(name, 'claude:setRuntime'); handler = fn; } },
     runtimeMetadataWriter: require('../src/main/app/conversation-mutations').createRuntimeMetadataWriter({
       load: () => clone(record), persist: value => { record = clone(value); },
     }),
   };
   vm.createContext(context);
-  for (const name of ['relayModelTier', 'activeRelayProviderRuntime', 'publicModelInfo', 'readSupportedModels', 'sessionFingerprint']) vm.runInContext(declaration(main, name), context);
+  for (const name of ['relayModelTier', 'activeRelayProviderRuntime', 'storedModelSwitchContinuity', 'publicModelInfo', 'readSupportedModels', 'sessionFingerprint']) vm.runInContext(declaration(main, name), context);
   const start = main.indexOf("ipcMain.handle('claude:setRuntime'");
   const end = main.indexOf('\nasync function waitForLiveTurnIdle(', start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(main.slice(start, end), context);
   return { context, sess, calls, routes, get record() { return clone(record); },
+    appendTurn: turn => record.turns.push(turn),
     run: options => handler(null, { convId: sess.convId, model: 'opus', ...options }) };
 }
 
@@ -218,6 +221,191 @@ test('real main handler switches a restored same-provider custom model absent fr
   const h = backend(); const result = await h.run();
   assert.equal(result.ok, true); assert.equal(result.applied, true);
   assert.deepEqual(h.calls, [['model', remote.value]]); assert.equal(h.sess.launchSpec.model, remote.value);
+});
+
+const mify = 'https://api.llm.mioffice.cn/anthropic';
+const kimi = 'moonshot/kimi-k3.1-pro[1m]';
+const mimo = 'xiaomi/mimo-v2.6-pro[1m]';
+function mifyHistory(environment = 'native', extra = {}) {
+  const h = backend({ sessionProviderId: 'fixture', sessionProviderRevision: 1, sessionRouteTier: 'haiku',
+    sessionModel: 'haiku', sessionAgentEnvironment: environment, sdkRuntimeFingerprint: 'policy',
+    turns: [{ runId: 'r1', activity: [{ toolUseId: 'read-1', result: 'receipt' }] }], ...extra });
+  Object.assign(h.routes[0], { baseUrl: mify, modelId: kimi });
+  Object.assign(h.routes[1], { baseUrl: mify, modelId: mimo });
+  h.context.readAppSettings = () => ({ agentEnvironment: environment });
+  Object.assign(h.sess, { sessionId: 'session-a', nativeContextReady: true });
+  Object.assign(h.sess.launchSpec, { model: kimi, agentEnvironment: environment });
+  return h;
+}
+
+test('Mify switches use the same native history and tool receipts in the renderer and next launch', async t => {
+  for (const environment of ['native', 'wsl']) await t.test(environment, async () => {
+    const h = mifyHistory(environment), front = ui(), before = h.record.turns;
+    Object.assign(front.conv, h.record);
+    front.context.agentEnvironment = environment;
+    vm.runInContext(declaration(renderer, 'conversationSessionMatchesRoute'), front.context);
+    front.context.window.api.setClaudeRuntime = (_id, model, effort) => h.run({ model, effort });
+    await front.context.selectModelTier(tiers[1]);
+    assert.deepEqual(h.calls, [['model', mimo], ['kill', '切换模型工具定义格式']]);
+    assert.equal(front.context.currentSessionId, 'session-a');
+    assert.equal(front.conv.sessionModel, 'opus');
+    assert.equal(front.context.conversationSessionMatchesRoute(front.conv, h.routes[1], 'opus'), true);
+    assert.equal(front.conv.carryContextOnNextTurn, undefined);
+
+    Object.assign(h.context, { assertConversationAvailable() {},
+      conversationRuntimeContract: () => ({ fingerprint: 'policy' }),
+      requiresFreshContract: require('../src/main/sdk/sdk-runtime-contract').requiresFreshContract,
+      evictIfNeeded: () => true, getConversationWorkspaces: () => ({ acceptsSession: () => true }),
+      spawnLiveSession: options => options });
+    for (const name of ['providerSessionRoute', 'sessionRouteMatchesProvider', 'prespawnSession'])
+      vm.runInContext(declaration(main, name), h.context);
+    const replacement = h.context.prespawnSession({ convId: front.conv.id, model: front.conv.model,
+      sessionId: front.context.currentSessionId, sessionRoute: { providerId: front.conv.sessionProviderId,
+        providerRevision: front.conv.sessionProviderRevision, routeTier: front.conv.sessionRouteTier,
+        agentEnvironment: front.conv.sessionAgentEnvironment } });
+    assert.equal(replacement.sessionId, 'session-a');
+    assert.equal(replacement.providerRuntime.modelId, mimo);
+    assert.equal(replacement.providerRuntime.agentEnvironment, environment);
+
+    const ready = { ...h.sess, dead: false, launchSpec: { ...h.sess.launchSpec, routeTier: 'opus', model: mimo },
+      child: { ...h.sess.child, usesTopLevelToolDefinitions: true } };
+    h.context.liveSessions.set(front.conv.id, ready);
+    await front.context.selectModelTier(tiers[0]);
+    assert.equal(ready.launchSpec.model, kimi);
+    assert.equal(front.context.conversationSessionMatchesRoute(front.conv, h.routes[0], 'haiku'), true);
+    assert.equal(front.context.currentSessionId, replacement.sessionId);
+    await front.context.selectModelTier(tiers[1]);
+    assert.equal(ready.launchSpec.model, mimo);
+    assert.equal(h.calls.filter(([kind]) => kind === 'kill').length, 1);
+    assert.deepEqual(h.record.turns, before);
+  });
+});
+
+test('Mify selections made before the next send reuse only the same provider and environment', async () => {
+  const h = mifyHistory();
+  const first = await h.run();
+  assert.equal(first.deferred, true);
+  assert.equal(first.applied, false);
+  const back = await h.run({ model: 'haiku' });
+  assert.equal(back.resumeOnNextTurn, true);
+  assert.equal(h.record.sessionModel, 'haiku');
+  assert.equal(h.record.sessionId, 'session-a');
+  assert.equal((await h.run()).resumeOnNextTurn, true);
+  h.context.readAppSettings = () => ({ agentEnvironment: 'wsl' });
+  assert.equal((await h.run({ model: 'haiku' })).resumeOnNextTurn, false);
+  h.routes[1].providerId = 'other';
+  await h.run();
+  assert.equal(h.record.sessionId, null);
+});
+
+test('an unconfirmed Mify switch cannot advertise a new model or race another native start', async () => {
+  const h = mifyHistory(), entered = deferred(), release = deferred(), before = h.record;
+  h.context.killLiveSession = async sess => {
+    sess.dead = true; h.context.liveSessions.delete(sess.convId);
+    entered.resolve(); await release.promise;
+    return { stopConfirmed: false };
+  };
+  const switching = h.run();
+  await entered.promise;
+  vm.runInContext(declaration(main, 'prespawnSession'), h.context);
+  vm.runInContext(declaration(main, 'runLiveTurn'), h.context);
+  h.context.assertConversationAvailable = () => {};
+  assert.equal(h.context.prespawnSession({ convId: h.sess.convId }), null);
+  assert.equal(h.context.runLiveTurn({ convId: h.sess.convId }).code, 'MODEL_CHANGE_IN_PROGRESS');
+  release.resolve();
+  assert.equal((await switching).ok, false);
+  assert.deepEqual(h.record, before);
+  assert.equal(h.context.runtimeMetadataWriter.pending(h.sess.convId), false);
+  assert.equal(h.context.prespawnSession({ convId: h.sess.convId }), null);
+  assert.equal(h.context.runLiveTurn({ convId: h.sess.convId }).code, 'MODEL_CLOSE_UNCONFIRMED');
+  h.sess.child.kill = async () => ({ stopConfirmed: true });
+  assert.equal((await h.run()).resumeOnNextTurn, true);
+  assert.equal(h.record.sessionId, before.sessionId);
+});
+
+test('switching to Mify MiMo preserves running agent, command, and monitor work', async t => {
+  for (const job of [{ asyncAgentTracker: { size: 1 } }, { backgroundTaskTracker: { size: 1 } },
+    { monitorPresentation: { turn: { status: 'running' } } }]) await t.test(Object.keys(job)[0], async () => {
+    const h = mifyHistory(), before = h.record;
+    Object.assign(h.sess, job);
+    assert.equal((await h.run()).busy, true);
+    assert.equal(h.sess.dead, false);
+    assert.deepEqual(h.calls, []);
+    assert.deepEqual(h.record, before);
+  });
+  const h = mifyHistory();
+  h.sess.child.setModel = async model => {
+    h.calls.push(['model', model]);
+    h.sess.backgroundTaskTracker = { size: 1 };
+  };
+  assert.equal((await h.run()).busy, true);
+  assert.deepEqual(h.calls, [['model', mimo], ['model', kimi]]);
+  assert.equal(h.sess.launchSpec.model, kimi);
+});
+
+test('a saved unavailable tier cannot prevent selecting the configured cold destination', async () => {
+  const h = mifyHistory('native', { sessionRouteTier: 'sonnet' }), resolve = h.context.providerStore.getChatRuntime;
+  h.context.liveSessions.clear();
+  h.context.providerStore.getChatRuntime = tier => {
+    if (tier === 'sonnet') throw Error('obsolete route');
+    return resolve(tier);
+  };
+  const selected = await h.run({ model: 'haiku' });
+  assert.equal(selected.ok, true);
+  assert.equal(selected.resumeOnNextTurn, false);
+  assert.equal(h.record.model, 'haiku');
+});
+
+test('legacy cold histories restore the verified native route or reject conflicting provenance', async t => {
+  for (const environment of ['native', 'wsl']) await t.test(environment, async () => {
+    const nativeRoute = { providerId: 'fixture', providerRevision: 1, agentEnvironment: environment, routeTier: 'haiku', model: kimi };
+    const legacy = { sessionProviderId: null, sessionProviderRevision: null, sessionAgentEnvironment: null,
+      sessionRouteTier: null, sessionModel: null,
+      sdkSessionContext: { sessionId: 'session-a', agentEnvironment: environment, routing: nativeRoute } };
+    for (const header of [{}, { sessionProviderId: 'fixture' }]) {
+      const h = mifyHistory(environment, { ...legacy, ...header }), front = ui();
+      h.context.liveSessions.clear(); Object.assign(front.conv, h.record);
+      front.context.window.api.setClaudeRuntime = (_id, model, effort) => h.run({ model, effort });
+      await front.context.selectModelTier(tiers[1]);
+      assert.equal(front.conv.sessionId, 'session-a');
+      assert.equal(front.context.currentSessionId, 'session-a');
+      assert.equal(front.conv.sessionProviderRevision, 1);
+      assert.equal(front.conv.sessionAgentEnvironment, environment);
+      assert.equal(front.conv.carryContextOnNextTurn, undefined);
+      assert.equal(front.conv.sessionModel, 'opus');
+      assert.equal(h.record.turns[0].activity[0].toolUseId, 'read-1');
+    }
+    // History load calls the invalidation IPC before the model menu opens.
+    const opened = mifyHistory(environment, legacy), front = ui();
+    Object.assign(front.conv, opened.record);
+    front.context.agentEnvironment = environment;
+    front.context.providerSessionInvalidationVersions = new WeakMap();
+    for (const name of ['providerSessionRoute', 'sessionRouteMatchesProvider'])
+      vm.runInContext(declaration(main, name), opened.context);
+    for (const name of ['conversationSessionMatchesRoute', 'applyConversationSessionState', 'invalidateConversationSessionForProvider'])
+      vm.runInContext(declaration(renderer, name), front.context);
+    const start = main.indexOf("ipcMain.handle('history:invalidateSessionForProvider'");
+    opened.context.ipcMain.handle = (_name, handler) => {
+      front.context.window.api.history.invalidateSessionForProvider = (id, routeTier) => handler(null, { id, routeTier });
+    };
+    vm.runInContext(main.slice(start, main.indexOf('\n});', start) + 4), opened.context);
+    await front.context.invalidateConversationSessionForProvider(front.conv, 'haiku');
+    assert.equal(front.conv.sessionId, 'session-a');
+    assert.equal(front.conv.sessionProviderId, 'fixture');
+    assert.equal(front.conv.sessionRouteTier, 'haiku');
+    assert.equal(front.conv.sessionAgentEnvironment, environment);
+    assert.equal(front.conv.carryContextOnNextTurn, undefined);
+    assert.equal(opened.record.turns[0].activity[0].toolUseId, 'read-1');
+    for (const conflict of [{ sessionProviderId: 'other' }, { sessionProviderRevision: 5 },
+      { sessionAgentEnvironment: environment === 'native' ? 'wsl' : 'native' },
+      { sdkSessionContext: { ...legacy.sdkSessionContext, sessionId: 'other-session' } }]) {
+      const h = mifyHistory(environment, { ...legacy, ...conflict });
+      h.context.liveSessions.clear();
+      assert.equal((await h.run()).restartRequired, true);
+      assert.equal(h.record.sessionId, null);
+      assert.equal(h.record.carryContextOnNextTurn, 'provider');
+    }
+  });
 });
 
 test('real main handler does not turn a model-directory error into a model rejection', async () => {
@@ -230,6 +418,52 @@ test('real model-switch failures still reach the caller and do not commit new me
   const result = await h.run();
   assert.equal(result.ok, false); assert.match(result.message, /gateway rejected/);
   assert.equal(h.sess.launchSpec.model, h.routes[0].modelId);
+});
+
+test('failed effort update restores the actual model and allows retry on the same session', async () => {
+  const h = backend(), prior = h.record;
+  let actual = h.sess.launchSpec.model;
+  h.sess.child.setModel = async value => { actual = value; h.calls.push(value); };
+  h.sess.child.applyFlagSettings = async () => { throw Error('effort rejected'); };
+  const result = await h.run({ effort: 'high' });
+  assert.equal(result.ok, false);
+  assert.deepEqual(h.calls, [remote.value, h.routes[0].modelId]);
+  assert.equal(actual, h.sess.launchSpec.model);
+  assert.deepEqual(h.record, prior);
+  assert.equal(h.context.liveSessions.get(h.sess.convId), h.sess);
+  assert.equal((await h.run()).applied, true);
+  assert.equal(actual, remote.value);
+});
+
+test('failed rollback or timed-out control discards the uncertain Query before the next send', async t => {
+  for (const failure of ['rollback', 'timeout']) await t.test(failure, async () => {
+    const h = backend(), prior = h.record;
+    h.sess.child.setModel = async model => {
+      if (failure === 'timeout') throw Object.assign(Error('set model timed out'), { code: 'LIVE_CONTROL_TIMEOUT' });
+      if (model === h.routes[0].modelId) throw Error('rollback rejected');
+    };
+    h.sess.child.applyFlagSettings = async () => { throw Error('effort rejected'); };
+    assert.equal((await h.run({ effort: 'high' })).ok, false);
+    assert.deepEqual(h.record, prior);
+    assert.equal(h.context.liveSessions.has(h.sess.convId), false);
+    assert.equal((await h.run()).deferred, true);
+  });
+});
+
+test('a change to the conversation while effort is applying restores both controls without a second selection', async () => {
+  const h = backend(), base = h.sess.launchSpec.model;
+  let actualModel = base, actualEffort = null;
+  h.sess.child.setModel = async value => { actualModel = value; };
+  h.sess.child.applyFlagSettings = async value => {
+    actualEffort = value.effortLevel;
+    if (actualEffort === 'high') h.appendTurn({ runId: 'next-run', ts: 'next-turn' });
+  };
+  assert.equal((await h.run({ effort: 'high' })).stale, true);
+  assert.equal(actualModel, base);
+  assert.equal(actualEffort, null);
+  assert.equal(h.sess.launchSpec.model, base);
+  assert.equal(h.record.model, 'haiku');
+  assert.equal(h.record.turns.length, 1);
 });
 
 test('real main handler rejects an unconfigured target tier and a busy session', async () => {
@@ -256,6 +490,14 @@ test('cross-provider switches still recycle the old session and defer using a fr
   assert.equal(result.ok, true); assert.equal(result.restartRequired, true); assert.equal(result.applied, false);
   assert.equal(result.providerId, 'other'); assert.equal(h.context.liveTombstones.has(h.sess.convId), false);
   assert.equal(h.calls.length, 1); assert.equal(h.calls[0][0], 'kill');
+});
+
+test('changed same-provider selectable routes require a new Query even at the same provider revision', async () => {
+  const h = backend(), getRuntime = h.context.providerStore.getChatRuntime;
+  h.sess.launchSpec.modelRoutingRevision = 'old';
+  h.context.providerStore.getChatRuntime = tier => ({ ...getRuntime(tier), modelRoutingRevision: 'updated' });
+  assert.equal((await h.run()).restartRequired, true);
+  assert.deepEqual(h.calls.map(call => call[0]), ['kill']);
 });
 
 test('no live session uses the same configured target while an old instance cannot win a capability-read race', async () => {

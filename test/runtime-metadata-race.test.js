@@ -113,8 +113,12 @@ for (const kind of ['model', 'effort']) {
   test(`${kind}: stale host results cannot mutate the conversation or report a spurious failure`, async () => {
     const h = fixture(), before = clone(h.conv);
     const selection = h.select(kind);
+    const acknowledged = h.context.pendingClaudeRuntimeSelection.promise;
     h.requests[0].resolve({ ok: false, stale: true, message: 'obsolete selection', runtimePatch: { model: 'old', effort: null } });
     await selection;
+    assert.equal(await acknowledged, false);
+    assert.equal(h.context.currentModel, before.model);
+    assert.equal(h.context.currentEffort, before.effort);
     assert.deepEqual(h.conv, before);
     assert.deepEqual(h.saves, []);
     assert.deepEqual(h.notices, []);

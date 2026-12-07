@@ -306,6 +306,58 @@ function resumedTaskFixture() {
   return { agents, allTasks, send, start, assertActive };
 }
 
+test('终态后的同代进度、启动和快照均不能复活 Agent，下一代仍可恢复', () => {
+  for (const ending of [
+    { subtype: 'task_notification', status: 'completed' },
+    { subtype: 'task_updated', patch: { status: 'killed' } },
+  ]) {
+    const f = resumedTaskFixture();
+    f.start('01', 'tool');
+    f.send({ type: 'system', task_id: 'resumed-agent', run_id: '01', ...ending });
+    f.assertActive(0);
+    f.send({ type: 'system', subtype: 'task_progress', subagent_type: 'reviewer',
+      task_id: 'resumed-agent', tool_use_id: 'tool', run_id: '01' });
+    f.assertActive(0);
+    f.start('01', 'tool');
+    f.assertActive(0);
+    f.send({ type: 'system', subtype: 'background_tasks_changed',
+      tasks: [{ task_id: 'resumed-agent', run_id: '01', task_type: 'local_agent' }] });
+    f.assertActive(0);
+    f.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'unbound-tool', content: 'Launched' }] },
+      tool_use_result: { status: 'async_launched', agentId: 'resumed-agent' } });
+    f.assertActive(0);
+    f.start('02', 'new-tool');
+    f.assertActive();
+  }
+});
+
+test('普通工具输出、失败回执及同步返回的 Agent 文本不会创建后台 Agent', () => {
+  const f = resumedTaskFixture();
+  const text = 'Async agent launched successfully';
+  for (const [name, result, structured] of [
+    ['Read', {}, {}], ['Bash', {}, { isAsync: true }], ['Agent', { is_error: true }, {}],
+    ['Agent', {}, { status: 'completed' }],
+  ]) {
+    const block = { type: 'tool_use', id: 'call-' + name, name };
+    f.send({ type: 'stream_event', event: { type: 'content_block_start', content_block: block } });
+    f.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: block.id, content: text, ...result }] },
+      tool_use_result: structured });
+    f.assertActive(0);
+  }
+  f.start('01', 'foreground-tool');
+  f.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'foreground-tool', content: text }] },
+    tool_use_result: { status: 'completed' } });
+  f.assertActive(0);
+  for (const name of ['Task', 'Agent', 'Workflow']) {
+    f.send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: name, name }] } });
+    f.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: name, content: 'Launched' }] },
+      tool_use_result: { status: 'async_launched', taskId: name + '-id' } });
+    assert.equal(f.agents.size, 1);
+    f.send({ type: 'system', subtype: 'task_notification', task_id: name + '-id', status: 'completed' });
+    f.assertActive(0);
+  }
+});
+
 test('恢复同一 task 后，迟到的旧 run 启动、更新和完成不得结束或覆盖新 run', () => {
   const f = resumedTaskFixture();
   f.start('opaque:9', 'old-tool');

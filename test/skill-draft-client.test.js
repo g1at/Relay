@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { SkillDraftClient } = require('../src/main/skills/skill-draft-client');
 const { SkillDraftService } = require('../src/main/skills/skill-draft-service');
 
@@ -38,6 +38,23 @@ function fakeWorkers({ closeAutomatically = false } = {}) {
   }
   return { instances, FakeWorker };
 }
+
+test('opening a diff gets the worker between background review slices', async t => {
+  const h = fixture(t), workers = fakeWorkers({ closeAutomatically: true });
+  const client = h.client({ WorkerClass: workers.FakeWorker });
+  const ids = ['a', 'b', 'c', 'd'];
+  const reviewed = client.reviewCandidates(ids);
+  const worker = workers.instances[0];
+  const diff = client.diff('a');
+  assert.deepEqual(worker.sent[0].args[0], ids.slice(0, 3));
+  worker.reply(ids.slice(0, 3));
+  assert.equal(worker.sent.at(-1).method, 'diff');
+  worker.reply({ changed: true });
+  assert.deepEqual(await diff, { changed: true });
+  assert.deepEqual(worker.sent.at(-1).args[0], ['d']);
+  worker.reply(['d']);
+  assert.deepEqual(await reviewed, ids);
+});
 
 function deferred() {
   let resolve;
@@ -180,6 +197,83 @@ test('client is lazy and closing an unused client creates no worker or directori
   await assert.rejects(client.list(), { code: 'SKILL_DRAFT_CLOSED' });
 });
 
+test('idle deadline restarts after work and cannot interrupt a worker or exclusive write', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = fixture(t), fake = fakeWorkers({ closeAutomatically: true });
+  const client = h.client({ WorkerClass: fake.FakeWorker, idleTimeoutMs: 10 });
+  const warm = client.list(), worker = fake.instances[0];
+  worker.reply([]); await warm;
+  t.mock.timers.tick(9);
+  const publish = client.publish('draft');
+  t.mock.timers.tick(20);
+  assert.deepEqual(worker.sent.map(item => item.method), ['list', 'publish']);
+  worker.reply({}); await publish;
+  t.mock.timers.tick(9);
+  const release = deferred();
+  const writing = client.runExclusive(() => release.promise);
+  t.mock.timers.tick(20);
+  assert.equal(worker.sent.length, 2);
+  release.resolve(); await writing;
+  t.mock.timers.tick(9);
+  assert.equal(worker.sent.length, 2);
+  t.mock.timers.tick(1);
+  assert.deepEqual(worker.sent.at(-1), { type: 'close' });
+  await Promise.resolve();
+  assert.equal(client.worker, null);
+});
+
+test('work arriving during idle exit drains once in FIFO order even during shutdown', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = fixture(t), fake = fakeWorkers(), client = h.client({ WorkerClass: fake.FakeWorker, idleTimeoutMs: 10 });
+  const warm = client.list(), retiring = fake.instances[0];
+  retiring.reply([]); await warm; t.mock.timers.tick(10);
+  assert.deepEqual(retiring.sent.at(-1), { type: 'close' });
+  const order = [];
+  const publish = client.publish('draft', () => order.push('publish'));
+  const edit = client.runExclusive(() => order.push('edit'));
+  const list = client.list();
+  const closing = client.close();
+  await assert.rejects(client.list(), { code: 'SKILL_DRAFT_CLOSED' });
+  assert.equal(fake.instances.length, 1);
+  assert.equal(retiring.sent.length, 2);
+  retiring.emit('error', new Error('Synthetic exit error after close'));
+  retiring.emit('exit', 1);
+  const replacement = fake.instances[1];
+  assert.deepEqual(replacement.sent.map(item => item.method), ['publish']);
+  replacement.reply({}); await publish; await edit;
+  assert.deepEqual(order, ['publish', 'edit']);
+  assert.deepEqual(replacement.sent.map(item => item.method), ['publish', 'list']);
+  replacement.reply([]); await list;
+  assert.deepEqual(replacement.sent.at(-1), { type: 'close' });
+  replacement.emit('exit', 0); await closing;
+  assert.equal(fake.instances.length, 2);
+});
+
+test('real workers reload staged proposals and retain publication history for rollback after idle exit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = fixture(t), client = h.client({ idleTimeoutMs: 10 });
+  const file = path.join(h.write(path.join(h.options.skillsDir, 'guide')), 'SKILL.md');
+  const original = fs.readFileSync(file, 'utf8');
+  async function awaitIdleExit() {
+    const exit = once(client.worker, 'exit');
+    t.mock.timers.tick(10);
+    assert.deepEqual(await exit, [0]);
+    assert.equal(client.worker, null);
+  }
+  const [draft] = await client.stageProposals({ proposals: [{ kind: 'improvement', name: 'guide',
+    target: 'guide', description: 'Synthetic', edits: [{ old_string: 'Original instructions', new_string: 'New instructions' }] }] });
+  await awaitIdleExit();
+  assert.equal((await client.list())[0].id, draft.id);
+  assert.match((await client.diff(draft.id)).text, /New instructions/);
+  const published = await client.publish(draft.id);
+  assert.match(fs.readFileSync(file, 'utf8'), /New instructions/);
+  await awaitIdleExit();
+  assert.equal((await client.listHistory('guide'))[0].id, published.history.id);
+  const rolledBack = await client.rollback('guide', published.history.id);
+  assert.equal(rolledBack.ok, true);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
 test('requests dispatch one at a time and close drains queued writes before graceful exit', async t => {
   const h = fixture(t), fake = fakeWorkers(), client = h.client({ WorkerClass: fake.FakeWorker });
   const first = client.publish('one'), second = client.reject('two', 'Synthetic');
@@ -229,6 +323,14 @@ test('real worker preserves list, diff, validation and rejection without publish
   await assert.rejects(client._request('constructor', []), /Unknown skill draft operation/);
   const rejected = await client.reject(draft.id, 'Not needed');
   assert.equal(rejected.status, 'rejected'); assert.equal(rejected.canPublish, false);
+  assert.equal((await client.createDraft({ skillName: 'guide', stagingDir: staging })).ignored, true);
+  assert.deepEqual(await client.reconcileSkill('guide'), []);
+  assert.equal((await client.restore(draft.id)).canPublish, true);
+  fs.writeFileSync(path.join(h.options.skillsDir, 'guide', 'independent.txt'), 'live edit');
+  const updates = await client.reconcileSkill('guide');
+  assert.deepEqual(updates.map(item => item.status), ['superseded', 'draft']);
+  assert.equal(updates[1].readiness, 'ready');
+  assert.equal((await client.reconcileCandidates([updates[1].id]))[0].reconciled, undefined);
   assert.match(fs.readFileSync(path.join(h.options.skillsDir, 'guide/SKILL.md'), 'utf8'), /Original instructions/);
 });
 
@@ -341,6 +443,65 @@ test('SDK proposal partial failure carries already saved drafts and preserves st
   assert.equal(listed[0].sourceRef.runId, 'synthetic-run');
   assert.equal(fs.existsSync(path.join(h.options.skillsDir, 'guide')), false);
   assert.deepEqual(fs.readdirSync(h.options.stagingRoot), []);
+});
+
+test('SDK skill edits support CRLF, ordered literal replacements and an optional materialized body', async t => {
+  const h = fixture(t), client = h.client();
+  const skill = h.write(path.join(h.options.skillsDir, 'guide'));
+  const file = path.join(skill, 'SKILL.md');
+  const original = '---\r\nname: guide\r\ndescription: >\r\n  Old usage\r\nallowed-tools: Read\r\n---\r\n\r\n步骤一\r\n步骤二\r\n';
+  fs.writeFileSync(file, original);
+  const asset = path.join(skill, 'assets', 'example.bin');
+  fs.mkdirSync(path.dirname(asset));
+  fs.writeFileSync(asset, Buffer.from([0, 1, 255]));
+  const proposal = { kind: 'improvement', name: 'guide', target: 'guide', description: 'New usage',
+    edits: [{ old_string: '步骤一\n步骤二', new_string: 'Intermediate' }, { old_string: 'Intermediate', new_string: '$& revised' }] };
+  const [draft] = await client.stageProposals({ proposals: [proposal] });
+  const materialized = original.replace('步骤一\r\n步骤二', () => '$& revised');
+  const [observable] = await client.stageProposals({ proposals: [{ ...proposal, skillMd: materialized }] });
+  assert.equal(observable.id, draft.id);
+  assert.equal(draft.status, 'draft');
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  assert.match((await client.diff(draft.id)).text, /\$& revised/);
+  assert.equal((await client.publish(draft.id)).draft.status, 'published');
+  assert.equal(fs.readFileSync(file, 'utf8'), '---\nname: guide\ndescription: "New usage"\nallowed-tools: Read\n---\n\n$& revised\n');
+  assert.deepEqual(fs.readFileSync(asset), Buffer.from([0, 1, 255]));
+});
+
+test('conflicting and malformed SDK edits leave no draft or partial changes', async t => {
+  const h = fixture(t), client = h.client();
+  const file = path.join(h.write(path.join(h.options.skillsDir, 'guide'), 'Start aaa'), 'SKILL.md');
+  const original = fs.readFileSync(file);
+  const first = { old_string: 'Start', new_string: 'Edited' };
+  const propose = changes => client.stageProposals({ proposals: [{
+    kind: 'improvement', name: 'guide', target: 'guide', description: 'Synthetic', ...changes,
+  }] });
+  for (const old_string of ['missing', 'aa']) {
+    await assert.rejects(propose({ edits: [first, { old_string, new_string: '' }] }), { code: 'SKILL_EDIT_CONFLICT' });
+  }
+  await assert.rejects(propose({ skillMd: 'old result', edits: [first] }), { code: 'SKILL_EDIT_CONFLICT' });
+  for (const changes of [{ edits: [] }, { kind: 'new', name: 'other', edits: [first] }, { edits: [{ old_string: '', new_string: 'abc' }] }]) {
+    await assert.rejects(propose(changes));
+  }
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(await client.list(), []);
+  assert.deepEqual(fs.readdirSync(h.options.stagingRoot), []);
+});
+
+test('SDK draft creation verifies the same live version that supplied the proposed edits', t => {
+  const h = fixture(t);
+  const file = path.join(h.write(path.join(h.options.skillsDir, 'guide')), 'SKILL.md');
+  const service = new SkillDraftService(h.options);
+  const { stageSkillProposals } = require('../src/main/sdk/sdk-native-events');
+  assert.throws(() => stageSkillProposals({ proposals: [{ kind: 'improvement', name: 'guide', target: 'guide', description: 'Synthetic',
+    edits: [{ old_string: 'Original instructions', new_string: 'New instructions' }] }] }, { ...h.options, service: {
+    createDraft(input) {
+      fs.appendFileSync(file, 'Concurrent change\n');
+      return service.createDraft(input);
+    },
+  } }), { code: 'BASE_CONFLICT' });
+  assert.match(fs.readFileSync(file, 'utf8'), /Concurrent change/);
+  assert.deepEqual(service.list(), []);
 });
 
 test('main-thread heartbeat continues during real package reads after worker startup', async t => {

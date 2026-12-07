@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { updateLearningEvidence, learningDirectory, proposalDirectory, observationDirectories } = require('./skill-learning-evidence');
 const fs = require('fs');
 const path = require('path');
 
@@ -102,8 +103,89 @@ function draftFingerprint(skillName, base, proposed) {
   return sha256(Buffer.from(JSON.stringify([skillName, base && base.exists ? base.treeHash : null, proposed && proposed.treeHash])));
 }
 
-// Merge package trees by file, treating delete/change and file/directory changes
-// as conflicts. We deliberately do not guess how two different text edits fit.
+function draftSourceFields(record) {
+  const sourceCount = record.sourceCount || 1;
+  const sources = Array.isArray(record.sources) ? record.sources : [
+    { sourceRef: clone(record.sourceRef), note: record.note || '', at: record.createdAt, count: sourceCount },
+  ];
+  return { sourceCount, sources, fingerprint: record.fingerprint || draftFingerprint(record.skillName, record.base, record.proposed) };
+}
+
+function reviewSummary(record) {
+  const { id, skillName, operation, status, createdAt, updatedAt, sourceRef, note, changes } = record;
+  return {
+    id, skillName, operation, status, createdAt, updatedAt, sourceRef, note, changes,
+    behaviorSummary: record.behaviorSummary || changedFileSummary(changes),
+    learning: record.learning || null,
+    ...draftSourceFields(record), proposed: { treeHash: record.proposed?.treeHash },
+    readiness: (status || 'draft') === 'draft' ? 'checking' : status, canPublish: false,
+  };
+}
+
+function changedFileSummary(changes = {}) {
+  return [['added', '新增'], ['modified', '更新'], ['removed', '移除'], ['modeChanged', '更改权限']]
+    .flatMap(([key, verb]) => {
+      const files = changes?.[key] || [];
+      if (!files.length) return [];
+      return [verb + ' ' + files.slice(0, 2).join('、') + (files.length > 2 ? ' 等 ' + files.length + ' 个文件' : '')];
+    }).join('，') || '调整技能包目录';
+}
+
+// Skill examples and comments can quote the same words as an instruction.
+function* skillProseLines(body) {
+  let fence = '';
+  for (const raw of body.replace(/<!--[^]*?(?:-->|$)/g, '').split('\n')) {
+    const line = raw.trim();
+    const marker = line.match(/^(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (line.startsWith(fence) && /^[`~]+$/.test(line)) fence = '';
+      continue;
+    }
+    if (fence || !line || /^(?: {4}|\t)/.test(raw) || /^(?:#|<|>|\||!\[|[-*_=]{3,}$)/.test(line)) continue;
+    yield line.replace(/^(?:[-*+] |\d+[.)] )/, '');
+  }
+}
+
+// Quote a changed instruction from the verified snapshots. File-only changes and
+// large documents keep their manifest summary without guessing at their purpose.
+function skillBehaviorSummary(directory, record) {
+  const fallback = changedFileSummary(record.changes);
+  if (![...(record.changes?.added || []), ...(record.changes?.modified || [])].includes('SKILL.md')) return fallback;
+  function readMarkdown(version) {
+    const entry = record[version]?.files?.find(file => file.path === 'SKILL.md');
+    if (!entry) return { fields: {}, body: '' };
+    if (entry.size > 128 * 1024) return null;
+    const file = path.join(directory, version, 'SKILL.md');
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size !== entry.size) return null;
+    const bytes = fs.readFileSync(file);
+    return sha256(bytes) === entry.sha256 ? parseSkillFrontmatter(bytes.toString('utf8')) : null;
+  }
+  function lines(body) {
+    const result = new Set();
+    for (const line of skillProseLines(body)) {
+      const clean = line.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\*\*(.+?)\*\*/g, '$1').trim();
+      if (clean) result.add(clean);
+    }
+    return result;
+  }
+  const excerpt = value => value.length > 92 ? value.slice(0, 91) + '…' : value;
+  try {
+    const before = readMarkdown('base'), after = readMarkdown('proposed');
+    if (!before || !after) return fallback;
+    const previous = lines(before.body), next = lines(after.body);
+    for (const line of next) if (!previous.has(line)) return excerpt(line);
+    for (const line of previous) if (!next.has(line)) return '移除要求：' + excerpt(line);
+    if (typeof after.fields.description === 'string' && after.fields.description !== before.fields.description) {
+      return '更新技能描述：' + excerpt(after.fields.description);
+    }
+  } catch (_) { /* Missing or unreadable snapshots retain the file summary. */ }
+  return fallback;
+}
+
+// Merge package trees by path. Text edits must have unambiguous, disjoint
+// line boundaries; overlapping edits and structural conflicts need a decision.
 function packageTree(root, manifest) {
   if (!manifest.exists) return null;
   const tree = { kind: 'directory', mode: null, children: new Map() };
@@ -147,10 +229,60 @@ function conflictVersion(node) {
   return { exists: true, kind: node.kind, ...(node.kind === 'file' ? { size: node.size } : {}) };
 }
 
-function mergePackageTrees(base, current, proposed, resolutions = {}) {
+// Keep line endings in the tokens so CRLF, trailing whitespace, and a missing
+// final newline survive a merge byte for byte. A repeated boundary makes a
+// pure insertion/deletion ambiguous; leave those cases for review.
+function changedSpan(before, after) {
+  const limit = Math.min(before.length, after.length);
+  let start = 0, suffix = 0;
+  while (start < limit && before[start] === after[start]) start++;
+  while (suffix < limit && before[before.length - suffix - 1] === after[after.length - suffix - 1]) suffix++;
+  if (start + suffix > limit) return null;
+  return { start, end: before.length - suffix, newEnd: after.length - suffix };
+}
+
+function mergeTextFile(before, live, after) {
+  if (![before, live, after].every(node => node?.kind === 'file')) return null;
+  const mode = live.mode === after.mode ? live.mode : before.mode === live.mode ? after.mode : before.mode === after.mode ? live.mode : null;
+  if (mode == null) return null;
+  if (live.sha256 === after.sha256 || before.sha256 === after.sha256) return { ...live, mode };
+  if (before.sha256 === live.sha256) return { ...after, mode };
+  const versions = [before, live, after].map(conflictText);
+  if (versions.some(version => version.binary)) return null;
+  const [base, current, proposed] = versions.map(({ text }) => text.match(/[^\r\n]*(?:\r\n|[\r\n])|[^\r\n]+$/g) || []);
+  const installed = changedSpan(base, current), suggested = changedSpan(base, proposed);
+  if (!installed || !suggested) return null;
+  function disjoint(left, right) {
+    if (left.end < right.start || right.end < left.start) return true;
+    // Adjacent replacements address different lines. Insertions at the same
+    // edge have no unique order with respect to the neighbouring edit.
+    return left.start < left.end && right.start < right.end
+      && (left.end === right.start || right.end === left.start);
+  }
+  if (disjoint(installed, suggested)) {
+    const edits = [{ ...installed, lines: current }, { ...suggested, lines: proposed }].sort((a, b) => a.start - b.start);
+    const [first, second] = edits;
+    const text = base.slice(0, first.start).join('') + first.lines.slice(first.start, first.newEnd).join('')
+      + base.slice(first.end, second.start).join('') + second.lines.slice(second.start, second.newEnd).join('') + base.slice(second.end).join('');
+    const content = Buffer.from(text, 'utf8');
+    return { kind: 'file', mode, content, size: content.length, sha256: sha256(content) };
+  }
+  // One version can already include the other edit plus a separate change.
+  const extraLive = changedSpan(proposed, current);
+  if (extraLive && disjoint({ start: suggested.start, end: suggested.newEnd }, extraLive)) return { ...live, mode };
+  const extraProposed = changedSpan(current, proposed);
+  if (extraProposed && disjoint({ start: installed.start, end: installed.newEnd }, extraProposed)) return { ...after, mode };
+  return null;
+}
+
+function mergePackageTrees(base, current, proposed, resolutions = {}, includeConflictText = true) {
   const conflicts = [];
   const usedResolutions = new Set();
   function conflict(relative, before, live, after, structural = false) {
+    if (!includeConflictText) {
+      conflicts.push({ path: relative || '.' });
+      return live;
+    }
     const views = [before, live, after].map(conflictText);
     const binary = views.some((view) => view.binary);
     const entry = {
@@ -183,6 +315,8 @@ function mergePackageTrees(base, current, proposed, resolutions = {}) {
     if (sameNode(live, after)) return live;
     if (sameNode(before, live)) return after;
     if (sameNode(before, after)) return live;
+    const mergedFile = mergeTextFile(before, live, after);
+    if (mergedFile) return mergedFile;
     if ([before, live, after].every((node) => !node || node.kind === 'directory')) {
       const liveMode = live ? live.mode : before && before.mode;
       const afterMode = after ? after.mode : before && before.mode;
@@ -320,12 +454,15 @@ function scanPackage(root, options = {}) {
       if (files.length >= MAX_FILES || totalBytes > MAX_PACKAGE_BYTES) {
         throw new SkillDraftError('PACKAGE_TOO_LARGE', 'Skill package exceeds the safe copy limit');
       }
+      const bytes = fs.readFileSync(absolute);
       files.push({
         path: relative,
         size: stat.size,
         mode: stat.mode & 0o777,
-        sha256: sha256(fs.readFileSync(absolute)),
+        sha256: sha256(bytes),
       });
+      if (relative === 'SKILL.md') options.onSkillMarkdown?.(bytes);
+      if (options.onMarkdown && relative.toLowerCase().endsWith('.md')) options.onMarkdown(relative, bytes);
     }
   }
 
@@ -521,7 +658,20 @@ function validateSkillPackage(packageRoot, options = {}) {
   const errors = [];
   const warnings = [];
   let manifest;
-  try { manifest = scanPackage(root); } catch (error) {
+  let source;
+  const brokenLinks = new Map();
+  // Check links while the hashed bytes are available. Keep only diagnostics
+  // for supporting documents, in the same display order as the manifest.
+  try {
+    manifest = scanPackage(root, { onMarkdown(relative, bytes) {
+      const markdown = bytes.toString('utf8');
+      if (relative === 'SKILL.md') source = markdown;
+      const file = path.join(root, relative);
+      const issues = localMarkdownTargets(markdown)
+        .map(target => validateLocalTarget(root, file, target)).filter(Boolean);
+      if (issues.length) brokenLinks.set(relative, issues);
+    } });
+  } catch (error) {
     return {
       ok: false,
       errors: [validationIssue(error.code || 'PACKAGE_INVALID', error.message)],
@@ -530,16 +680,10 @@ function validateSkillPackage(packageRoot, options = {}) {
       manifest: null,
     };
   }
-  const skillFile = path.join(root, 'SKILL.md');
-  const skillEntry = manifest.files.find((file) => file.path === 'SKILL.md');
-  if (!skillEntry) errors.push(validationIssue('SKILL_FILE_MISSING', 'Skill package must contain SKILL.md', 'SKILL.md'));
+  if (source === undefined) errors.push(validationIssue('SKILL_FILE_MISSING', 'Skill package must contain SKILL.md', 'SKILL.md'));
 
   let frontmatter = null;
-  if (skillEntry) {
-    let source = '';
-    try { source = fs.readFileSync(skillFile, 'utf8'); } catch (error) {
-      errors.push(validationIssue('SKILL_FILE_UNREADABLE', error.message, 'SKILL.md'));
-    }
+  if (source !== undefined) {
     if (source.includes('\uFFFD')) errors.push(validationIssue('INVALID_UTF8', 'SKILL.md is not valid UTF-8', 'SKILL.md'));
     try {
       const parsed = parseSkillFrontmatter(source);
@@ -560,22 +704,19 @@ function validateSkillPackage(packageRoot, options = {}) {
     }
   }
 
-  for (const directoryName of SUPPORT_DIRS) {
-    const entry = path.join(root, directoryName);
+  // The scan rejects links and special files. Only root files can conflict
+  // with support directories. Let the filesystem resolve alternate casing.
+  const rootFileNames = new Set(manifest.files.filter(file => !file.path.includes('/')).map(file => file.path.toUpperCase()));
+  for (const name of SUPPORT_DIRS) {
+    if (!rootFileNames.has(name.toUpperCase())) continue;
+    const entry = path.join(root, name);
     if (fs.existsSync(entry) && !fs.statSync(entry).isDirectory()) {
-      errors.push(validationIssue('INVALID_SUPPORT_DIRECTORY', `${directoryName}/ must be a directory`, directoryName));
+      errors.push(validationIssue('INVALID_SUPPORT_DIRECTORY', `${name}/ must be a directory`, name));
     }
   }
 
-  for (const file of manifest.files.filter((item) => item.path.toLowerCase().endsWith('.md'))) {
-    const markdownFile = path.resolve(root, ...file.path.split('/'));
-    const markdown = fs.readFileSync(markdownFile, 'utf8');
-    for (const target of localMarkdownTargets(markdown)) {
-      const issue = validateLocalTarget(root, markdownFile, target);
-      if (issue && !errors.some((candidate) => candidate.code === issue.code && candidate.message === issue.message && candidate.file === issue.file)) {
-        errors.push(issue);
-      }
-    }
+  for (const file of manifest.files) {
+    for (const issue of brokenLinks.get(file.path) || []) errors.push(issue);
   }
   const declaredManifest = validateDeclaredManifest(root, manifest, errors);
   return {
@@ -672,6 +813,7 @@ class SkillDraftService {
     this.skillsDir = path.resolve(options.skillsDir);
     this.draftsDir = path.resolve(options.draftsDir);
     this.draftRecordsDir = path.join(this.draftsDir, 'drafts');
+    this.learningRoot = path.join(this.draftsDir, 'learning-index');
     this.historyDir = path.join(this.draftsDir, 'history');
     this.now = typeof options.now === 'function' ? options.now : () => new Date();
     this.idFactory = typeof options.idFactory === 'function' ? options.idFactory : () => crypto.randomUUID();
@@ -716,8 +858,59 @@ class SkillDraftService {
   }
 
   _writeRecord(record) {
+    if (record.learning && record.status === 'draft') this._learningMarker(learningDirectory(this.learningRoot, record), record.id, true);
     atomicWriteJson(this._recordFile(record.id), record);
+    if (record.status !== 'draft') {
+      if (record.learning) this._learningMarker(learningDirectory(this.learningRoot, record), record.id, false);
+      for (const {sourceRef} of draftSourceFields(record).sources) {
+        if (sourceRef?.type === 'sdk-proposal' && sourceRef.conversationId && sourceRef.runId) {
+          this._learningMarker(proposalDirectory(this.learningRoot, sourceRef), record.id, false);
+        }
+      }
+    }
     return clone(record);
+  }
+
+  // A finished task only needs new observations for its own skill and SDK
+  // proposals from its own run. Historic review packages are never indexed.
+  _learningMarker(bucket, id, active) {
+    const marker = path.join(bucket, assertSafeId(id));
+    if (!active) {
+      try { fs.unlinkSync(marker); } catch (_) {}
+      // Stop at the first nonempty bucket (or missing path). An empty last
+      // bucket also removes the fast-path indicator for subsequent plain tasks.
+      for (let current = bucket; ; current = path.dirname(current)) {
+        try { fs.rmdirSync(current); } catch (_) { break; }
+        if (current === this.learningRoot) break;
+      }
+      return;
+    }
+    if (fs.existsSync(marker)) return;
+    fs.mkdirSync(bucket, { recursive: true });
+    fs.writeFileSync(marker, '');
+  }
+
+  _trackProposal(sourceRef, id) {
+    if (sourceRef?.type === 'sdk-proposal' && sourceRef.conversationId && sourceRef.runId) {
+      this._learningMarker(proposalDirectory(this.learningRoot, sourceRef), id, true);
+    }
+  }
+
+  *_learningRecords(directories) {
+    const seen = new Set();
+    for (const directory of directories) {
+      let entries;
+      try { entries = fs.readdirSync(directory); } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      for (const id of entries) {
+        if (seen.has(id) || !SAFE_ID.test(id)) continue;
+        seen.add(id);
+        const record = this._readRecord(id);
+        if (record?.id === id && record.status === 'draft' && SAFE_SKILL_NAME.test(record.skillName)) yield record;
+      }
+    }
   }
 
   _resolveStagingPackage(stagingDir, skillName) {
@@ -729,7 +922,22 @@ class SkillDraftService {
     return root;
   }
 
-  createDraft(input = {}) {
+  *_matchingRecords(skillName, base, proposed, statuses) {
+    const matches = this._listRecords({ skillName }).filter(record => statuses.includes(record.status)
+      && sameManifest(record.base, base) && sameManifest(record.proposed, proposed));
+    // Legacy stores may already have an active copy of an older rejection.
+    // Prefer it, especially after the user explicitly restored that decision.
+    matches.sort((a, b) => statuses.indexOf(a.status) - statuses.indexOf(b.status));
+    for (const record of matches) {
+      try {
+        const stored = this._draftDir(record.id);
+        if (sameManifest(scanPackage(path.join(stored, 'base'), { allowMissing: true }), base)
+          && sameManifest(scanPackage(path.join(stored, 'proposed')), proposed)) yield record;
+      } catch (_) { /* Keep damaged packages in the repair queue. */ }
+    }
+  }
+
+  createDraft(input = {}, rebasedFrom = null, transaction = null) {
     const skillName = assertSafeSkillName(input.skillName);
     const stagingPackage = this._resolveStagingPackage(input.stagingDir, skillName);
     // baseDir is the immutable library captured before generation, never the
@@ -745,20 +953,33 @@ class SkillDraftService {
     const basePackage = input.baseDir ? path.join(path.resolve(input.baseDir), skillName) : this._skillDir(skillName);
     const proposed = scanPackage(stagingPackage);
     const base = scanPackage(basePackage, { allowMissing: true });
+    if (input.expectedBaseTreeHash !== undefined && base.treeHash !== input.expectedBaseTreeHash) {
+      throw new SkillDraftError('BASE_CONFLICT', '生成建议时技能已发生变化，请基于当前版本重新生成。');
+    }
     if (sameManifest(base, proposed)) throw new SkillDraftError('NO_CHANGES', 'Staged skill package matches the live package');
     const fingerprint = draftFingerprint(skillName, base, proposed);
-    const duplicate = this._listRecords({ status: 'draft', skillName }).find((record) => {
-      if (!sameManifest(record.base, base) || !sameManifest(record.proposed, proposed)) return false;
-      try {
-        const stored = this._draftDir(record.id);
-        return sameManifest(scanPackage(path.join(stored, 'base'), { allowMissing: true }), base)
-          && sameManifest(scanPackage(path.join(stored, 'proposed')), proposed);
-      } catch (_) { return false; }
-    });
+    const [duplicate] = transaction?.separateRecord ? [] : this._matchingRecords(skillName, base, proposed, ['draft', 'rejected']);
     if (duplicate) {
-      this._addSource(duplicate, input);
-      this._writeRecord(duplicate);
+      if (duplicate.status === 'rejected') return { ...this._viewRecord(duplicate), deduplicated: true, ignored: true };
+      const before = transaction ? clone(duplicate) : null;
+      this._trackProposal(input.sourceRef, duplicate.id);
+      const learned = updateLearningEvidence(this, this._draftDir(duplicate.id), duplicate, input.learningContext, rebasedFrom, parseSkillFrontmatter);
+      if (this._recordSources(duplicate, input, rebasedFrom) || learned) {
+        this._writeRecord(duplicate);
+        if (transaction) transaction.undo = () => this._writeRecord(before);
+      }
       return { ...this._viewRecord(duplicate), deduplicated: true };
+    }
+
+    const currentManifests = new Map();
+    if (input.baseDir && !rebasedFrom && ['conversation-review', 'skill-curator'].includes(input.sourceRef?.type)) {
+      // A publication may finish after this review captured its baseline.
+      // Keep any existing decision above, but do not store another copy of an
+      // already installed proposal. An unreadable live tree still needs review.
+      const live = this._liveManifest(skillName, currentManifests);
+      if (sameManifest(live.manifest, proposed)) {
+        throw new SkillDraftError('NO_CHANGES', 'Generated skill package already matches the live package');
+      }
     }
 
     const id = this._newId('draft', input.id);
@@ -797,17 +1018,31 @@ class SkillDraftService {
         published: null,
         rejection: null,
       };
-      this._addSource(record, input);
+      record.behaviorSummary = skillBehaviorSummary(temporary, record);
+      updateLearningEvidence(this, temporary, record, input.learningContext, rebasedFrom, parseSkillFrontmatter);
+      this._recordSources(record, input, rebasedFrom);
+      if (record.learning) this._learningMarker(learningDirectory(this.learningRoot, record), id, true);
+      this._trackProposal(input.sourceRef, id);
       fs.writeFileSync(path.join(temporary, 'record.json'), JSON.stringify(record, null, 2), 'utf8');
       fs.renameSync(temporary, finalDirectory);
-      return this._viewRecord(record);
+      if (transaction) transaction.undo = () => fs.rmSync(finalDirectory, { recursive: true, force: true });
+      return this._viewRecord(record, currentManifests);
     } catch (error) {
       fs.rmSync(temporary, { recursive: true, force: true });
       throw error;
     }
   }
 
-  _addSource(record, input) {
+  _recordSources(record, input, origin) {
+    if (origin && (record.id === origin.id || record.rebasedFrom?.includes(origin.id))) return false;
+    if (origin) {
+      record.rebasedFrom = [...(record.rebasedFrom || []), origin.id];
+      for (const source of draftSourceFields(origin).sources) this._addSource(record, source, source.count || 1);
+    } else this._addSource(record, input);
+    return true;
+  }
+
+  _addSource(record, input, count = 1) {
     if (!Array.isArray(record.sources)) {
       record.sources = [{ sourceRef: clone(record.sourceRef), note: record.note || '', at: record.createdAt, count: record.sourceCount || 1 }];
     }
@@ -815,8 +1050,8 @@ class SkillDraftService {
     const note = String(input.note || '').trim().slice(0, 1000);
     const previous = record.sources.find((source) => JSON.stringify(source.sourceRef) === JSON.stringify(sourceRef) && source.note === note);
     const at = this._at();
-    if (previous) { previous.count = (previous.count || 1) + 1; previous.lastAt = at; }
-    else record.sources.push({ sourceRef, note, at, count: 1 });
+    if (previous) { previous.count = (previous.count || 1) + count; previous.lastAt = at; }
+    else record.sources.push({ sourceRef, note, at: input.at || at, count });
     record.sourceCount = record.sources.reduce((count, source) => count + (source.count || 1), 0);
     record.updatedAt = at;
   }
@@ -832,8 +1067,7 @@ class SkillDraftService {
       .filter((record) => record && SAFE_ID.test(record.id) && SAFE_SKILL_NAME.test(record.skillName))
       .filter((record) => !filter.status || record.status === filter.status)
       .filter((record) => !filter.skillName || record.skillName === filter.skillName)
-      .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))
-      .map(clone);
+      .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
   }
 
   listDrafts(filter = {}) {
@@ -843,7 +1077,100 @@ class SkillDraftService {
     return this._listRecords(filter).map((record) => this._viewRecord(record, currentManifests));
   }
 
+  listSummaries(filter = {}) {
+    return this._listRecords(filter).map(reviewSummary);
+  }
+
+  observeTaskCompletion(context) {
+    if (!context?.conversationId || !context.runId) return [];
+    const updated = [];
+    for (const record of this._learningRecords(observationDirectories(this.learningRoot, context))) {
+      const observed = draftSourceFields(record).sources.some(({ sourceRef }) => sourceRef?.type === 'sdk-proposal'
+        && sourceRef.conversationId === context.conversationId && sourceRef.runId === context.runId);
+      if ((observed || record.learning) && updateLearningEvidence(this, this._draftDir(record.id), record, context, null, parseSkillFrontmatter)) {
+        this._writeRecord(record);
+        updated.push({ ...this._viewRecord(record), deduplicated: true });
+      }
+      if (observed) this._learningMarker(proposalDirectory(this.learningRoot, context), record.id, false);
+    }
+    return updated;
+  }
+
+  generationIssues() {
+    const issues = new Map();
+    for (const record of this._listRecords({ status: 'draft' })) {
+      if (record.validation?.ok !== false || issues.has(record.skillName)) continue;
+      const errors = (record.validation.errors || []).slice(0, 2).map(({ code, file, message }) => ({
+        code, file: String(file || '').slice(0, 140), message: String(message || '').slice(0, 170),
+      }));
+      if (errors.length) issues.set(record.skillName, { skillName: record.skillName, errors });
+      if (issues.size === 12) break;
+    }
+    return [...issues.values()];
+  }
+
+  reviewCandidates(ids) {
+    if (!Array.isArray(ids)) throw new SkillDraftError('INVALID_ID', 'Expected a list of draft ids');
+    const items = [];
+    const currentManifests = new Map();
+    for (const id of new Set(ids)) {
+      assertSafeId(id, 'draft id');
+      let record;
+      // A record can be removed or become unreadable between listing and
+      // verification. Isolate it just as the full directory listing does.
+      try { record = this._readRecord(id); } catch (_) { continue; }
+      if (!record || record.id !== id || !SAFE_SKILL_NAME.test(record.skillName)) continue;
+      const { validation, ...state } = this._readiness(record, currentManifests);
+      const { ok, errors, warnings } = validation;
+      if (!record.behaviorSummary && ok) record.behaviorSummary = skillBehaviorSummary(this._draftDir(id), record);
+      items.push({ ...reviewSummary(record), ...state, validation: { ok, errors, warnings } });
+    }
+    return items;
+  }
+
   getDraft(id) { const record = this._readRecord(id); return record ? this._viewRecord(record) : null; }
+
+  reconcileCandidates(ids) {
+    const items = new Map();
+    for (const item of this.reviewCandidates(ids)) {
+      if (items.has(item.id)) continue;
+      items.set(item.id, item.status === 'draft' ? item : { ...item, readiness: item.status });
+      if (item.status !== 'draft' || (!item.canReconcileRepair && !['stale', 'already_applied'].includes(item.readiness))) continue;
+      try {
+        const result = this.rebaseDraft(item.id, { expectedCurrentTreeHash: item.currentTreeHash }, true);
+        const previous = result.previous;
+        items.set(item.id, { ...item, status: previous.status, updatedAt: previous.updatedAt,
+          readiness: previous.status, canPublish: false, reconciled: true });
+        if (result.draft.id !== item.id) {
+          const next = result.draft;
+          const { ok, errors, warnings } = next.validation;
+          if (!next.behaviorSummary && ok) next.behaviorSummary = skillBehaviorSummary(this._draftDir(next.id), next);
+          items.set(next.id, { ...reviewSummary(next), readiness: next.status === 'draft' ? next.readiness : next.status,
+            canPublish: next.canPublish, currentTreeHash: next.currentTreeHash, baseMatches: next.baseMatches,
+            validation: { ok, errors, warnings }, reconciled: true });
+        }
+      } catch (error) {
+        if (['REBASE_STALE', 'DRAFT_INVALID', 'PACKAGE_CHANGED', 'PACKAGE_NOT_FOUND', 'ENOENT'].includes(error.code)) {
+          // The filesystem changed during the snapshot. Only fresh validation
+          // can describe this state; the next change/open can try again.
+          for (const fresh of this.reviewCandidates([item.id])) items.set(item.id, fresh);
+          continue;
+        }
+        if (!['REBASE_CONFLICT', 'MERGED_PACKAGE_INVALID', 'CASE_COLLISION', 'PACKAGE_TOO_LARGE', 'INVALID_RESOLUTION', 'UNSAFE_PACKAGE_PATH'].includes(error.code)) throw error;
+        const conflict = error.code === 'REBASE_CONFLICT' && !item.canReconcileRepair;
+        const record = this._requireRecord(item.id);
+        const issue = { readiness: conflict ? 'conflict' : 'invalid', currentTreeHash: item.currentTreeHash,
+          fingerprint: item.fingerprint, code: error.code, message: error.message };
+        if (error.code === 'MERGED_PACKAGE_INVALID') issue.errors = error.details.slice(0, 3);
+        record.reconcileIssue = issue;
+        this._writeRecord(record);
+        items.set(item.id, { ...item, readiness: issue.readiness, canPublish: false, canReconcileRepair: false, reconciled: true,
+          validation: conflict || item.canReconcileRepair ? item.validation : { ...item.validation, ok: false,
+            errors: issue.errors || [validationIssue(issue.code, issue.message)] } });
+      }
+    }
+    return [...items.values()];
+  }
 
   diffDraft(id) {
     const record = this._requireRecord(id);
@@ -918,7 +1245,16 @@ class SkillDraftService {
       validation.ok = false;
       validation.errors.push(validationIssue(error.code || 'DRAFT_BASE_INVALID', error.message));
     }
-    return clone(validation);
+    return validation;
+  }
+
+  _liveManifest(skillName, cache) {
+    if (cache?.has(skillName)) return cache.get(skillName);
+    let snapshot;
+    try { snapshot = { manifest: scanPackage(this._skillDir(skillName), { allowMissing: true }) }; }
+    catch (error) { snapshot = { error }; }
+    cache?.set(skillName, snapshot);
+    return snapshot;
   }
 
   _readiness(record, currentManifests = null) {
@@ -926,35 +1262,40 @@ class SkillDraftService {
     let current = null;
     try {
       validation = this._validateRecord(record);
-      if (currentManifests && currentManifests.has(record.skillName)) {
-        const cached = currentManifests.get(record.skillName);
-        if (cached.error) throw cached.error;
-        current = cached.manifest;
-      } else {
-        try {
-          current = scanPackage(this._skillDir(record.skillName), { allowMissing: true });
-          if (currentManifests) currentManifests.set(record.skillName, { manifest: current });
-        } catch (error) {
-          if (currentManifests) currentManifests.set(record.skillName, { error });
-          throw error;
-        }
-      }
+      const live = this._liveManifest(record.skillName, currentManifests);
+      if (live.error) throw live.error;
+      current = live.manifest;
     } catch (error) {
       validation = validation || { ok: false, errors: [], warnings: [] };
       validation.ok = false;
       validation.errors.push(validationIssue(error.code || 'PACKAGE_UNREADABLE', error.message));
     }
     const baseMatches = sameManifest(current, record.base);
-    const readiness = !validation.ok ? 'invalid' : sameManifest(current, record.proposed) ? 'already_applied' : baseMatches ? 'ready' : 'stale';
-    return { validation, readiness, baseMatches, currentTreeHash: current && current.treeHash, canPublish: record.status === 'draft' && readiness === 'ready' };
+    let readiness = !validation.ok ? 'invalid' : sameManifest(current, record.proposed) ? 'already_applied' : baseMatches ? 'ready' : 'stale';
+    const issue = record.reconcileIssue;
+    const checked = issue && current && issue.currentTreeHash === current.treeHash
+      && issue.fingerprint === draftFingerprint(record.skillName, record.base, record.proposed);
+    if (readiness === 'stale' && checked) {
+      if (issue.readiness === 'conflict') readiness = 'conflict';
+      if (issue.readiness === 'invalid') {
+        readiness = 'invalid';
+        validation.ok = false;
+        validation.errors.push(...(issue.errors || [validationIssue(issue.code, issue.message)]));
+      }
+    }
+    // A newly installed support file may satisfy a broken link. Recheck only
+    // intact snapshots and only once per changed live tree. Corruption or a
+    // malformed instruction is never repaired by guessing at new content.
+    const canReconcileRepair = readiness === 'invalid' && !checked && !baseMatches && !!current?.exists
+      && !sameManifest(current, record.proposed) && validation.errors.length > 0
+      && validation.errors.every(error => error.code === 'BROKEN_REFERENCE');
+    return { validation, readiness, baseMatches, currentTreeHash: current && current.treeHash,
+      canReconcileRepair, canPublish: record.status === 'draft' && readiness === 'ready' };
   }
 
   _viewRecord(record, currentManifests = null) {
     const view = clone(record);
-    if (!view.sourceCount) view.sourceCount = 1;
-    if (!Array.isArray(view.sources)) view.sources = [{ sourceRef: clone(view.sourceRef), note: view.note || '', at: view.createdAt, count: view.sourceCount }];
-    if (!view.fingerprint) view.fingerprint = draftFingerprint(view.skillName, view.base, view.proposed);
-    return { ...view, ...this._readiness(record, currentManifests) };
+    return { ...view, ...draftSourceFields(view), ...this._readiness(record, currentManifests) };
   }
 
   validateDraft(id) {
@@ -962,7 +1303,66 @@ class SkillDraftService {
     return { ...validation, ...readiness };
   }
 
-  rebaseDraft(id, options = {}) {
+  resolveAndPublish(id, options) {
+    if (!options || !Object.hasOwn(options, 'expectedCurrentTreeHash') || !Object.hasOwn(options, 'resolutions')) {
+      throw new SkillDraftError('REBASE_EXPECTATION_REQUIRED', '请先核对当前版本和需要采用的改动。');
+    }
+    return this.rebaseDraft(id, options, false, true);
+  }
+
+  rememberInstruction({ skillName, rule, conversationId, runId }) {
+    assertSafeSkillName(skillName);
+    assertSafeId(conversationId, 'conversation id');
+    assertSafeId(runId, 'run id');
+    if (typeof rule !== 'string' || !rule.trim() || rule.length > 350 || /[\r\n\x00-\x1f]/.test(rule)) {
+      throw new SkillDraftError('INVALID_INSTRUCTION', '这条长期要求需要一句完整、明确的说明。');
+    }
+    const id = 'rule_' + sha256(JSON.stringify([conversationId, runId]));
+    const prior = this._readRecord(id);
+    if (prior) {
+      if (prior.skillName !== skillName || prior.sourceRef?.type !== 'user-instruction' || prior.sourceRef.instruction !== rule) {
+        throw new SkillDraftError('INSTRUCTION_CHANGED', '本轮的技能要求已变化，请重新确认。');
+      }
+      if (prior.status === 'published') return { alreadySaved: true };
+      if (prior.status !== 'draft') throw new SkillDraftError('INVALID_DRAFT_STATE', '这条要求已经处理。');
+      return this.publishDraft(id);
+    }
+    const liveRoot = this._skillDir(skillName);
+    const temporary = path.join(this.draftRecordsDir, '.instruction-' + randomToken());
+    const transaction = { separateRecord: true };
+    try {
+      const base = copyPackage(liveRoot, temporary);
+      const file = path.join(temporary, 'SKILL.md');
+      const raw = fs.readFileSync(file, 'utf8');
+      const { body } = parseSkillFrontmatter(raw);
+      for (const line of skillProseLines(body)) {
+        if (line === rule) return { alreadySaved: true };
+      }
+      const header = raw.match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n/);
+      if (!header) throw new SkillDraftError('INVALID_FRONTMATTER', '无法定位技能正文。');
+      const newline = header[0].includes('\r\n') ? '\r\n' : '\n';
+      // Insert the user's exact sentence outside any example or code block.
+      fs.writeFileSync(file, header[0] + newline + '- ' + rule + newline + newline + raw.slice(header[0].length));
+      this.createDraft({ id, skillName, stagingDir: temporary, expectedBaseTreeHash: base.treeHash,
+        sourceRef: { type: 'user-instruction', conversationId, runId, instruction: rule } }, null, transaction);
+      return this.publishDraft(id);
+    } catch (error) {
+      transaction.undo?.();
+      throw error;
+    } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
+  }
+
+  publishPresentedInstruction(receipt) {
+    const [item] = this.reviewCandidates([receipt.id]);
+    if (!item || !item.canPublish || item.skillName !== receipt.skillName || item.fingerprint !== receipt.fingerprint
+        || !item.learning?.eligible || item.learning.rule !== receipt.rule
+        || !item.learning.contexts.some(context => context.runId === receipt.runId && context.conversationId === receipt.conversationId)) {
+      throw new SkillDraftError('SKILL_SUGGESTION_CHANGED', '先前看到的做法已经变化，继续使用当前版本。');
+    }
+    return this.publishDraft(item.id);
+  }
+
+  rebaseDraft(id, options = {}, automatic = false, publishResolution = false) {
     const record = this._requireRecord(id);
     if (record.status !== 'draft') throw new SkillDraftError('INVALID_DRAFT_STATE', 'Only pending drafts can be rebased');
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw new SkillDraftError('INVALID_RESOLUTION', 'Invalid rebase options');
@@ -994,60 +1394,84 @@ class SkillDraftService {
       return { base, proposed };
     };
     const scannedDraft = assertStored();
+    const archiveMerged = reason => {
+      assertCurrent();
+      const at = this._at();
+      record.status = 'merged';
+      record.updatedAt = at;
+      record.merged = { at, currentTreeHash: current.treeHash, reason };
+      this._writeRecord(record);
+      const previous = this._viewRecord(record);
+      return { ok: true, draft: previous, previous, alreadyApplied: true };
+    };
+    // Exact matches can be archived without allocating a second on-disk copy
+    // of the live library. Check the live state after the stored manifests.
+    if (sameManifest(current, scannedDraft.proposed) && !Object.keys(resolutions).length) {
+      return archiveMerged('already-applied');
+    }
     const temporary = path.join(this.draftRecordsDir, `.rebasing-${record.id}-${randomToken()}`);
     const baselineDir = path.join(temporary, 'baseline');
     const currentRoot = path.join(baselineDir, record.skillName);
     fs.mkdirSync(baselineDir, { recursive: true });
+    const transaction = {};
+    const requireValidMerge = root => {
+      const validation = validateSkillPackage(root, { skillName: record.skillName });
+      if (!validation.ok) throw new SkillDraftError('MERGED_PACKAGE_INVALID', '整理后的技能包仍需修复', validation.errors);
+    };
     try {
       if (current.exists) copyPackage(liveRoot, currentRoot, current);
       const currentTree = packageTree(currentRoot, current);
       const { tree, conflicts } = mergePackageTrees(
         // The hash is the recorded identity; file paths always come from the
         // fresh safe scan, never from an externally editable JSON file list.
-        packageTree(baseRoot, scannedDraft.base), currentTree, packageTree(proposedRoot, scannedDraft.proposed), resolutions,
+        packageTree(baseRoot, scannedDraft.base), currentTree, packageTree(proposedRoot, scannedDraft.proposed), resolutions, !automatic,
       );
       assertStored();
       assertCurrent();
       if (conflicts.length) throw new SkillDraftError('REBASE_CONFLICT', 'Review the files changed in both versions before creating a new draft', { draftId: record.id, currentTreeHash: current.treeHash, conflicts });
 
       if (sameNode(tree, currentTree)) {
-        const at = this._at();
-        record.status = 'merged';
-        record.updatedAt = at;
-        record.merged = { at, currentTreeHash: current.treeHash, reason: sameManifest(current, record.proposed) ? 'already-applied' : 'rebase-kept-current' };
-        this._writeRecord(record);
-        const previous = this._viewRecord(record);
-        return { ok: true, draft: previous, previous, alreadyApplied: true };
+        if (automatic && current.exists) requireValidMerge(currentRoot);
+        return archiveMerged(hasResolutions ? 'rebase-kept-current' : 'already-applied');
       }
 
       const mergedRoot = path.join(temporary, 'proposed');
       writeMergedTree(mergedRoot, tree);
       // Scan before creating a candidate to reject structural/case collisions,
       // reserved paths, links, and oversized resolutions with the normal rules.
-      scanPackage(mergedRoot);
       assertStored();
       assertCurrent();
+      if (publishResolution) {
+        const validation = validateSkillPackage(mergedRoot, { skillName: record.skillName });
+        if (!validation.ok) throw new SkillDraftError('MERGED_PACKAGE_INVALID', '所选改动未通过校验', validation.errors);
+        return this._publishPackage(record, mergedRoot, validation.manifest, current, validation);
+      }
+      if (automatic) requireValidMerge(mergedRoot);
+      else scanPackage(mergedRoot);
       const candidate = this.createDraft({
         skillName: record.skillName,
         stagingDir: mergedRoot,
         baseDir: baselineDir,
-        sourceRef: { type: 'rebase', draftId: record.id, sourceRef: clone(record.sourceRef) },
+        sourceRef: clone(record.sourceRef),
         note: record.note,
-      });
+      }, record, transaction);
       assertCurrent();
       // An unchanged baseline can deduplicate to this very candidate. It is
       // already reviewable and must never point to itself as superseded.
       if (candidate.id === record.id) return { ok: true, draft: candidate, previous: candidate, alreadyApplied: false };
-      const next = this._requireRecord(candidate.id);
-      next.rebasedFrom = [...new Set([...(Array.isArray(next.rebasedFrom) ? next.rebasedFrom : []), record.id])];
-      this._writeRecord(next);
       const at = this._at();
       record.status = 'superseded';
       record.updatedAt = at;
-      record.supersededBy = next.id;
-      record.superseded = { at, draftId: next.id, currentTreeHash: current.treeHash };
+      record.supersededBy = candidate.id;
+      record.superseded = { at, draftId: candidate.id, currentTreeHash: current.treeHash };
       this._writeRecord(record);
-      return { ok: true, draft: this._viewRecord(next), previous: this._viewRecord(record), alreadyApplied: false };
+      transaction.undo = null;
+      return { ok: true, draft: candidate, previous: this._viewRecord(record), alreadyApplied: false };
+    } catch (error) {
+      // This queue still owns the candidate; a failed final baseline check or
+      // archive write must not leave an extra suggestion or source behind.
+      transaction.undo?.();
+      throw error;
     } finally {
       fs.rmSync(temporary, { recursive: true, force: true });
     }
@@ -1109,7 +1533,7 @@ class SkillDraftService {
         reason: input.reason || 'manual',
         draftId: input.draftId || null,
         snapshot,
-        replacedBy: null,
+        replacedBy: input.replacedBy || null,
         rollback: null,
       };
       fs.writeFileSync(path.join(temporary, 'version.json'), JSON.stringify(metadata, null, 2), 'utf8');
@@ -1217,24 +1641,22 @@ class SkillDraftService {
     if (!validation.ok) {
       throw new SkillDraftError('DRAFT_INVALID', 'The skill draft did not pass static validation', validation.errors);
     }
+    return this._publishPackage(record, path.join(this._draftDir(record.id), 'proposed'), record.proposed, record.base, validation);
+  }
+
+  _publishPackage(record, packageRoot, proposed, baseline, validation) {
     this._assertCallNameUnique(
       validation.frontmatter && validation.frontmatter.name,
       record.skillName,
     );
     const history = this._captureHistory(record.skillName, {
-      expectedManifest: record.base,
+      expectedManifest: baseline,
+      replacedBy: { exists: true, treeHash: proposed.treeHash },
       reason: 'publish-preimage',
       draftId: record.id,
     });
-    const publishedManifest = this._replaceLive(
-      record.skillName,
-      path.join(this._draftDir(record.id), 'proposed'),
-      record.proposed,
-      record.base,
-    );
-    history.replacedBy = { exists: true, treeHash: publishedManifest.treeHash };
+    const publishedManifest = this._replaceLive(record.skillName, packageRoot, proposed, baseline);
     history.replacedAt = this._at();
-    this._writeHistory(history);
     record.status = 'published';
     record.updatedAt = history.replacedAt;
     record.published = {
@@ -1242,21 +1664,78 @@ class SkillDraftService {
       historyVersionId: history.id,
       treeHash: publishedManifest.treeHash,
     };
-    this._writeRecord(record);
+    try {
+      this._writeHistory(history);
+      this._writeRecord(record);
+    } catch (error) {
+      // The preimage already contains the replacement hash, so it remains
+      // usable even after a crash. Never undo an intervening external edit.
+      if (baseline.exists) {
+        const previous = path.join(this._historySkillDir(record.skillName), history.id, 'package');
+        this._replaceLive(record.skillName, previous, baseline, publishedManifest);
+      } else this._removeLive(record.skillName, publishedManifest);
+      // The rollback succeeded and the draft is still pending. Only retain a
+      // recovery snapshot when the live state could not be restored.
+      fs.rmSync(path.join(this._historySkillDir(record.skillName), history.id), { recursive: true, force: true });
+      throw error;
+    }
     return { draft: this._viewRecord(record), history: clone(history) };
   }
 
   rejectDraft(id, reason = '') {
-    const record = this._requireRecord(id);
+    let record = this._requireRecord(id);
     if (record.status !== 'draft') {
       throw new SkillDraftError('INVALID_DRAFT_STATE', 'Only pending drafts can be rejected');
     }
     const at = this._at();
+    record = this._foldDecisionCopies(record, at);
     record.status = 'rejected';
     record.updatedAt = at;
     record.rejection = { at, reason: String(reason || '').trim().slice(0, 1000) };
     this._writeRecord(record);
     return this._viewRecord(record);
+  }
+
+  restore(id) {
+    let record = this._requireRecord(id);
+    if (record.status !== 'rejected') throw new SkillDraftError('INVALID_DRAFT_STATE', 'Only ignored drafts can be restored');
+    const at = this._at();
+    record = this._foldDecisionCopies(record, at);
+    record.restored = { at, rejection: record.rejection };
+    record.updatedAt = at;
+    record.status = 'draft';
+    this._writeRecord(record);
+    return this._viewRecord(record);
+  }
+
+  _foldDecisionCopies(record, at) {
+    const matches = [...this._matchingRecords(record.skillName, record.base, record.proposed, ['draft', 'rejected'])];
+    if (!matches.some(match => match.id === record.id)) return record;
+    // The user can retry on any still-visible copy after an interrupted fold.
+    record = matches.find(match => match.status === record.status && match.consolidatedFrom?.includes(record.id)) || record;
+    const copies = matches.filter(match => match.id !== record.id);
+    if (!copies.length) return record;
+    const folded = new Set(record.consolidatedFrom || []);
+    for (const copy of copies) {
+      if (folded.has(copy.id)) continue;
+      for (const source of draftSourceFields(copy).sources) this._addSource(record, source, source.count || 1);
+      folded.add(copy.id);
+    }
+    // Keep the selected record in its old state until the last copy is folded.
+    // A retry after any write failure can complete the decision without losing
+    // sources, double counting them, or leaving two actionable copies.
+    if (folded.size !== (record.consolidatedFrom || []).length) {
+      record.consolidatedFrom = [...folded];
+      this._writeRecord(record);
+    }
+    for (const copy of copies) {
+      copy.status = 'superseded';
+      copy.updatedAt = at;
+      copy.supersededBy = record.id;
+      copy.superseded = { at, draftId: record.id, reason: 'identical-candidate' };
+      this._writeRecord(copy);
+    }
+    return record;
   }
 
   rollback(skillName, versionId, options = {}) {
@@ -1328,6 +1807,7 @@ module.exports = {
   SkillDraftService,
   SkillDraftError,
   scanPackage,
+  copyPackage,
   compareManifests,
   parseSkillFrontmatter,
   validateSkillPackage,

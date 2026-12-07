@@ -1,11 +1,15 @@
 'use strict';
 
 const path = require('node:path');
+const fs = require('node:fs');
+const { observationDirectories } = require('./skill-learning-evidence');
 const { Worker } = require('node:worker_threads');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { unpackPath } = require('../app/paths');
 
-const MUTATIONS = new Set(['createDraft', 'publish', 'reject', 'rebaseDraft', 'rollback', 'stageProposals']);
+const MUTATIONS = new Set(['observeTaskCompletion', 'createDraft', 'publish', 'reject', 'restore', 'rebaseDraft', 'resolveAndPublish', 'rememberInstruction', 'publishPresentedInstruction', 'reconcileCandidates', 'rollback', 'stageProposals']);
+const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const REVIEW_SLICE_SIZE = 3;
 const workerRoot = unpackPath(__dirname);
 function failure(message, code) { return Object.assign(new Error(message), { code }); }
 
@@ -18,6 +22,8 @@ class SkillDraftClient {
     this.options = { skillsDir: path.resolve(options.skillsDir), draftsDir: path.resolve(options.draftsDir),
       stagingRoot: path.resolve(options.stagingRoot || path.join(options.draftsDir, 'sdk-proposals')) };
     this.worker = null;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.idleTimer = null;
     this.queue = [];
     this.active = null;
     this.sequence = 0;
@@ -68,8 +74,9 @@ class SkillDraftClient {
     worker.once('error', error => this._failed(worker, error));
     worker.once('exit', code => {
       if (this.worker !== worker) return;
-      if (!this.closeSent || code !== 0) this._failed(worker, failure(`技能草稿后台进程已退出 (${code})`, 'SKILL_DRAFT_WORKER_FAILED'));
+      if (!this.closeSent) this._failed(worker, failure(`技能草稿后台进程已退出 (${code})`, 'SKILL_DRAFT_WORKER_FAILED'));
       this.worker = null;
+      this.closeSent = false;
       this.workerFailed = false;
       this._pump();
     });
@@ -78,8 +85,10 @@ class SkillDraftClient {
   }
 
   _failed(worker, cause) {
-    if (this.worker !== worker || this.workerFailed) return;
+    // Requests arriving after a graceful close was sent belong to the next worker.
+    if (this.worker !== worker || this.workerFailed || this.closeSent) return;
     this.workerFailed = true;
+    this._cancelIdleTimer();
     if (this.active?.kind === 'worker') {
       const mutation = MUTATIONS.has(this.active.method);
       this.active.reject(failure(mutation
@@ -92,17 +101,32 @@ class SkillDraftClient {
     // An error event precedes worker exit. Keep that instance reserved until exit.
   }
 
+  _cancelIdleTimer() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+  }
+
+  _closeWorker() {
+    this.closeSent = true;
+    this.worker.ref();
+    this.worker.postMessage({ type: 'close' });
+  }
+
   _pump() {
-    if (this.active || this.workerFailed) return;
+    this._cancelIdleTimer();
+    // Wait for exit before dispatching work that arrived during idle retirement.
+    if (this.active || this.workerFailed || this.closeSent) return;
     if (!this.queue.length) {
-      if (this.closing) {
-        if (!this.worker) { this.resolveClose?.(); return; }
-        if (!this.closeSent) {
-          this.closeSent = true;
-          this.worker.ref();
-          this.worker.postMessage({ type: 'close' });
-        }
-      } else this.worker?.unref();
+      if (!this.worker) { this.resolveClose?.(); return; }
+      if (this.closing) this._closeWorker();
+      else {
+        this.worker.unref();
+        this.idleTimer = setTimeout(() => {
+          this.idleTimer = null;
+          this._closeWorker();
+        }, this.idleTimeoutMs);
+        this.idleTimer.unref();
+      }
       return;
     }
     const request = this.queue.shift();
@@ -148,6 +172,45 @@ class SkillDraftClient {
   }
 
   list(filter) { return this._request('list', [filter]); }
+  hasLearningIndex() {
+    // A generation request still in the worker may be about to create the
+    // first SDK marker. Queue the observation behind it in that case.
+    return !!(this.active || this.queue.length) || fs.existsSync(path.join(this.options.draftsDir, 'learning-index'));
+  }
+
+  observeTaskCompletion(context) {
+    const root = path.join(this.options.draftsDir, 'learning-index');
+    if (!this.active && !this.queue.length && !observationDirectories(root, context).some(dir => fs.existsSync(dir))) return Promise.resolve([]);
+    return this._request('observeTaskCompletion', [context]);
+  }
+  generationIssues() { return this._request('generationIssues', []); }
+  listSummaries(filter) { return this._request('listSummaries', filter ? [filter] : []); }
+  reviewCandidates(ids) { return this._candidateSlices('reviewCandidates', ids); }
+  reconcileCandidates(ids) { return this._candidateSlices('reconcileCandidates', ids); }
+  async reconcileSkill(skillName) {
+    if (typeof skillName !== 'string' || !skillName.trim()) throw failure('Expected a skill name', 'INVALID_SKILL_NAME');
+    const pending = await this.listSummaries({ skillName, status: 'draft' });
+    return this.reconcileCandidates(pending.map(item => item.id));
+  }
+  async _candidateSlices(method, ids) {
+    if (!Array.isArray(ids)) throw failure('Expected a list of draft ids', 'INVALID_ID');
+    const unique = [...new Set(ids)];
+    if (!unique.length) return [];
+    if (unique.length <= REVIEW_SLICE_SIZE) return this._request(method, [unique]);
+    // Only submit a short read at a time. Opening a diff or publishing a draft
+    // can then use its place in the FIFO before the next background read.
+    const items = [];
+    for (let start = 0; start < unique.length; start += REVIEW_SLICE_SIZE) {
+      const part = unique.slice(start, start + REVIEW_SLICE_SIZE);
+      items.push(...await this._request(method, [part]));
+    }
+    if (method === 'reviewCandidates') return items;
+    const latest = new Map();
+    for (const item of items) {
+      latest.set(item.id, latest.get(item.id)?.reconciled ? { ...item, reconciled: true } : item);
+    }
+    return [...latest.values()];
+  }
   get(id) { return this._request('get', [id]); }
   diff(id) { return this._request('diff', [id]); }
   validate(id) { return this._request('validate', [id]); }
@@ -155,10 +218,17 @@ class SkillDraftClient {
   // These synchronous callbacks commit host metadata before another queued edit.
   // They run only after a successful worker receipt and are never sent to the worker.
   publish(id, onCommitted) { return this._request('publish', [id], null, onCommitted); }
+  rememberInstruction(input, onCommitted) { return this._request('rememberInstruction', [input], null, onCommitted); }
+  publishPresentedInstruction(receipt, onCommitted) { return this._request('publishPresentedInstruction', [receipt], null, onCommitted); }
   reject(id, reason) { return this._request('reject', [id, reason]); }
+  restore(id) { return this._request('restore', [id]); }
   rebaseDraft(id, options) { return this._request('rebaseDraft', [id, options]); }
+  resolveAndPublish(id, options, onCommitted) { return this._request('resolveAndPublish', [id, options], null, onCommitted); }
   rollback(name, version, options, onCommitted) { return this._request('rollback', [name, version, options], null, onCommitted); }
   listHistory(name) { return this._request('listHistory', [name]); }
+  captureGenerationLibrary(input) { return this._request('captureGenerationLibrary', [input]); }
+  freezeGenerationBase(input) { return this._request('freezeGenerationBase', [input]); }
+  auditGenerationWrites(input) { return this._request('auditGenerationWrites', [input]); }
   stageProposals(input, options) { return this._request('stageProposals', [input, options]); }
 
   // Keep host-side skill-library writes in the same FIFO as publication. Callbacks

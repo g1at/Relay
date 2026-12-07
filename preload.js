@@ -118,6 +118,17 @@ contextBridge.exposeInMainWorld('api', {
     diagnostics: input => ipcRenderer.invoke('generalPreferences:diagnostics', input || {}),
   },
 
+  storage: {
+    get: () => ipcRenderer.invoke('storage:get'),
+    refresh: () => ipcRenderer.invoke('storage:refresh'),
+    openLocation: input => ipcRenderer.invoke('storage:openLocation', input),
+    onChanged: handler => {
+      const listener = (_event, state) => handler(state);
+      ipcRenderer.on('storage:changed', listener);
+      return () => ipcRenderer.removeListener('storage:changed', listener);
+    },
+  },
+
   // 工作目录文件与交互终端；主进程校验窗口身份及文件边界。
   workspace: {
     onRuntimeChanged: handler => {
@@ -233,6 +244,11 @@ contextBridge.exposeInMainWorld('api', {
       ipcRenderer.on('history:completionChanged', listener);
       return () => ipcRenderer.removeListener('history:completionChanged', listener);
     },
+    onBackgroundTurnChanged: callback => {
+      const listener = (_event, snapshot) => callback(snapshot);
+      ipcRenderer.on('history:backgroundTurnChanged', listener);
+      return () => ipcRenderer.removeListener('history:backgroundTurnChanged', listener);
+    },
     native: input => ipcRenderer.invoke('history:native', input),
     fork: input => ipcRenderer.invoke('history:fork', input),
     subagents: input => ipcRenderer.invoke('history:subagents', input),
@@ -240,8 +256,17 @@ contextBridge.exposeInMainWorld('api', {
     list:     ()    => ipcRenderer.invoke('history:list'),
     search:   (query, limit, offset = 0) => ipcRenderer.invoke('history:search', { query, limit, offset }),
     cancelSearch: () => ipcRenderer.invoke('history:search:cancel'),
+    referenceList: input => ipcRenderer.invoke('history:referenceList', input),
+    referencePage: input => ipcRenderer.invoke('history:referencePage', input),
+    referenceSnapshot: input => ipcRenderer.invoke('history:referenceSnapshot', input),
+    referenceRead: input => ipcRenderer.invoke('history:referenceRead', input),
+    referenceCancel: () => ipcRenderer.invoke('history:referenceCancel'),
     load:     (id)  => ipcRenderer.invoke('history:load', id),
+    supportsPaging: true,
+    loadPage: (id, options) => ipcRenderer.invoke('history:loadPage', id, options),
     save:     (conv)=> ipcRenderer.invoke('history:save', conv),
+    supportsDelta: true,
+    saveDelta: input => ipcRenderer.invoke('history:saveDelta', input),
     updateCreationComposer: input => ipcRenderer.invoke('history:updateCreationComposer', input),
     recoverTurn: (id, runId) => ipcRenderer.invoke('history:recoverTurn', { id, runId }),
     completeTurn: (id, runId, turnTs, payload) => ipcRenderer.invoke('history:completeTurn', { id, runId, turnTs, payload }),
@@ -301,9 +326,6 @@ contextBridge.exposeInMainWorld('api', {
   // 品牌自定义(侧边栏左上角 logo + 名称)
   brand: {
     get:       ()     => ipcRenderer.invoke('brand:get'),
-    setName:   (name) => ipcRenderer.invoke('brand:setName', name),
-    pickLogo:  ()     => ipcRenderer.invoke('brand:pickLogo'),
-    resetLogo: ()     => ipcRenderer.invoke('brand:resetLogo'),
     pickLogoPreview: () => ipcRenderer.invoke('brand:pickLogoPreview'),
     discardLogoPreview: (previewId) => ipcRenderer.invoke('brand:discardLogoPreview', previewId),
     saveProfile: (profile) => ipcRenderer.invoke('brand:saveProfile', profile),
@@ -336,6 +358,7 @@ contextBridge.exposeInMainWorld('api', {
 
   // 技能生命周期(Curator):用量遥测 + 闲置标记 + 置顶/归档/恢复 + 自动提炼
   skills: {
+    rememberInstruction: ({ conversationId, runId, turnIndex }) => ipcRenderer.invoke('skills:rememberInstruction', { conversationId, runId, turnIndex }),
     overview:     (options)       => ipcRenderer.invoke('skills:overview', options),
     backfillMetadata:()           => ipcRenderer.invoke('skills:backfillMetadata'),
     pin:          (name, pinned)  => ipcRenderer.invoke('skills:pin', { name, pinned }),
@@ -344,12 +367,9 @@ contextBridge.exposeInMainWorld('api', {
     deleteArchived:(name)         => ipcRenderer.invoke('skills:deleteArchived', { name }),
     setStaleDays: (days)          => ipcRenderer.invoke('skills:setStaleDays', { days }),
     // 二期:自动提炼技能(强信号即时触发、每 N 轮兜底)+ 配置读写
-    autoReview:      (conversationText, workingDir, triggerReason) => ipcRenderer.invoke('skills:autoReview', { conversationText, workingDir, triggerReason }),
+    autoReview:      (conversationText, workingDir, triggerReason, task) => ipcRenderer.invoke('skills:autoReview', { conversationText, workingDir, triggerReason, task }),
     getReviewConfig: ()                  => ipcRenderer.invoke('skills:getReviewConfig'),
     setReviewConfig: (cfg)               => ipcRenderer.invoke('skills:setReviewConfig', cfg),
-    // 三期:技能体检(伞状合并)——建 builtin 定时任务时取技能目录 + 体检 prompt
-    getDir:          ()                  => ipcRenderer.invoke('skills:getDir'),
-    curatorPrompt:   ()                  => ipcRenderer.invoke('skills:curatorPrompt'),
     onUsageUpdated:  (handler)            => {
       const fn = (_event, payload) => handler(payload);
       ipcRenderer.on('skills:usageUpdated', fn);
@@ -358,12 +378,21 @@ contextBridge.exposeInMainWorld('api', {
   },
   // Skill Curator 只产出待审核草稿；发布与回滚都必须由用户显式操作。
   skillDrafts: {
+    afterTurn: (reference) => ipcRenderer.invoke('skillDrafts:afterTurn', reference),
+    presented: token => ipcRenderer.invoke('skillDrafts:presented', token),
+    skipPresented: token => ipcRenderer.invoke('skillDrafts:skipPresented', token),
+    publishPresented: token => ipcRenderer.invoke('skillDrafts:publishPresented', token),
     list: (filter) => ipcRenderer.invoke('skillDrafts:list', filter || {}),
+    listSummaries: () => ipcRenderer.invoke('skillDrafts:listSummaries'),
+    reviewCandidates: (ids) => ipcRenderer.invoke('skillDrafts:reviewCandidates', ids),
+    reconcileCandidates: (ids) => ipcRenderer.invoke('skillDrafts:reconcileCandidates', ids),
     diff: (id) => ipcRenderer.invoke('skillDrafts:diff', id),
     validate: (id) => ipcRenderer.invoke('skillDrafts:validate', id),
     rebase: (id, options) => ipcRenderer.invoke('skillDrafts:rebase', { id, options: options || {} }),
+    resolveAndPublish: (id, options) => ipcRenderer.invoke('skillDrafts:resolveAndPublish', { id, options }),
     publish: (id) => ipcRenderer.invoke('skillDrafts:publish', id),
     reject: (id, reason) => ipcRenderer.invoke('skillDrafts:reject', { id, reason }),
+    restore: (id) => ipcRenderer.invoke('skillDrafts:restore', id),
     history: (skillName) => ipcRenderer.invoke('skillDrafts:history', skillName),
     rollback: (skillName, versionId, options) => ipcRenderer.invoke('skillDrafts:rollback', {
       skillName, versionId, options: options || {},
@@ -382,12 +411,13 @@ contextBridge.exposeInMainWorld('api', {
     learningStatus: () => ipcRenderer.invoke('memory:learningStatus'),
     archived: () => ipcRenderer.invoke('memory:archived'),
     read: (file) => ipcRenderer.invoke('memory:read', file),
-    write: (file, content, expectedRevision) => ipcRenderer.invoke('memory:write', { file, content, expectedRevision }),
+    write: (file, content, expectedRevision, options) => ipcRenderer.invoke('memory:write', { file, content, expectedRevision, options }),
     setPinned: (file, pinned) => ipcRenderer.invoke('memory:setPinned', { file, pinned }),
     setStatus: (file, status, expectedRevision) => ipcRenderer.invoke('memory:setStatus', { file, status, expectedRevision }),
     remove: (file, expectedRevision) => ipcRenderer.invoke('memory:remove', { file, expectedRevision }),
     purge: (file, expectedArchiveId) => ipcRenderer.invoke('memory:purge', { file, expectedArchiveId }),
-    undo: (file, undoId, expectedRevision) => ipcRenderer.invoke('memory:undo', { file, undoId, expectedRevision }),
+    purgeInactive: (file, expectedRevision) => ipcRenderer.invoke('memory:purgeInactive', { file, expectedRevision }),
+    undo: (file, undoId, expectedRevision, turn) => ipcRenderer.invoke('memory:undo', { file, undoId, expectedRevision, turn }),
     restoreArchived: (file, archiveId) => ipcRenderer.invoke('memory:restoreArchived', { file, archiveId }),
     revealFile: (file) => ipcRenderer.invoke('memory:revealFile', file),
   },

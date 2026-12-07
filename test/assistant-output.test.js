@@ -317,7 +317,7 @@ test('separate input results become complete answers only at job-done and surviv
   assert.deepEqual(state.answers.map(answer => answer.userMessageIds), [['question-a'], ['question-b']]);
   assert.deepEqual(output.processItems(state), []);
   const restored = output.createState(output.serialize(state));
-  assert.equal(restored.version, 5);
+  assert.equal(restored.version, 7);
   assert.deepEqual(restored.answers, state.answers);
   assert.equal(restored.final, state.final);
 });
@@ -330,6 +330,27 @@ test('without a known user supplement ordinary runs retain their single final an
   assert.equal(state.final, 'last result');
   assert.equal(state.answers.length, 1);
   assert.deepEqual(output.processItems(state).map(item => item.result), ['earlier result']);
+});
+
+test('a background completion after TaskStop preserves confirmed replies to both supplements', () => {
+  const state = output.createState();
+  const inputs = [{ id: 'first', status: 'applied' }, { id: 'second', status: 'applied' }];
+  delivered(state, 'foreign', 'other input', ['unrelated']);
+  delivered(state, 'first-reply', 'First reply', ['original', 'first']);
+  delivered(state, 'second-reply', 'Second reply', ['second']);
+  const terminal = delivered(state, 'summary', 'Final report', [], {
+    origin: { kind: 'task-notification', producer: 'session-task', runId: 'command-run' },
+  });
+  for (const origin of [undefined, { kind: 'task-notification', producer: 'peer' }]) {
+    const copy = output.createState(output.serialize(state));
+    output.finish(copy, { finalResult: { ...terminal, origin } }, { supplements: inputs });
+    assert.deepEqual(copy.answers.map(answer => answer.messageId), ['summary']);
+  }
+  for (const origin of [terminal.origin, { kind: 'task-notification' }]) {
+    const restored = output.createState(output.serialize(state));
+    output.finish(restored, { finalResult: { ...terminal, origin } }, { supplements: inputs });
+    assert.deepEqual(restored.answers.map(answer => answer.messageId), ['first-reply', 'second-reply', 'summary']);
+  }
 });
 
 test('same-input Agent or Goal stages replace their candidate without erasing process evidence', () => {

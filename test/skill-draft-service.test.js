@@ -29,6 +29,40 @@ function fixture(t) {
   return { root, skillsDir, draftsDir, stagingDir, service };
 }
 
+test('review summaries read only metadata and group checks retain live validation and legacy sources', t => {
+  const { service, skillsDir, stagingDir } = fixture(t);
+  const proposed = path.join(stagingDir, 'guide');
+  writePackage(proposed);
+  const draft = service.createDraft({ skillName: 'guide', stagingDir: proposed, sourceRef: 'original' });
+  const recordFile = path.join(service.draftRecordsDir, draft.id, 'record.json');
+  const old = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+  delete old.sources;
+  delete old.sourceCount;
+  delete old.fingerprint;
+  fs.writeFileSync(recordFile, JSON.stringify(old));
+  const checks = t.mock.method(service, '_validateRecord');
+  const [summary] = service.listSummaries();
+  assert.equal(checks.mock.callCount(), 0);
+  assert.equal(summary.readiness, 'checking');
+  assert.equal(summary.canPublish, false);
+  assert.deepEqual(summary.sources, draft.sources);
+  assert.equal(summary.fingerprint, draft.fingerprint);
+  assert.deepEqual(Object.keys(summary.proposed), ['treeHash']);
+  assert.equal(summary.base, undefined);
+  const [reviewed] = service.reviewCandidates([draft.id, draft.id, 'missing']);
+  assert.equal(checks.mock.callCount(), 1);
+  assert.equal(reviewed.canPublish, true);
+  assert.equal(reviewed.validation.ok, true);
+  assert.equal(reviewed.validation.manifest, undefined);
+  fs.cpSync(proposed, path.join(skillsDir, 'guide'), { recursive: true });
+  assert.equal(service.reviewCandidates([draft.id])[0].readiness, 'already_applied');
+  fs.appendFileSync(path.join(service.draftRecordsDir, draft.id, 'proposed', 'SKILL.md'), 'changed');
+  assert.equal(service.reviewCandidates([draft.id])[0].readiness, 'invalid');
+  assert.throws(() => service.reviewCandidates(['../outside']), { code: 'INVALID_ID' });
+  fs.writeFileSync(recordFile, '{');
+  assert.deepEqual(service.reviewCandidates([draft.id]), []);
+});
+
 function writePackage(root, input = {}) {
   fs.mkdirSync(root, { recursive: true });
   const name = input.name || path.basename(root);
@@ -210,6 +244,37 @@ test('frontmatter 调用名必须与包名一致', (t) => {
   assert.ok(validation.errors.some((issue) => issue.code === 'NAME_MISMATCH'));
 });
 
+test('validation uses the same fresh Markdown bytes for content hashes, frontmatter and links', t => {
+  const { stagingDir } = fixture(t);
+  const root = writePackage(path.join(stagingDir, 'guide'), {
+    body: 'Body-only marker. See [missing](absent.txt).',
+    files: { assets: 'file in place of directory', Scripts: 'alternate case', 'references/note.md': '[missing](other.txt)' },
+  });
+  const file = path.join(root, 'SKILL.md');
+  const originalRead = fs.readFileSync;
+  let reads = 0, supportingReads = 0;
+  t.mock.method(fs, 'readFileSync', (name, ...args) => {
+    if (name === file) reads++;
+    if (name === path.join(root, 'references', 'note.md')) supportingReads++;
+    return originalRead(name, ...args);
+  });
+  const validation = validateSkillPackage(root);
+  assert.equal(reads, 1);
+  assert.equal(supportingReads, 1);
+  assert.equal(validation.frontmatter.name, 'guide');
+  assert.deepEqual(validation.errors.filter(issue => issue.code === 'BROKEN_REFERENCE').map(issue => issue.file).sort(), ['SKILL.md', 'references/note.md'].sort());
+  const invalidDirs = validation.errors.filter(issue => issue.code === 'INVALID_SUPPORT_DIRECTORY').map(issue => issue.file);
+  assert.deepEqual(invalidDirs, fs.existsSync(path.join(root, 'scripts')) ? ['scripts', 'assets'] : ['assets']);
+  assert.equal(JSON.stringify(validation).includes('Body-only marker'), false);
+  fs.writeFileSync(file, '# Edited since previous validation');
+  const edited = validateSkillPackage(root);
+  assert.equal(reads, 2);
+  assert.equal(supportingReads, 2);
+  assert.notEqual(edited.manifest.treeHash, validation.manifest.treeHash);
+  assert.ok(edited.errors.some(issue => issue.code === 'INVALID_FRONTMATTER'));
+  assert.ok(!edited.errors.some(issue => issue.code === 'BROKEN_REFERENCE' && issue.file === 'SKILL.md'));
+});
+
 test('发布时阻止与既有 Skill 调用名大小写冲突', (t) => {
   const { skillsDir, stagingDir, service } = fixture(t);
   writePackage(path.join(skillsDir, 'legacy-wrapper'), { name: 'NEW-SKILL' });
@@ -328,7 +393,7 @@ test('冻结基线中不存在的新技能不会错误地使用整库或当前�
   assert.equal(draft.readiness, 'stale');
 });
 
-test('相同 skill/base/proposed 复用候选并汇总来源，忽略后保留文件且不复用历史', (t) => {
+test('相同 skill/base/proposed 汇总来源；明确忽略后不再入队，恢复后重新待审', (t) => {
   const { skillsDir, stagingDir, draftsDir, service } = fixture(t);
   writePackage(path.join(skillsDir, 'relay-guide'), { body: '# Base' });
   const staging = writePackage(path.join(stagingDir, 'relay-guide'), { body: '# Proposed' });
@@ -343,10 +408,28 @@ test('相同 skill/base/proposed 复用候选并汇总来源，忽略后保留�
   assert.equal(third.fingerprint, first.fingerprint);
   assert.equal(service.list().length, 1);
   service.reject(first.id, '暂不采用');
+  const file = path.join(draftsDir, 'drafts', first.id, 'record.json');
+  const audit = fs.readFileSync(file, 'utf8');
   const next = service.createDraft({ skillName: 'relay-guide', stagingDir: staging });
-  assert.notEqual(next.id, first.id);
-  assert.equal(service.list().length, 2);
+  assert.equal(next.id, first.id);
+  assert.equal(next.ignored, true);
+  assert.equal(next.canPublish, false);
+  assert.equal(service.list().length, 1);
+  assert.equal(fs.readFileSync(file, 'utf8'), audit);
   assert.equal(fs.existsSync(path.join(draftsDir, 'drafts', first.id, 'proposed', 'SKILL.md')), true);
+  const restored = service.restore(first.id);
+  assert.equal(restored.id, first.id);
+  assert.equal(restored.canPublish, true);
+  assert.equal(restored.restored.rejection.reason, '暂不采用');
+  assert.equal(service.createDraft({ skillName: 'relay-guide', stagingDir: staging }).sourceCount, 4);
+  service.reject(first.id);
+  fs.writeFileSync(path.join(staging, 'new-note.txt'), 'second suggestion');
+  const different = service.createDraft({ skillName: 'relay-guide', stagingDir: staging });
+  assert.notEqual(different.id, first.id);
+  assert.equal(different.canPublish, true);
+  fs.unlinkSync(path.join(staging, 'new-note.txt'));
+  fs.writeFileSync(path.join(skillsDir, 'relay-guide', 'new-live.txt'), 'new baseline');
+  assert.notEqual(service.createDraft({ skillName: 'relay-guide', stagingDir: staging }).id, first.id);
 });
 
 test('相同内容但基线不同不去重，已在正式版本中的内容不再可发布', (t) => {
@@ -368,6 +451,91 @@ test('相同内容但基线不同不去重，已在正式版本中的内容不�
   assert.equal(archived.draft.status, 'merged');
   assert.equal(archived.draft.merged.reason, 'already-applied');
   assert.equal(service.listHistory('relay-guide').length, 1);
+});
+
+test('重复提交过期的自动扫描结果不会积累已发布候选，真实变更和回退仍可提交', t => {
+  const { root, skillsDir, stagingDir, service } = fixture(t);
+  const skillName = 'guide';
+  writePackage(path.join(skillsDir, skillName), { body: '# Baseline' });
+  const baseDir = freezeLibrary(skillsDir, root);
+  const staged = writePackage(path.join(stagingDir, skillName), { body: '# Published' });
+  const submit = (type, runId) => service.createDraft({
+    skillName, stagingDir: staged, baseDir, sourceRef: { type, runId },
+  });
+  const first = submit('conversation-review', 'first');
+  const repeated = submit('skill-curator', 'overlap');
+  assert.equal(repeated.id, first.id);
+  assert.equal(repeated.sourceCount, 2);
+  const { history } = service.publish(first.id);
+  for (const type of ['conversation-review', 'skill-curator', 'conversation-review']) {
+    assert.throws(() => submit(type, 'late'), { code: 'NO_CHANGES' });
+  }
+  assert.deepEqual(fs.readdirSync(service.draftRecordsDir), [first.id]);
+  assert.equal(service.listHistory(skillName).length, 1);
+
+  writePackage(staged, { body: '# A different proposal' });
+  const changed = submit('skill-curator', 'next');
+  assert.notEqual(changed.id, first.id);
+  service.reject(changed.id, 'not wanted');
+  assert.equal(submit('conversation-review', 'again').ignored, true);
+
+  service.rollback(skillName, history.id);
+  writePackage(staged, { body: '# Published' });
+  const afterRollback = submit('conversation-review', 'after-rollback');
+  assert.notEqual(afterRollback.id, first.id);
+  assert.equal(afterRollback.readiness, 'ready');
+});
+
+test('忽略或恢复折叠组中的历史副本只产生一个决定，写入失败后重试不重复计算来源', t => {
+  const { skillsDir, stagingDir, service } = fixture(t);
+  writePackage(path.join(skillsDir, 'guide'), { body: 'Base' });
+  const staging = writePackage(path.join(stagingDir, 'guide'), { body: 'Suggestion' });
+  const primary = service.createDraft({ skillName: 'guide', stagingDir: staging, sourceRef: 'first' });
+  const root = service.draftRecordsDir;
+  const legacyId = 'draft_legacy_copy';
+  fs.cpSync(path.join(root, primary.id), path.join(root, legacyId), { recursive: true });
+  const copyFile = path.join(root, legacyId, 'record.json');
+  const legacy = JSON.parse(fs.readFileSync(copyFile, 'utf8'));
+  legacy.id = legacyId;
+  legacy.sourceRef = 'second';
+  delete legacy.sources;
+  delete legacy.sourceCount;
+  delete legacy.fingerprint;
+  fs.writeFileSync(copyFile, JSON.stringify(legacy));
+  fs.writeFileSync(path.join(staging, 'another.txt'), 'Different suggestion');
+  const other = service.createDraft({ skillName: 'guide', stagingDir: staging });
+  fs.unlinkSync(path.join(staging, 'another.txt'));
+  const write = service._writeRecord.bind(service);
+  let interruptedCopy = false, interruptedDecision = false;
+  t.mock.method(service, '_writeRecord', record => {
+    if (!interruptedCopy && record.id === legacyId && record.status === 'superseded') {
+      interruptedCopy = true;
+      throw new Error('Simulated copy write failure');
+    }
+    if (!interruptedDecision && record.id === primary.id && record.status === 'rejected') {
+      interruptedDecision = true;
+      throw new Error('Simulated final write failure');
+    }
+    return write(record);
+  });
+  assert.throws(() => service.reject(primary.id), /Simulated copy write failure/);
+  assert.equal(service.get(legacyId).status, 'draft');
+  assert.throws(() => service.reject(legacyId), /Simulated final write failure/);
+  assert.equal(service.get(primary.id).status, 'draft');
+  assert.equal(service.get(legacyId).supersededBy, primary.id);
+  const rejected = service.reject(primary.id, 'Skip this exact change');
+  assert.deepEqual(rejected.sources.map(item => item.sourceRef), ['first', 'second']);
+  assert.equal(rejected.sourceCount, 2);
+  assert.equal(service.get(legacyId).sourceRef, 'second');
+  assert.deepEqual(service.listSummaries({ status: 'draft' }).map(item => item.id), [other.id]);
+  assert.equal(service.createDraft({ skillName: 'guide', stagingDir: staging }).ignored, true);
+  assert.throws(() => service.publish(legacyId), { code: 'INVALID_DRAFT_STATE' });
+  const restored = service.restore(primary.id);
+  assert.equal(restored.canPublish, true);
+  assert.equal(restored.sourceCount, 2);
+  assert.equal(service.get(legacyId).status, 'superseded');
+  assert.equal(service.listSummaries({ status: 'draft' }).length, 2);
+  assert.equal(service.listHistory('guide').length, 0);
 });
 
 test('readiness 不写时间，校验失败和损坏单包不会让整个列表失败', (t) => {
@@ -538,6 +706,162 @@ test('显式快照根必须存在，不能把无效快照路径当作新建技�
   assert.equal(service.list().length, 0);
 });
 
+test('后台按三方内容整理，保留所有来源；同一批重复整理不写目录也不发布', t => {
+  const { skillsDir, stagingDir, service } = fixture(t);
+  const live = writePackage(path.join(skillsDir, 'guide'), { body: '# Original' });
+  const staging = writePackage(path.join(stagingDir, 'guide'), { body: '# Proposed' });
+  const input = { skillName: 'guide', stagingDir: staging };
+  const draft = service.createDraft({ ...input, sourceRef: { runId: 'a' } });
+  service.createDraft({ ...input, sourceRef: { runId: 'b' } });
+  fs.writeFileSync(path.join(live, 'other.txt'), 'independently changed');
+  const before = scanPackage(live);
+  const reconciled = service.reconcileCandidates([draft.id, draft.id]);
+  assert.equal(reconciled.length, 2);
+  assert.equal(reconciled[0].status, 'superseded');
+  const next = reconciled[1];
+  assert.equal(next.readiness, 'ready');
+  assert.equal(next.reconciled, true);
+  assert.deepEqual(next.sources.map(entry => entry.sourceRef.runId), ['a', 'b']);
+  assert.equal(next.sourceCount, 2);
+  assert.deepEqual(scanPackage(live), before);
+  assert.deepEqual(service.listHistory('guide'), []);
+  const writes = t.mock.method(service, '_writeRecord');
+  assert.equal(service.reconcileCandidates([draft.id, next.id, next.id]).length, 2);
+  assert.equal(writes.mock.callCount(), 0);
+  fs.copyFileSync(path.join(staging, 'SKILL.md'), path.join(live, 'SKILL.md'));
+  const [archived] = service.reconcileCandidates([next.id]);
+  assert.equal(archived.status, 'merged');
+  assert.equal(archived.canPublish, false);
+  assert.equal(writes.mock.callCount(), 1);
+  service.reconcileCandidates([next.id]);
+  assert.equal(writes.mock.callCount(), 1);
+  assert.equal(service.get(next.id).merged.reason, 'already-applied');
+});
+
+test('冲突保持当前版本，缓存键随正式内容失效；候选文件损坏优先进入修复区', t => {
+  const { skillsDir, stagingDir, service } = fixture(t);
+  const live = writePackage(path.join(skillsDir, 'guide'), { files: { 'note.txt': 'original' } });
+  const staging = writePackage(path.join(stagingDir, 'guide'), { files: { 'note.txt': 'suggestion' } });
+  const original = service.createDraft({ skillName: 'guide', stagingDir: staging });
+  fs.writeFileSync(path.join(live, 'note.txt'), 'manual change');
+  const writes = t.mock.method(service, '_writeRecord');
+  const attempts = t.mock.method(service, 'rebaseDraft');
+  const [conflict] = service.reconcileCandidates([original.id]);
+  assert.equal(conflict.readiness, 'conflict');
+  assert.equal(conflict.status, 'draft');
+  assert.equal(service.reconcileCandidates([original.id])[0].readiness, 'conflict');
+  assert.equal(writes.mock.callCount(), 1);
+  assert.equal(attempts.mock.callCount(), 1);
+  assert.equal(fs.readFileSync(path.join(live, 'note.txt'), 'utf8'), 'manual change');
+  const stored = path.join(service.draftRecordsDir, original.id, 'proposed', 'note.txt');
+  fs.writeFileSync(stored, 'tampered');
+  assert.equal(service.reconcileCandidates([original.id])[0].readiness, 'invalid');
+  fs.writeFileSync(stored, 'suggestion');
+  fs.writeFileSync(path.join(live, 'note.txt'), 'original');
+  assert.equal(service.reconcileCandidates([original.id])[0].readiness, 'ready');
+  assert.equal(writes.mock.callCount(), 1);
+});
+
+test('已采纳建议即使含额外独立修改也归档；重整后命中明确忽略项不会复活它', t => {
+  const { skillsDir, stagingDir, service } = fixture(t);
+  const live = writePackage(path.join(skillsDir, 'guide'));
+  const staging = writePackage(path.join(stagingDir, 'guide'), { files: { 'note.txt': 'suggestion' } });
+  const old = service.createDraft({ skillName: 'guide', stagingDir: staging });
+  fs.writeFileSync(path.join(live, 'meta.txt'), 'other change');
+  fs.writeFileSync(path.join(staging, 'meta.txt'), 'other change');
+  const ignored = service.createDraft({ skillName: 'guide', stagingDir: staging });
+  service.reject(ignored.id);
+  const batch = service.reconcileCandidates([old.id]);
+  assert.deepEqual(batch.map(item => [item.id, item.status]), [[old.id, 'superseded'], [ignored.id, 'rejected']]);
+  assert.equal(service.list({ status: 'draft' }).length, 0);
+  service.restore(ignored.id);
+  fs.writeFileSync(path.join(live, 'note.txt'), 'suggestion');
+  fs.writeFileSync(path.join(live, 'extra.txt'), 'later change');
+  const [merged] = service.reconcileCandidates([ignored.id]);
+  assert.equal(merged.status, 'merged');
+  assert.deepEqual(service.listHistory('guide'), []);
+});
+
+test('同一 SKILL.md 的独立段落合并成待审稿，并保留原始换行、缩进和文件末尾', t => {
+  const { skillsDir, stagingDir, service } = fixture(t);
+  const live = writePackage(path.join(skillsDir, 'guide'));
+  const staging = writePackage(path.join(stagingDir, 'guide'));
+  const base = '---\r\nname: guide\r\ndescription: Example\r\n---\r\n开头。  \r\n\r\n  中间\n\r\n结尾。';
+  const current = base.replace('开头。  ', '新的开头。  ');
+  const proposed = base.replace('结尾。', '  新的结尾。 ');
+  const combined = current.replace('结尾。', '  新的结尾。 ');
+  const liveFile = path.join(live, 'SKILL.md');
+  fs.writeFileSync(liveFile, base);
+  fs.writeFileSync(path.join(staging, 'SKILL.md'), proposed);
+  const draft = service.createDraft({ skillName: 'guide', stagingDir: staging });
+  fs.writeFileSync(liveFile, current);
+  const [, next] = service.reconcileCandidates([draft.id]);
+  assert.equal(next.canPublish, true);
+  const stored = path.join(service.draftRecordsDir, next.id, 'proposed', 'SKILL.md');
+  assert.deepEqual(fs.readFileSync(stored), Buffer.from(combined));
+  assert.deepEqual(fs.readFileSync(liveFile), Buffer.from(current));
+  fs.writeFileSync(liveFile, combined.replace('开头。  ', '开头，经过独立修订。  '));
+  assert.equal(service.reconcileCandidates([next.id])[0].status, 'merged');
+  assert.deepEqual(service.listHistory('guide'), []);
+});
+
+test('无法唯一定位的重复行删除保持为冲突，可查看完整三方内容', t => {
+  const { skillsDir, stagingDir, service } = fixture(t);
+  const live = writePackage(path.join(skillsDir, 'guide'), { body: 'start\nrepeat\nrepeat\nend' });
+  const staging = writePackage(path.join(stagingDir, 'guide'), { body: 'start\nrepeat\nend' });
+  const draft = service.createDraft({ skillName: 'guide', stagingDir: staging });
+  writePackage(live, { body: 'new start\nrepeat\nrepeat\nend' });
+  assert.equal(service.reconcileCandidates([draft.id])[0].readiness, 'conflict');
+  assert.throws(() => service.rebase(draft.id), error =>
+    error.code === 'REBASE_CONFLICT' && error.details.conflicts[0].current.includes('new start'));
+  assert.deepEqual(service.listHistory('guide'), []);
+});
+
+test('正式库补齐引用后从待修复转回待审；未补齐时不写新的失败候选', t => {
+  const { skillsDir, stagingDir, service } = fixture(t);
+  const live = writePackage(path.join(skillsDir, 'guide'), { body: 'Base instruction' });
+  const staging = writePackage(path.join(stagingDir, 'guide'), { body: 'Use the [checklist](references/new.md).' });
+  const draft = service.createDraft({ skillName: 'guide', stagingDir: staging });
+  const attempts = t.mock.method(service, 'rebaseDraft');
+  assert.equal(service.reconcileCandidates([draft.id])[0].readiness, 'invalid');
+  assert.equal(attempts.mock.callCount(), 0, 'The original tree cannot fix its own broken reference');
+  fs.writeFileSync(path.join(live, 'metadata.txt'), 'unrelated change');
+  let [invalid] = service.reconcileCandidates([draft.id]);
+  assert.equal(invalid.readiness, 'invalid');
+  assert.equal(invalid.validation.errors[0].code, 'BROKEN_REFERENCE');
+  assert.equal(attempts.mock.callCount(), 1);
+  const writes = t.mock.method(service, '_writeRecord');
+  assert.equal(service.reconcileCandidates([draft.id])[0].readiness, 'invalid');
+  assert.equal(attempts.mock.callCount(), 1);
+  assert.equal(writes.mock.callCount(), 0);
+  assert.deepEqual(service.listSummaries().map(item => item.id), [draft.id]);
+  fs.mkdirSync(path.join(live, 'references'));
+  fs.writeFileSync(path.join(live, 'references', 'new.md'), 'Checklist from another edit');
+  const liveHash = scanPackage(live).treeHash;
+  const [old, repaired] = service.reconcileCandidates([draft.id]);
+  assert.equal(old.status, 'superseded');
+  assert.equal(repaired.readiness, 'ready');
+  assert.equal(repaired.validation.ok, true);
+  assert.equal(repaired.canPublish, true);
+  assert.equal(scanPackage(live).treeHash, liveHash);
+  assert.deepEqual(service.listHistory('guide'), []);
+});
+
+test('若引用修复稿的原始快照遭修改则禁止后台整理', t => {
+  const { skillsDir, stagingDir, service } = fixture(t);
+  const live = writePackage(path.join(skillsDir, 'guide'));
+  const staging = writePackage(path.join(stagingDir, 'guide'), { body: 'Read [notes](later.txt).' });
+  const draft = service.createDraft({ skillName: 'guide', stagingDir: staging });
+  fs.writeFileSync(path.join(live, 'later.txt'), 'Now installed');
+  fs.appendFileSync(path.join(service.draftRecordsDir, draft.id, 'base', 'SKILL.md'), 'unexpected');
+  const attempts = t.mock.method(service, 'rebaseDraft');
+  const [invalid] = service.reconcileCandidates([draft.id]);
+  assert.equal(invalid.readiness, 'invalid');
+  assert.ok(invalid.validation.errors.some(error => error.code === 'DRAFT_BASE_CHANGED'));
+  assert.equal(attempts.mock.callCount(), 0);
+  assert.deepEqual(service.listSummaries().map(item => item.id), [draft.id]);
+});
+
 test('重新整理期间正式包再次变化会拒绝完成，不覆盖当前内容也不归档原候选', (t) => {
   const { root, skillsDir, stagingDir, service } = fixture(t);
   const live = writePackage(path.join(skillsDir, 'relay-guide'), { body: '# Base' });
@@ -554,6 +878,7 @@ test('重新整理期间正式包再次变化会拒绝完成，不覆盖当前�
   assert.throws(() => service.rebase(original.id), (error) => error.code === 'REBASE_STALE');
   assert.equal(service.get(original.id).status, 'draft');
   assert.equal(fs.readFileSync(path.join(live, 'metadata.json'), 'utf8'), '{"racing":true}');
+  assert.deepEqual(service.listSummaries().map(item => item.id), [original.id]);
   assert.equal(service.listHistory('relay-guide').length, 0);
 });
 

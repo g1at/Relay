@@ -27,7 +27,7 @@ function host() {
   const context = vm.createContext({
     console, Date: class extends Date { static now() { return now; } }, liveSessions: new Map([[conv.id, sess]]),
     loadConversation: () => clone(conv), convFilePath: id => id,
-    writeJsonAtomic(_file, value) { writes.push(clone(value)); },
+    historyStore: { withTurnChanges(_id, _select, edit) { return edit(clone(conv), conv, value => writes.push(clone(value))); } },
     withLiveControlTimeout(promise, label, ms) { const timeout = deferred(); timeouts.push({ ...timeout, label, ms }); return Promise.race([promise, timeout.promise]); },
     readSupportedModels: async () => { throw Error('unrelated model catalog unavailable'); },
     ipcMain: { handle(name, fn) { assert.equal(name, 'claude:runtimeInfo'); handler = fn; } },

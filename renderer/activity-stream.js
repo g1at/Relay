@@ -5,9 +5,11 @@
 
   const VERSION = 9;
   const browserActivity = window.RelayBrowserActivity || (typeof module === 'object' && module.exports ? require('./browser-activity') : null);
+  const subagentIdentity = window.RelaySubagentIdentity || (typeof module === 'object' && module.exports ? require('./subagent-identity') : null);
   const continuity = window.RelayTaskContinuity || (typeof module === 'object' && module.exports ? require('./task-continuity') : null);
   const MAX_INPUT_CHARS = 6000;
   const MAX_RESULT_CHARS = 8000;
+  const fullOutputName = '查看完整输出';
 
   const clone = (value) => value == null ? value : JSON.parse(JSON.stringify(value));
   const escapeHtml = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
@@ -150,6 +152,7 @@
       hasWork: Boolean(saved.hasWork || saved.result || saved.items && saved.items.length),
       received: Number(saved.received || 0),
       session: clone(saved.session || null),
+      sdkSessionWritesLost: saved.sdkSessionWritesLost || null,
       // Preparation is presentation state, not a synthetic thinking/tool event.
       // Persist its phase so switching away during the first-response wait does
       // not turn a settled connection check into a completed task indicator.
@@ -178,6 +181,7 @@
       _currentMessageId: null,
       _messageSequence: 0,
       _currentOrder: 0,
+      _lastRootProse: Number(saved.streamCursor?.lastRootProse || 0),
     };
     restoreUnconfirmedTools(state, saved);
     for (const item of state.items) {
@@ -226,6 +230,7 @@
       hasWork: state.hasWork,
       received: state.received,
       session: clone(state.session),
+      ...(state.sdkSessionWritesLost ? { sdkSessionWritesLost: clone(state.sdkSessionWritesLost) } : {}),
       startupPhase: state.startupPhase,
       items: state.items.map((item) => {
         const clean = clone(item);
@@ -251,6 +256,7 @@
         currentMessageId: state._currentMessageId,
         messageSequence: state._messageSequence,
         currentOrder: state._currentOrder,
+        lastRootProse: state._lastRootProse,
         ambientTasks: [...state._ambientTasks],
         blocks: [...state._blocks.values()].filter(block => block.messageId === state._currentMessageId)
           .map(({ item, ...block }) => ({ ...block, itemId: item?.id || null })),
@@ -323,6 +329,7 @@
           item.result = ''; item.error = ''; item.resultConfirmed = false; delete item.structuredResult;
           clearBrowserResult(item);
           item.status = 'superseded'; item.detail = '本次结果已被后续响应替换';
+          noteSubagent(state, item, item.status);
           item.endedAt = Date.now();
         }
       }
@@ -348,6 +355,7 @@
     // history. Finish orphaned active rows without asserting tool success.
     for (const item of state.items) if (/^(running|preparing)$/.test(item.status)) {
       item.status = 'superseded'; item.endedAt = Date.now();
+      noteSubagent(state, item, item.status);
     }
     state._blocks.clear(); state._tools.clear(); state._tasks.clear(); state._ambientTasks.clear();
     state._currentMessageId = null;
@@ -388,6 +396,11 @@
     // a distinct SendMessage/tool receipt merely because it refers to this task.
     if (!agent(item) && !agent(other) || item.toolName && other.toolName) return item;
     if (!agent(item)) [item, other] = [other, item];
+    if (other.subagentEvents?.length && item.subagentEvents?.length) {
+      const events = [...item.subagentEvents, ...other.subagentEvents].sort((a, b) => a.order - b.order);
+      if (events[0] === other.subagentEvents[0]) item.subagentSeed = other.subagentSeed;
+      item.subagentEvents = events.filter((event, index) => !index || event.status !== events[index - 1].status || event.order !== events[index - 1].order);
+    }
     for (const [key, value] of Object.entries(other)) {
       if (item[key] == null || item[key] === '') item[key] = clone(value);
     }
@@ -455,10 +468,11 @@
   function taskItemFor(state, event) {
     const taskId = event.task_id || null;
     const toolUseId = event.tool_use_id || null;
-    let item = (taskId && state._tasks.get(taskId))
-      || (toolUseId && state._tasks.get(toolUseId))
-      || (toolUseId && state._tools.get(toolUseId))
-      || null;
+    const task = taskId && state._tasks.get(taskId);
+    const tool = toolUseId && (state._tasks.get(toolUseId) || state._tools.get(toolUseId));
+    // The first frame with both IDs may be a progress event rather than the
+    // launch receipt. Resolve independently observed placeholders at that point.
+    let item = task && tool ? coalesceTaskItems(state, task, tool) : task || tool;
     if (!item) {
       const id = taskId || toolUseId || event.uuid || `${Date.now()}:${state.items.length}`;
       item = itemFor(state, `task:${id}`, {
@@ -466,8 +480,34 @@
       });
     }
     item.type = 'task';
+    if (event.task_type) item.taskType = event.task_type;
+    if (event.subagent_type) item.subagentType = event.subagent_type;
+    // The SDK sends child background tasks on the root system channel. Later
+    // progress and completion frames often carry only the child's own IDs.
+    if (typeof event.parent_task_id === 'string' && event.parent_task_id) item.parentTaskId = event.parent_task_id;
     for (const id of taskEventIds(event)) state._ambientTasks.delete(id);
     return rememberTask(state, item, event);
+  }
+
+  function isSubagent(item) {
+    return !item.outputOwned && !item.ambient && (item.type === 'task' || item.type === 'tool')
+      && (/^(Agent|Task)$/.test(item.toolName || '') || Boolean(item.subagentType || item.subagent_type)
+        || /^(?:(local|remote)_)?agent$/i.test(item.taskType || item.task_type || ''));
+  }
+
+  // Keep lifecycle transitions for recovery. Frequent progress descriptions
+  // update the owner in place, including when parent tools run in between.
+  function noteSubagent(state, item, status, order = state._currentOrder) {
+    if (!item || !isSubagent(item)) return;
+    item.subagentSeed ||= item.toolUseId || item.taskId || item.id;
+    if (typeof item.input?.name === 'string' && item.input.name.trim()) item.subagentName = item.input.name.trim();
+    const events = item.subagentEvents ||= [];
+    if (events.at(-1)?.status === status) return;
+    events.push({ status, order, prose: state._lastRootProse });
+  }
+
+  function hasTerminalSubagentReceipt(item) {
+    return ['success', 'error', 'canceled', 'superseded'].includes(item.subagentEvents?.at(-1)?.status);
   }
 
   function isAsyncLaunch(event, block, resultCount) {
@@ -585,7 +625,7 @@
     }
   }
 
-  function ingestStream(state, wrapper) {
+  function ingestStream(state, wrapper, changes) {
     const raw = wrapper.event || {};
     rememberKind(state, `stream:${raw.delta && raw.delta.type ? raw.delta.type : raw.type || 'unknown'}`);
     const messageId = streamMessageId(state, wrapper, raw);
@@ -595,6 +635,7 @@
       const key = `${messageId}:${raw.index}`;
       const record = { key, messageId, index: raw.index, type: block.type, text: '', json: '', id: block.id || null, item: null };
       state._blocks.set(key, record);
+      if (block.type === 'text' && block.text?.trim() && !isChildEvent(wrapper)) record.prose = state._lastRootProse = state._currentOrder;
       if (block.type === 'thinking') {
         record.text = block.thinking || '';
         record.item = itemFor(state, `thinking:${key}`, {
@@ -602,12 +643,22 @@
         });
       } else if (block.type === 'tool_use') {
         const label = friendlyTool(block.name, block.input);
+        const owner = /^(Agent|Task)$/.test(block.name) && state._tasks.get(block.id);
         const existing = block.id && state._tools.get(block.id);
-        record.item = existing && !/^(running|preparing)$/.test(existing.status) ? existing : itemFor(state, block.id || `tool:${key}`, {
-          type: 'tool', toolUseId: block.id || null, toolName: block.name || '工具',
-          input: clone(block.input || {}), inputJson: '', status: 'preparing', sourceMessageId: messageId, ...label
-        });
+        if (owner) {
+          record.item = owner;
+          owner.toolName = block.name;
+          owner.input ||= clone(block.input || {});
+        } else if (existing && !/^(running|preparing)$/.test(existing.status)) {
+          record.item = existing;
+        } else {
+          record.item = itemFor(state, block.id || `tool:${key}`, {
+            type: 'tool', toolUseId: block.id || null, toolName: block.name || '工具',
+            input: clone(block.input || {}), inputJson: '', status: 'preparing', sourceMessageId: messageId, ...label
+          });
+        }
         if (block.id) state._tools.set(block.id, record.item);
+        if (!record.item.subagentEvents?.length) noteSubagent(state, record.item, 'running', record.item.order);
       }
       return;
     }
@@ -616,7 +667,9 @@
       const key = `${messageId}:${raw.index}`;
       const record = state._blocks.get(key);
       if (!record) return;
+      if (record.item) changes?.changedItems.add(record.item);
       const delta = raw.delta || {};
+      if (delta.type === 'text_delta' && delta.text?.trim() && !isChildEvent(wrapper)) record.prose = state._lastRootProse = state._currentOrder;
       if (delta.type === 'thinking_delta') {
         record.text += delta.thinking || '';
         if (record.item) Object.assign(record.item, { title: record.text || '正在思考…', status: 'running' });
@@ -630,16 +683,18 @@
       const key = `${messageId}:${raw.index}`;
       const record = state._blocks.get(key);
       if (!record) return;
+      if (changes && record.type !== 'text') changes.needsLayout = true;
       if (record.type === 'thinking' && record.item) {
         Object.assign(record.item, { title: record.text || '完成思考', status: 'success', endedAt: Date.now() });
       } else if (record.type === 'tool_use' && record.item) {
         delete record.item.inputJson;
         if (!/^(running|preparing)$/.test(record.item.status)) return;
         try {
-          if (jsonProgress.get(record)?.parsedLength !== record.json.length) record.item.input = JSON.parse(record.json || '{}');
+          if (record.json && jsonProgress.get(record)?.parsedLength !== record.json.length) record.item.input = JSON.parse(record.json);
         }
         catch (_) { record.item.inputParseError = true; }
         Object.assign(record.item, friendlyTool(record.item.toolName, record.item.input), { status: 'running' });
+        noteSubagent(state, record.item, 'running', record.item.order);
       }
       return;
     }
@@ -658,8 +713,10 @@
       // 新版 CLI 会把子 Agent 的完整 assistant 回合作为顶层事件透出。
       // 普通对话不应把它混进主助手最终回答；将正文归入对应后台任务的详情，
       // 等完成通知到达后再由主助手继续汇总。
-      const item = taskItemFor(state, { tool_use_id: event.parent_tool_use_id || event.parentToolUseId,
-        task_id: event.agent_id });
+      const parentTool = event.parent_tool_use_id || event.parentToolUseId;
+      const owner = state._tasks.get(parentTool) || state._tools.get(parentTool);
+      const item = taskItemFor(state, { tool_use_id: parentTool, task_id: owner?.taskId || event.agent_id });
+      if (event.agent_id) item.agentId = event.agent_id;
       const text = (message.content || [])
         .filter((block) => block && block.type === 'text' && block.text)
         .map((block) => block.text)
@@ -671,8 +728,10 @@
             resumed_from_incomplete_thinking: event.resumed_from_incomplete_thinking === true });
         }
         item.result = trimText(item.childResults.map(frame => frame.text).join('\n\n'), MAX_RESULT_CHARS);
-        item.detail = '子 Agent 已返回，等待主任务汇总';
       }
+      // A child transcript or a launch receipt can arrive after its terminal notification.
+      if (hasTerminalSubagentReceipt(item)) return;
+      if (text) item.detail = '子 Agent 已返回，等待主任务汇总';
       item.status = 'running';
       item.endedAt = null;
       state.phase = 'running';
@@ -683,20 +742,25 @@
     for (const [index, block] of (message.content || []).entries()) {
       state._currentOrder = eventOrder + index / 1000;
       if (block.type === 'tool_use') {
-        let item = block.id ? state._tools.get(block.id) : null;
+        let item = block.id && (state._tools.get(block.id) || /^(Agent|Task)$/.test(block.name) && state._tasks.get(block.id));
         if (!item) {
           const label = friendlyTool(block.name, block.input);
           item = itemFor(state, block.id || `tool:${message.id || event.uuid}:${state.items.length}`, {
             type: 'tool', toolUseId: block.id || null, toolName: block.name || '工具',
             input: clone(block.input || {}), status: 'running', ...label
           });
-          if (block.id) state._tools.set(block.id, item);
         } else {
+          item.toolName = block.name || item.toolName;
           item.input = clone(block.input || item.input || {});
           Object.assign(item, friendlyTool(block.name || item.toolName, item.input));
           if (item.status === 'preparing') item.status = 'running';
         }
+        if (block.id) state._tools.set(block.id, item);
         messageSource(item, message.id, event.uuid);
+        if (isSubagent(item) && typeof item.input?.name === 'string') item.subagentName = item.input.name;
+        if (!item.subagentEvents?.length) noteSubagent(state, item, 'running', item.order);
+      } else if (block.type === 'text' && block.text?.trim() && !state._blocks.get(`${message.id}:${index}`)?.prose) {
+        state._lastRootProse = state._currentOrder;
       } else if (block.type === 'thinking') {
         const text = block.thinking || '';
         if (!text) continue;
@@ -713,7 +777,7 @@
     }
   }
 
-  function ingestToolProgress(state, event) {
+  function ingestToolProgress(state, event, changedItems) {
     const rawToolUseId = String(event.tool_use_id || '');
     const hasHeartbeatSuffix = /-heartbeat-\d+$/.test(rawToolUseId);
     const syntheticHeartbeat = event.heartbeat === true || hasHeartbeatSuffix;
@@ -739,6 +803,7 @@
     }
     // Progress is not a result receipt. Late frames cannot revive a terminal row.
     if (!/^(running|preparing)$/.test(item.status)) return;
+    changedItems?.add(item);
     item.status = 'running';
     item.elapsedMs = Math.round(Number(event.elapsed_time_seconds || 0) * 1000);
     if (event.subagent_retry) {
@@ -773,12 +838,20 @@
       // source line endings when reopened from history.
       item.resultConfirmed = true;
       item.structuredResult = redact(event.tool_use_result);
+      const nativeResult = event.tool_use_result || event.toolUseResult;
+      if (resultCount === 1 && isSubagent(item) && typeof nativeResult?.agentId === 'string') item.agentId = nativeResult.agentId;
       if (resultCount === 1) {
-        const links = [event.tool_use_result?.persistedOutputPath, event.tool_use_result?.rawOutputPath].filter(Boolean).map(uri => ({ uri, name: '查看完整输出' }));
+        const links = [event.tool_use_result?.persistedOutputPath, event.tool_use_result?.rawOutputPath].filter(Boolean).map(uri => ({ uri, name: fullOutputName }));
         if (links.length) { item.resources = taskResources({ resource_links: links }); item.resourceTaskId = block.tool_use_id; }
       }
       if (event.uuid) item.resultMessageUuids = [...new Set([...(item.resultMessageUuids || []), event.uuid])];
       if (!block.is_error && isAsyncLaunch(event, block, resultCount)) {
+        const structured = event.tool_use_result || event.toolUseResult || {};
+        item = rememberTask(state, item, { tool_use_id: block.tool_use_id,
+          task_id: structured.backgroundTaskId || structured.background_task_id || structured.taskId || item.taskId || structured.agentId || null });
+        // The native completion can arrive before the launching tool's receipt.
+        // Bind its identity without replacing an already observed outcome.
+        if (hasTerminalSubagentReceipt(item)) continue;
         // Agent 的首个 tool_result 只是后台启动回执，并不是任务已经成功。
         // 保持运行态，等待 task_progress / task_notification 在同一行原位更新。
         item.type = 'task';
@@ -788,9 +861,7 @@
         item.isBackgrounded = true;
         item.detail = item.detail || '后台运行中';
         item.endedAt = null;
-        const structured = event.tool_use_result || event.toolUseResult || {};
-        rememberTask(state, item, { tool_use_id: block.tool_use_id,
-          task_id: structured.backgroundTaskId || structured.background_task_id || structured.agentId || structured.taskId || null });
+        noteSubagent(state, item, 'running');
         state.phase = 'running';
         state.endedAt = null;
         continue;
@@ -811,12 +882,13 @@
           item.resourceTaskId = block.tool_use_id;
         }
       }
+      noteSubagent(state, item, item.status);
       item.endedAt = Date.now();
       if (!item.elapsedMs) item.elapsedMs = Math.max(1, item.endedAt - item.startedAt);
     }
   }
 
-  function ingestSystem(state, event) {
+  function ingestSystem(state, event, changedItems) {
     const knownTask = event.task_id && state._tasks.get(event.task_id);
     if (event.run_id && knownTask?.sdkTaskRunId && event.run_id !== knownTask.sdkTaskRunId
         && (event.subtype !== 'task_started' || knownTask.retiredSdkTaskRunIds?.includes(event.run_id))) return;
@@ -825,6 +897,7 @@
       if (!isChildEvent(event)) state.startupPhase = null;
       const existing = state.items.findLast(item => item.type === 'thinking' && item.status === 'running');
       const target = existing || itemFor(state, 'sdk-thinking-progress', {type:'status',status:'running',title:'正在思考',detail:'',ambient:true});
+      changedItems?.add(target);
       target.detail = `约 ${Math.round(event.estimated_tokens).toLocaleString()} Token`; target.estimatedTokens = event.estimated_tokens;
       return;
     }
@@ -954,12 +1027,14 @@
           title: task.description || item.title || '后台任务', status: 'running',
           isBackgrounded: true, ambient: false, endedAt: null,
         });
+        noteSubagent(state, item, 'running');
       }
       for (const item of state.items) {
         if (item.type !== 'task' || item.isBackgrounded !== true || !item.taskId) continue;
         if (!active.has(String(item.taskId)) && (item.status === 'running' || item.status === 'preparing')) {
           item.status = 'success';
           item.endedAt = Date.now();
+          noteSubagent(state, item, 'unconfirmed');
         }
       }
       if (active.size) {
@@ -977,6 +1052,7 @@
         status: 'error', error: event.message || event.decision_reason || '权限被拒绝',
         result: event.message || event.decision_reason || '', endedAt: Date.now()
       });
+      noteSubagent(state, item, 'error');
       return;
     }
     if (event.subtype === 'task_started') {
@@ -997,6 +1073,7 @@
         status: 'running',
         endedAt: null,
       });
+      noteSubagent(state, item, 'running');
       state.phase = 'running';
       state.endedAt = null;
       return;
@@ -1004,12 +1081,16 @@
     if (event.subtype === 'task_progress') {
       if (isAmbientTaskEvent(state, event)) return;
       const item = taskItemFor(state, event);
+      if (hasTerminalSubagentReceipt(item)) return;
+      const detail = event.summary || (event.last_tool_name ? `正在调用 ${event.last_tool_name}` : item.detail || '');
       Object.assign(item, {
         title: event.description || item.title || '后台任务',
-        detail: event.summary || (event.last_tool_name ? `正在调用 ${event.last_tool_name}` : item.detail || ''),
+        detail,
         status: 'running', elapsedMs: event.usage && event.usage.duration_ms,
         usage: clone(event.usage || null), endedAt: null,
       });
+      noteSubagent(state, item, 'running');
+      changedItems?.add(item);
       state.phase = 'running';
       state.endedAt = null;
       return;
@@ -1023,6 +1104,12 @@
         if (event.patch.error) item.error = event.patch.error;
         if (event.patch.end_time) item.endedAt = event.patch.end_time;
         if (event.patch.is_backgrounded != null) item.isBackgrounded = event.patch.is_backgrounded === true;
+        if (isSubagent(item)) {
+          if (/^(stopped|killed|canceled|cancelled)$/.test(event.patch.status)) item.status = 'canceled';
+          const status = /^(paused|pending)$/.test(event.patch.status) ? event.patch.status
+            : event.patch.status ? item.status : item.subagentEvents?.at(-1)?.status || item.status;
+          noteSubagent(state, item, status);
+        }
       }
       if (item.status === 'running' || item.status === 'preparing') {
         state.phase = 'running';
@@ -1052,6 +1139,7 @@
         elapsedMs: event.usage && event.usage.duration_ms,
         endedAt: status === 'running' ? null : Date.now(),
       });
+      noteSubagent(state, item, status);
       const resources = taskResources(event);
       if (resources.length) item.resources = resources;
       if (status === 'running') {
@@ -1100,6 +1188,7 @@
       ttftMs: Number(event.ttft_ms || 0),
       terminalReason: event.terminal_reason || null,
       queuedTurnCount: Number(event.queued_turn_count || 0),
+      pendingBackgroundTasks: Number(event.relay_pending_background_tasks || 0),
       userMessageUuid: event.user_message_uuid || null,
       apiErrorStatus: event.api_error_status == null ? null : Number(event.api_error_status),
       modelUsage: clone(event.modelUsage || null),
@@ -1194,8 +1283,15 @@
     ingestDiagnostics(state, event.relay_diagnostics);
   }
 
-  function ingest(state, event) {
+  function ingest(state, event, changes) {
     if (!state || !event) return state;
+    if (event.type === 'system' && event.subtype === 'session_writes_lost') {
+      // This process-exit notice can follow the result. It has no turn timing or work status.
+      if (!isChildEvent(event)) state.sdkSessionWritesLost = {
+        error_code: event.error_code, lost: Array.isArray(event.lost) ? event.lost : [],
+      };
+      return state;
+    }
     if (event.uuid && state.retractedMessageUuids.includes(event.uuid)) return state;
     if (event.tool_use_id && state.retractedToolIds.includes(event.tool_use_id)) return state;
     state.received += 1;
@@ -1223,22 +1319,29 @@
 
     if (!event.parent_tool_use_id && !event.agent_id &&
         (event.type === 'stream_event' && event.event?.type === 'message_start' || event.type === 'assistant' && !event.error)) {
+      if (state.result?.pendingBackgroundTasks && !isChildEvent(event)) state.result.pendingBackgroundTasks = 0;
       const retry = (itemIndex(state).byId.get('relay-api-retry')?.status === 'running' ? itemIndex(state).byId.get('relay-api-retry') : null);
-      if (retry) Object.assign(retry, { status: 'success', title: '服务商已恢复响应', detail: '', endedAt: Date.now() });
+      if (retry) {
+        Object.assign(retry, { status: 'success', title: '服务商已恢复响应', detail: '', endedAt: Date.now() });
+        changes?.changedItems.add(retry);
+      }
     }
-    if (event.type === 'system') ingestSystem(state, event);
+    if (event.type === 'system') ingestSystem(state, event, changes?.changedItems);
     else if (event.type === 'tool_use_summary') {
       const ids = Array.isArray(event.preceding_tool_use_ids) ? event.preceding_tool_use_ids : [];
       const matches = ids.map(id => state._tools.get(id) || state._tasks.get(id)).filter(Boolean);
       if (matches.length) matches[matches.length - 1].detail = trimText(event.summary, 2000);
     }
-    else if (event.type === 'stream_event') ingestStream(state, event);
+    else if (event.type === 'stream_event') ingestStream(state, event, changes);
     else if (event.type === 'assistant') {
       const estimate = itemIndex(state).byId.get('sdk-thinking-progress');
-      if (estimate && !isChildEvent(event)) { estimate.status = 'success'; estimate.title = '已完成思考'; estimate.endedAt = Date.now(); }
+      if (estimate && !isChildEvent(event)) {
+        estimate.status = 'success'; estimate.title = '已完成思考'; estimate.endedAt = Date.now();
+        changes?.changedItems.add(estimate);
+      }
       reconcileAssistant(state, event);
     }
-    else if (event.type === 'tool_progress') ingestToolProgress(state, event);
+    else if (event.type === 'tool_progress') ingestToolProgress(state, event, changes?.changedItems);
     else if (event.type === 'user') ingestUser(state, event);
     else if (event.type === 'result' && !isChildEvent(event)) {
       state.result = compactResult(event);
@@ -1263,6 +1366,9 @@
 
   function finish(state, error, doneEvent) {
     if (!state) return;
+    if (doneEvent?.backgroundActivity && (!state.backgroundActivity || state.backgroundActivity.status === 'running')) {
+      state.backgroundActivity = doneEvent.backgroundActivity;
+    }
     state.startupPhase = null;
     taskTiming(state, doneEvent, true);
     const finalResult = doneEvent && doneEvent.finalResult;
@@ -1287,8 +1393,15 @@
     if (state.taskRun) state.taskRun = continuity.finish(state.taskRun, { finishedAt: state.endedAt, durationMs: state.taskDurationMs });
     for (const item of state.items) {
       if (item.status === 'preparing' || item.status === 'running') {
-        item.status = item.type === 'tool' && !hasToolResultReceipt(item) ? 'unconfirmed'
+        // Background status belongs to the parent turn. An individual task
+        // needs its own terminal receipt before its row can report success.
+        const backgroundPending = state.backgroundActivity && item.type === 'task'
+          && (item.isBackgrounded || item.toolName === 'Monitor' || item.taskType === 'local_monitor');
+        item.status = backgroundPending || isSubagent(item) || item.type === 'tool' && !hasToolResultReceipt(item) ? 'unconfirmed'
           : terminalError ? 'error' : 'success';
+        if (item.subagentEvents?.length && !hasTerminalSubagentReceipt(item)) {
+          noteSubagent(state, item, 'unconfirmed');
+        }
         if (item.type === 'compact') {
           item.title = terminalError ? '上下文压缩未完成' : '已压缩对话上下文';
         }
@@ -1549,7 +1662,50 @@
     return escapeHtml(text).replace(/\n/g, '<br>');
   }
 
+  function taskControls(item) {
+    const stop = item.type === 'task' && item.taskId && /^(?:running|preparing)$/.test(item.status)
+      ? '<button class="process-task-stop" type="button" title="停止此任务" aria-label="停止此任务"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg></button>' : '';
+    const background = canBackground(item)
+      ? '<button class="process-task-background" type="button" title="转到后台继续运行" aria-label="转到后台继续运行"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2" width="9" height="9" rx="1.5"/><path d="M5 13h7a1 1 0 0 0 1-1V5M5 5l3 3m-3 0h3V5"/></svg><span>转后台</span></button>' : '';
+    // Old snapshots persisted the generated transcript shortcut. Hide it on
+    // restoration too, preserving original indexes for real resource actions.
+    let outputLinks = '', resources = '';
+    for (const [index, resource] of (item.resources || []).entries()) {
+      if (resource.name === '查看任务输出') continue;
+      const action = `type="button" data-resource-index="${index}"`;
+      if (item.resourceTaskId && resource.name === fullOutputName) {
+        // Tool receipts list the persisted file first, then a distinct raw file if available.
+        const label = outputLinks ? '原始输出' : '完整输出';
+        const hint = resource.kind === 'file' ? '在文件夹中显示' + label : '查看' + label;
+        outputLinks += `<button class="process-task-resource process-output-link" ${action} aria-label="${hint}" title="${hint}&#10;${escapeHtml(resource.uri)}"><span>${label}</span><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></button>`;
+      } else {
+        resources += `<button class="process-task-resource" ${action} title="${escapeHtml(resource.uri)}"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6 2h5l4 4v12H5V2Z"/><path d="M11 2v5h4M8 11h4M8 14h4"/></svg><span>${escapeHtml(resource.name)}</span></button>`;
+      }
+    }
+    return { stop, background, outputLinks, resources };
+  }
+
+  function dispatchTaskAction(element, item, action) {
+    const stopping = action.classList.contains('process-task-stop');
+    const backgrounding = action.classList.contains('process-task-background');
+    if (stopping && (item.type !== 'task' || !item.taskId || !/^(?:running|preparing)$/.test(item.status))) return;
+    if (backgrounding && !canBackground(item)) return;
+    const resource = action.classList.contains('process-task-resource') ? item.resources?.[Number(action.dataset.resourceIndex)] : null;
+    if (!stopping && !backgrounding && (!resource || resource.name === '查看任务输出')) return;
+    const detail = { ...(resource || {}), taskId: (resource && item.resourceTaskId) || item.taskId || null,
+      toolUseId: item.toolUseId || null, cwd: element._processCwd || null };
+    const callback = element._processOptions?.[stopping ? 'onStopTask' : backgrounding ? 'onBackgroundTask' : 'onResource'];
+    if (typeof callback === 'function') {
+      action.disabled = true;
+      Promise.resolve().then(() => callback(detail)).catch(error => {
+        element.dispatchEvent(new CustomEvent('relay:task-action-error', { bubbles: true,
+          detail: { ...detail, message: String(error && error.message || error) } }));
+      }).finally(() => { if (action.isConnected) action.disabled = false; });
+    } else element.dispatchEvent(new CustomEvent(stopping ? 'relay:task-stop' : backgrounding ? 'relay:task-background' : 'relay:task-resource', { bubbles: true, detail }));
+  }
+
   function renderItem(item, expanded) {
+    if (item.type === 'subagent-group') return renderSubagentGroup(item);
     if (item.type === 'narration') {
       const text = item.displayText == null ? item.result || '' : item.displayText;
       return `<div class="process-item is-narration" data-process-id="${escapeHtml(item.id)}"><div class="conversation-narration body">${escapeHtml(text)}</div></div>`;
@@ -1564,14 +1720,7 @@
     const detailText = [item.status === 'unconfirmed' && !item.browser?.label ? '结果未确认' : '', item.detail].filter(Boolean).join(' · ');
     const detail = detailText ? `<span class="process-item-detail">${escapeHtml(detailText)}</span>` : '';
     const title = `<span class="process-item-label">${escapeHtml(titleText)}</span>${badge}`;
-    const stop = item.type === 'task' && item.taskId && /^(?:running|preparing)$/.test(item.status)
-      ? '<button class="process-task-stop" type="button" title="停止此任务" aria-label="停止此任务"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg></button>' : '';
-    const background = canBackground(item)
-      ? '<button class="process-task-background" type="button" title="转到后台继续运行" aria-label="转到后台继续运行"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2" width="9" height="9" rx="1.5"/><path d="M5 13h7a1 1 0 0 0 1-1V5M5 5l3 3m-3 0h3V5"/></svg><span>转后台</span></button>' : '';
-    // Old snapshots persisted the generated transcript shortcut. Hide it on
-    // restoration too, preserving original indexes for real resource actions.
-    const resources = (item.resources || []).map((resource, index) => resource.name === '查看任务输出' ? '' :
-      `<button class="process-task-resource" type="button" data-resource-index="${index}" title="${escapeHtml(resource.uri)}"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6 2h5l4 4v12H5V2Z"/><path d="M11 2v5h4M8 11h4M8 14h4"/></svg><span>${escapeHtml(resource.name)}</span></button>`).join('');
+    const { stop, background, outputLinks, resources } = taskControls(item);
     const browser = item.browser;
     const screenshotPreview = browser?.imagePath ? '<div class="process-browser-preview"><button class="process-browser-preview-toggle" type="button" aria-expanded="false">预览截图</button><img class="process-browser-evidence" alt="工具保存的网页截图" hidden></div>' : '';
     const browserStatus = browser?.label ? `<span class="process-browser-result is-${escapeHtml(browser.tone)}" role="status" title="${escapeHtml(browser.label)}">${escapeHtml(browser.label)}</span>` : '';
@@ -1580,7 +1729,7 @@
       : item.outputOwned ? `<div class="process-inspector"><pre class="process-output-text">${escapeHtml(item.result || '')}</pre></div>` : renderInspector(item);
     return `<div class="${className}" data-process-id="${escapeHtml(item.id)}"${inspectable ? ` role="button" tabindex="0" aria-expanded="${Boolean(expanded)}"` : ''}>
       <span class="process-item-icon">${iconFor(item)}</span>
-      <div class="process-item-main"><div class="process-item-title">${title}${browserStatus}${background}${stop}</div>${detail}${screenshotPreview}${resources ? `<div class="process-task-resources">${resources}</div>` : ''}</div>
+      <div class="process-item-main"><div class="process-item-title">${title}${browserStatus}${background}${stop}${outputLinks}</div>${detail}${screenshotPreview}${resources ? `<div class="process-task-resources">${resources}</div>` : ''}</div>
       ${inspector}
     </div>`;
   }
@@ -1629,12 +1778,13 @@
     // Keep underlying tool errors intact; ordinary failures mentioning a pause are not pauses.
     if (state.phase === 'error' && state.error === '已暂停') return { title: '已暂停', meta, paused: true };
     if (state.phase === 'error') return { title: '处理未完成', meta };
-    if (state.phase === 'complete') return { title: '已结束', meta };
+    if (state.phase === 'complete') return { title: state.backgroundActivity ? '本轮回复已结束' : '已结束', meta };
     const retry = (itemIndex(state).byId.get('relay-api-retry')?.status === 'running' ? itemIndex(state).byId.get('relay-api-retry') : null);
     if (retry) return { title: retry.title || '等待服务商重试', meta };
     if (state.result && state.result.queuedTurnCount > 0) {
       return { title: '正在处理排队消息', meta: [meta, `· 还有 ${state.result.queuedTurnCount} 条`].filter(Boolean).join(' ') };
     }
+    if (state.result?.pendingBackgroundTasks) return { title: '正在等待后台任务', meta };
     if (state.startupPhase) return { title: state.startupPhase === 'waiting' ? '正在等待回复' : '正在准备', meta };
     if (state.hasWork || state.result || state.items.length) {
       return { title: '正在处理', meta };
@@ -1656,7 +1806,106 @@
     return items;
   }
 
+  function projectSubagentItems(items, allItems = items) {
+    if (items.some(item => item.parentTaskId)) {
+      const ownerKey = (item, id) => JSON.stringify([item.contextEpoch || 0, id]);
+      const owners = new Set(allItems.filter(item => item.taskId && isSubagent(item)).map(item => ownerKey(item, item.taskId)));
+      // Keep an orphan or a nested Agent accessible in the main timeline.
+      // Only a task with a known agent owner moves exclusively to its record.
+      items = items.filter(item => !item.parentTaskId || isSubagent(item) || !owners.has(ownerKey(item, item.parentTaskId)));
+    }
+    if (!items.some(isSubagent)) return items;
+    const entries = items.map(item => {
+      if (!isSubagent(item)) return item;
+      // One slot per owner at first appearance. Persisted snapshots may have
+      // dozens of interleaved progress receipts for this same task.
+      const first = item.subagentEvents?.[0];
+      return {
+        id: JSON.stringify(['subagent', item.contextEpoch || 0, item.subagentSeed || item.id]),
+        type: 'subagent-event', item, order: first?.order ?? item.order,
+        prose: first?.prose || 0,
+        get status() { return item.subagentEvents?.at(-1)?.status || item.status; },
+      };
+    });
+    // Untimed legacy rows (or the pending startup hint) keep their slots.
+    // They must not disable chronological ordering of all surrounding receipts.
+    for (let start = 0; start < entries.length;) {
+      if (!Number.isFinite(entries[start].order)) { start += 1; continue; }
+      let end = start + 1;
+      while (end < entries.length && Number.isFinite(entries[end].order)) end += 1;
+      const sorted = entries.slice(start, end).sort((a, b) => a.order - b.order);
+      for (let i = 0; i < sorted.length; i++) entries[start + i] = sorted[i];
+      start = end;
+    }
+    return entries;
+  }
+
+  function groupSubagentItems(items) {
+    const result = [];
+    for (const event of projectSubagentItems(items)) {
+      if (event.type !== 'subagent-event') { result.push(event); continue; }
+      let group = result.at(-1);
+      if (group?.type !== 'subagent-group' || group.prose !== event.prose) {
+        group = { id: event.id, type: 'subagent-group', order: event.order, prose: event.prose, members: new Map() };
+        result.push(group);
+      }
+      // The mutable task is the same owner before and after native ID hydration.
+      group.members.set(event.item, event);
+    }
+    return result;
+  }
+
+  function subagentDetail(item) {
+    const firstTool = item.taskToolUseIds?.[0] || item.toolUseId || item.tool_use_id || null;
+    const taskId = item.taskId || item.task_id || null;
+    const text = [item.subagentName, item.input?.name, item.input?.description,
+      item.subagentType, item.input?.subagent_type, item.subagent_type, item.title].find(value => typeof value === 'string' && value.trim());
+    return { item, itemId: item.id, seed: item.subagentSeed || firstTool || taskId || item.id,
+      agentId: item.agentId || item.agent_id || null, taskId, toolUseId: firstTool,
+      displayName: text || '子 Agent' };
+  }
+
+  function renderSubagentGroup(group) {
+    const events = Array.from(group.members.values());
+    const icons = events.map(({ item }) => subagentIdentity?.icon(subagentDetail(item).seed) || '');
+    const counts = new Map();
+    const labels = { error: '执行出错', failed: '执行出错', canceled: '已中断', cancelled: '已中断', stopped: '已中断',
+      killed: '已中断', superseded: '已中断', unconfirmed: '结果未确认', success: '已完成', complete: '已完成',
+      completed: '已完成', succeeded: '已完成', paused: '已暂停', pending: '等待中' };
+    const names = events.map(({ item, status }, index) => {
+      const label = labels[status] || '正在工作';
+      counts.set(label, (counts.get(label) || 0) + 1);
+      const name = escapeHtml(subagentDetail(item).displayName);
+      const summary = typeof item.detail === 'string' && item.detail !== item.taskType ? item.detail.trim().slice(0, 200) : '';
+      const description = escapeHtml(summary ? label + ' · ' + summary : label);
+      const icon = events.length > 3 && index >= 2 ? icons[index] + ' ' : '';
+      return `<button type="button" class="process-subagent-name" data-agent-index="${index}" title="${name} · ${description}" aria-description="${description}" aria-label="查看 ${name} 的工作记录">${icon}${name}</button>`;
+    });
+    const status = counts.size === 1 ? counts.keys().next().value
+      : Array.from(counts, ([label, count]) => `${count} 个${label}`).join(' · ');
+    const first = events[0].item;
+    const progress = events.length === 1 && ['running', 'preparing', 'pending', 'paused'].includes(events[0].status)
+      && typeof first.title === 'string' && first.title !== subagentDetail(first).displayName
+      && first.title !== first.input?.description && first.title !== '后台任务' ? first.title : '';
+    const joinNames = values => values.length === 1 ? values[0] : values.slice(0, -1).join('、') + ' 和 ' + values.at(-1);
+    const label = names.length <= 3 ? joinNames(names) : names.slice(0, 2).join('、')
+      + ` 和 <details class="process-subagent-more"><summary>另外 ${names.length - 2} 个</summary><span class="process-subagent-menu">${names.slice(2).join('')}</span></details>`;
+    // Each control retains its real owner, including in a multiple-agent row.
+    const controls = events.flatMap(({ item }, index) => {
+      const { stop, background, outputLinks, resources } = taskControls(item);
+      if (!stop && !background && !outputLinks && !resources) return [];
+      return [`<div data-agent-controls="${index}"><span>${escapeHtml(subagentDetail(item).displayName)}</span>${background}${stop}${outputLinks}${resources}</div>`];
+    });
+    const menu = controls.length ? `<details class="process-subagent-actions"><summary aria-label="子 Agent 操作" title="子 Agent 操作">⋯</summary><div class="process-subagent-menu">${controls.join('')}</div></details>` : '';
+    return `<div class="process-item process-subagent-group" data-process-id="${escapeHtml(group.id)}"><span class="process-subagent-icons" aria-hidden="true">${icons.slice(0, 4).join('')}</span><div class="process-subagent-label">${label} <span class="process-subagent-status">${status}</span>${progress ? ' · ' + escapeHtml(progress.slice(0, 120)) : ''}</div>${menu}</div>`;
+  }
+
   function itemSignature(item, expanded) {
+    if (item.type === 'subagent-group') return [item.id, ...Array.from(item.members.values()).flatMap(event => {
+      const owner = event.item, detail = subagentDetail(owner);
+      return [owner.id, event.status, detail.displayName, detail.seed, owner.taskId, owner.toolUseId,
+        owner.status, owner.title, owner.detail, owner.isBackgrounded, owner.resources];
+    })];
     // The reducers replace input/usage/resources when they change; they never
     // mutate their children. Compare those references instead of serializing
     // every historical tool's potentially huge input on each streamed token.
@@ -1707,10 +1956,14 @@
       current.replaceWith(next); return;
     }
     if (current.nodeType !== 1) {
-      if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
+      if (current.nodeValue !== next.nodeValue) {
+        if (current.nodeType === 3 && next.data.startsWith(current.data)) current.appendData(next.data.slice(current.length));
+        else current.nodeValue = next.nodeValue;
+      }
       return;
     }
     for (const attribute of Array.from(current.attributes)) {
+      if (attribute.name === 'open' && current.nodeName === 'DETAILS') continue;
       if (!next.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
     }
     for (const attribute of Array.from(next.attributes)) {
@@ -1810,20 +2063,110 @@
 
   function setGroupExpanded(group, expanded) {
     group.classList.toggle('is-expanded', expanded);
-    group.querySelector('.process-tool-group-summary').setAttribute('aria-expanded', String(expanded));
+    const summary = group.querySelector('.process-tool-group-summary');
+    if (summary.getAttribute('aria-expanded') !== String(expanded)) summary.setAttribute('aria-expanded', String(expanded));
     const body = group.querySelector('.process-tool-group-body');
-    body.inert = !expanded;
-    body.setAttribute('aria-hidden', String(!expanded));
+    if (body.inert !== !expanded) body.inert = !expanded;
+    if (body.getAttribute('aria-hidden') !== String(!expanded)) body.setAttribute('aria-hidden', String(!expanded));
+  }
+
+  function syncItemRow(row, item, expanded) {
+    const isExpanded = expanded.has(item.id), signature = itemSignature(item, isExpanded);
+    const matched = row && sameSignature(row._processSignature, signature);
+    if (matched && (item.type !== 'narration' || row._narrationRenderer === window.relayRenderReadOnlyMarkdown)) {
+      row._processItem = item;
+      return row;
+    }
+    if (!matched) {
+      const thinkingTextOnly = row && item.type === 'thinking' && row._processSignature
+        && signature.every((value, index) => index === 3 || value === row._processSignature[index]);
+      if (thinkingTextOnly) {
+        const body = row.querySelector('.process-output-text'), text = item.title || '', node = body.firstChild;
+        if (node?.nodeType === 3 && text.startsWith(node.data)) node.appendData(text.slice(node.length));
+        else body.textContent = text;
+      } else if (!row || item.type !== 'narration' || !row.classList.contains('is-narration')) {
+        const template = document.createElement('template');
+        template.innerHTML = renderItem(item, isExpanded).trim();
+        const next = template.content.firstElementChild;
+        if (row) syncRenderedNode(row, next);
+        else row = next;
+      }
+      row._processSignature = signature;
+    }
+    row._processItem = item;
+    if (item.type === 'narration') {
+      const body = row.querySelector('.conversation-narration');
+      const text = String(item.displayText == null ? item.result || '' : item.displayText);
+      const renderer = window.relayRenderReadOnlyMarkdown;
+      if (body._narrationText !== text || body._narrationRenderer !== renderer) {
+        try {
+          if (typeof renderer !== 'function') throw new Error('Markdown renderer unavailable');
+          renderer(body, text, { incremental: true });
+        } catch (_) { body.textContent = text; body.classList.add('is-plain-text'); }
+        body._narrationText = text; body._narrationRenderer = renderer;
+      }
+      row._narrationRenderer = renderer;
+    }
+    const inspector = row.querySelector('.process-inspector');
+    if (inspector && inspector.inert === isExpanded) inspector.inert = !isExpanded;
+    return row;
+  }
+
+  // Token updates keep row identity, order and status. Receipt/status/group
+  // transitions go through the keyed structural reconciler exactly once.
+  function updateItems(element, items) {
+    if (!element?.isConnected) return false;
+    if (element.classList.contains('is-collapsed')) {
+      element._processItemsDeferred = true;
+      return true;
+    }
+    const body = element.querySelector('.process-items');
+    for (const item of items) {
+      const agentRow = body._processAgentRows?.get(item);
+      if (agentRow) {
+        syncItemRow(agentRow, agentRow._processItem, element._processExpanded);
+      } else {
+        const row = body._processRows?.get(item.id);
+        if (!row || row._processSignature[1] !== item.type
+            || item.type !== 'narration' && row._processSignature[2] !== item.status) return false;
+        syncItemRow(row, item, element._processExpanded);
+      }
+    }
+    return true;
+  }
+
+  // Narration is always a separate row. Append only after the caller proves
+  // chronological order; a replay or insertion can alter surrounding groups.
+  function appendNarrations(element, state, items) {
+    if (!element?.isConnected) return false;
+    const index = itemIndex(state), body = element.querySelector('.process-items');
+    if (items.some(item => index.byId.has(item.id)) || new Set(items.map(item => item.id)).size !== items.length) return false;
+    const folded = element.classList.contains('is-collapsed');
+    if (!folded && !body._processRows) return false;
+    for (const item of items) {
+      state.items.push(item);
+      index.byId.set(item.id, item);
+      if (!folded) {
+        const row = syncItemRow(null, item, element._processExpanded);
+        body.appendChild(row);
+        body._processRows.set(item.id, row);
+      }
+    }
+    index.length = state.items.length;
+    if (folded) element._processItemsDeferred = true;
+    element.classList.add('has-items');
+    return true;
   }
 
   function syncItemElements(container, items, expanded, groupPreferences) {
     const existing = new Map(Array.from(container.querySelectorAll('.process-item[data-process-id]'), row => [row.dataset.processId, row]));
     const existingGroups = new Map(Array.from(container.querySelectorAll('.process-tool-group'), row => [row.dataset.processGroupId, row]));
+    const rowIndex = new Map(), agentRows = new Map();
     const seen = new Set(), seenGroups = new Set(), active = document.activeElement;
     // Capture before any move: interleaved insertBefore/scrollTop reads force a
     // layout per row. Hidden content-visibility subtrees must stay unmeasured;
     // their last open offsets are remembered when the user folds the details.
-    const groups = groupToolItems(items);
+    const groups = groupToolItems(groupSubagentItems(items));
     const moved = movedItemElements(container, groups, existing, existingGroups);
     rememberScrollPositions(moved, true);
     let previousRow = null;
@@ -1835,38 +2178,12 @@
       return row;
     };
     const syncCall = item => {
-      const isExpanded = expanded.has(item.id), signature = itemSignature(item, isExpanded);
-      let row = existing.get(item.id);
+      const row = syncItemRow(existing.get(item.id), item, expanded);
       seen.add(item.id);
-      if (!row || !sameSignature(row._processSignature, signature)) {
-        const thinkingTextOnly = row && item.type === 'thinking' && row._processSignature
-          && signature.every((value, index) => index === 3 || value === row._processSignature[index]);
-        if (thinkingTextOnly) {
-          row.querySelector('.process-output-text').textContent = item.title || '';
-        } else if (!row || item.type !== 'narration' || !row.classList.contains('is-narration')) {
-          const template = document.createElement('template');
-          template.innerHTML = renderItem(item, isExpanded).trim();
-          const next = template.content.firstElementChild;
-          if (row) syncRenderedNode(row, next);
-          else row = next;
-        }
-        row._processSignature = signature;
+      rowIndex.set(item.id, row);
+      if (item.type === 'subagent-group') {
+        for (const owner of item.members.keys()) agentRows.set(owner, row);
       }
-      row._processItem = item;
-      if (item.type === 'narration') {
-        const body = row.querySelector('.conversation-narration');
-        const text = String(item.displayText == null ? item.result || '' : item.displayText);
-        const renderer = window.relayRenderReadOnlyMarkdown;
-        if (body._narrationText !== text || body._narrationRenderer !== renderer) {
-          try {
-            if (typeof renderer !== 'function') throw new Error('Markdown renderer unavailable');
-            renderer(body, text, { incremental: true });
-          } catch (_) { body.textContent = text; body.classList.add('is-plain-text'); }
-          body._narrationText = text; body._narrationRenderer = renderer;
-        }
-      }
-      const inspector = row.querySelector('.process-inspector');
-      if (inspector) inspector.inert = !isExpanded;
       return row;
     };
     for (const group of groups) {
@@ -1891,7 +2208,7 @@
       const iconMarkup = iconFor({ ...group.items[0], status: summary.status });
       if (icon._markup !== iconMarkup) { icon.innerHTML = iconMarkup; icon._markup = iconMarkup; }
       row.classList.toggle('has-error', summary.errors > 0);
-      row.dataset.status = summary.status;
+      if (row.dataset.status !== summary.status) row.dataset.status = summary.status;
       for (const [className, value] of [['title', summary.title], ['count', summary.count], ['status', summary.detail]]) {
         const label = row.querySelector(`.process-tool-group-${className}`);
         if (label.textContent !== value) label.textContent = value;
@@ -1906,6 +2223,8 @@
     for (const [id, row] of existingGroups) if (!seenGroups.has(id)) row.remove();
     if (active && active.isConnected && container.contains(active) && !active.closest('[inert]') && document.activeElement !== active) active.focus({ preventScroll: true });
     restoreScrollPositions(moved);
+    container._processRows = rowIndex;
+    container._processAgentRows = agentRows;
   }
 
   // A quiet SDK/tool stream must not freeze the visible task clock. Keep one
@@ -1947,11 +2266,11 @@
     const mode = options.summaryMode || '';
     const summary = mode === 'hidden' ? { title: '', meta: '' }
       : summaryFor(state, { ...options, segment: mode === 'task' ? 'current' : options.segment });
-    element.dataset.summaryMode = mode;
+    if (element.dataset.summaryMode !== mode) element.dataset.summaryMode = mode;
     element._processSummaryState = state;
     element.classList.toggle('is-paused', summary.paused === true);
     const button = element.querySelector('.process-summary');
-    button.hidden = mode === 'hidden';
+    if (button.hidden !== (mode === 'hidden')) button.hidden = mode === 'hidden';
     const title = element.querySelector('.process-summary-title'), meta = element.querySelector('.process-summary-meta');
     if (title.textContent !== summary.title) title.textContent = summary.title;
     if (meta.textContent !== summary.meta) meta.textContent = summary.meta;
@@ -2016,6 +2335,9 @@
         && members.at(-1)._processOptions.collapseOnComplete !== false) {
       group.collapsed = true; group.autoCollapsed = true;
     }
+    if (!group.userToggled && members.some(member => !member._processOptions.deferCollapsed && member.classList.contains('has-subagents'))) {
+      group.collapsed = false; group.autoCollapsed = false;
+    }
     group.phase = state.phase;
     const changing = members.filter(member => member.classList.contains('is-collapsed') !== group.collapsed);
     if (group.collapsed) rememberScrollPositions(changing);
@@ -2023,11 +2345,12 @@
       updateSummary(member, member === first ? state : member._processState,
         { summaryMode: member === first ? 'task' : 'hidden' });
       member.classList.toggle('is-collapsed', group.collapsed);
-      member.querySelector('.process-summary').setAttribute('aria-expanded', String(!group.collapsed));
-      member.querySelector('.process-items').inert = group.collapsed;
-      if (group.userToggled) member.dataset.userToggled = '1';
-      if (group.autoCollapsed) member.dataset.autoCollapsed = '1';
-      else delete member.dataset.autoCollapsed;
+      const summary = member.querySelector('.process-summary'), items = member.querySelector('.process-items');
+      if (summary.getAttribute('aria-expanded') !== String(!group.collapsed)) summary.setAttribute('aria-expanded', String(!group.collapsed));
+      if (items.inert !== group.collapsed) items.inert = group.collapsed;
+      if (group.userToggled && !member.dataset.userToggled) member.dataset.userToggled = '1';
+      if (group.autoCollapsed && !member.dataset.autoCollapsed) member.dataset.autoCollapsed = '1';
+      else if (!group.autoCollapsed && member.dataset.autoCollapsed) delete member.dataset.autoCollapsed;
     }
     if (!group.collapsed) {
       for (const member of members) mountDeferredItems(member);
@@ -2041,18 +2364,24 @@
     element._processOptions = opts;
     element._processState = state;
     element._processCwd = state.session && state.session.cwd || null;
+    const hasSubagents = state.items.some(item => item.type === 'subagent-event' || isSubagent(item));
+    element.classList.toggle('has-subagents', hasSubagents);
+    if (hasSubagents && element.classList.contains('is-collapsed') && !element.dataset.userToggled
+        && (!opts.deferCollapsed || /^(running|idle)$/.test(state.phase))) {
+      element.classList.remove('is-collapsed');
+      delete element.dataset.autoCollapsed;
+      element.querySelector('.process-summary').setAttribute('aria-expanded', 'true');
+    }
     const previousPhase = element.dataset.phase;
     const autoCollapse = !element.dataset.userToggled && /^(complete|error)$/.test(state.phase) && previousPhase === 'running'
-      && opts.segment !== 'previous' && opts.collapseOnComplete !== false;
+      && opts.segment !== 'previous' && opts.collapseOnComplete !== false && !hasSubagents;
     const wasCollapsed = element.classList.contains('is-collapsed');
     if (autoCollapse && !wasCollapsed) rememberScrollPositions([element]);
-    const items = visibleItems(state, opts);
     const expanded = element._processExpanded || new Set();
     element._processExpanded = expanded;
-    element.dataset.phase = state.phase;
-    element.dataset.segment = opts.segment || 'current';
+    if (element.dataset.phase !== state.phase) element.dataset.phase = state.phase;
+    if (element.dataset.segment !== (opts.segment || 'current')) element.dataset.segment = opts.segment || 'current';
     element.classList.toggle('is-running', state.phase === 'running' || state.phase === 'idle');
-    element.classList.toggle('has-items', items.length > 0);
     element.classList.toggle('has-error', state.items.some((item) => item.status === 'error'));
     updateSummary(element, state, opts);
     const groupPreferences = element._processGroupExpanded || new Map();
@@ -2063,9 +2392,14 @@
     const body = element.querySelector('.process-items');
     const deferItems = wasCollapsed && (element.dataset.userToggled
       || opts.deferCollapsed && /^(complete|error|canceled)$/.test(state.phase) && !body.firstChild);
-    if (deferItems) element._processItemsDeferred = true;
+    if (deferItems) {
+      element._processItemsDeferred = true;
+      element.classList.toggle('has-items', state.items.some(item => item.id !== 'relay-mcp-ready' || item.status === 'error'));
+    }
     else {
       element._processItemsDeferred = false;
+      const items = visibleItems(state, opts);
+      element.classList.toggle('has-items', items.length > 0);
       syncItemElements(body, items, expanded, groupPreferences);
     }
     if (!element.dataset.userToggled && element.dataset.autoCollapsed && (state.phase === 'running' || opts.segment === 'previous')) {
@@ -2078,7 +2412,7 @@
       element.dataset.autoCollapsed = '1';
       element.querySelector('.process-summary').setAttribute('aria-expanded', 'false');
     }
-    element.querySelector('.process-items').inert = element.classList.contains('is-collapsed');
+    if (body.inert !== element.classList.contains('is-collapsed')) body.inert = element.classList.contains('is-collapsed');
     syncTaskSummary(element);
     if (wasCollapsed && !element.classList.contains('is-collapsed')) {
       mountDeferredItems(element);
@@ -2102,29 +2436,32 @@
       <div class="process-items"></div>`;
     element._processExpanded = new Set();
     element.addEventListener('click', (event) => {
+      const agentName = event.target.closest('.process-subagent-name');
+      if (agentName) {
+        const group = agentName.closest('.process-subagent-group')._processItem;
+        const owner = Array.from(group.members.keys())[Number(agentName.dataset.agentIndex)];
+        if (owner) {
+          event.preventDefault(); event.stopPropagation();
+          for (const menu of agentName.closest('.process-subagent-group').querySelectorAll('details[open]')) menu.open = false;
+          const detail = subagentDetail(owner);
+          if (element._processOptions.onOpenSubagent) element._processOptions.onOpenSubagent(detail);
+          else element.dispatchEvent(new CustomEvent('relay:open-subagent', { bubbles: true, detail }));
+        }
+        return;
+      }
       const preview = event.target.closest('.process-browser-preview-toggle');
       if (preview) { event.preventDefault(); event.stopPropagation(); void previewBrowserEvidence(preview, preview.closest('.process-item')?._processItem); return; }
       const action = event.target.closest('.process-task-resource, .process-task-stop, .process-task-background');
       if (action) {
         event.preventDefault(); event.stopPropagation();
-        const row = action.closest('.process-item'), item = row && row._processItem;
+        const row = action.closest('.process-item'), entry = row?._processItem;
+        const item = entry?.type === 'subagent-group'
+          ? Array.from(entry.members.keys())[Number(action.closest('[data-agent-controls]')?.dataset.agentControls)] : entry;
         if (!item) return;
-        const stopping = action.classList.contains('process-task-stop');
-        const backgrounding = action.classList.contains('process-task-background');
-        if (stopping && (!item.taskId || !/^(?:running|preparing)$/.test(item.status))) return;
-        if (backgrounding && !canBackground(item)) return;
-        const resource = stopping || backgrounding ? null : item.resources && item.resources[Number(action.dataset.resourceIndex)];
-        if (!stopping && !backgrounding && !resource) return;
-        const detail = { ...(resource || {}), taskId: item.resourceTaskId || item.taskId || null, toolUseId: item.toolUseId || null,
-          cwd: element._processCwd || null };
-        const callback = element._processOptions && element._processOptions[stopping ? 'onStopTask' : backgrounding ? 'onBackgroundTask' : 'onResource'];
-        if (typeof callback === 'function') {
-          action.disabled = true;
-          Promise.resolve().then(() => callback(detail)).catch(error => {
-            element.dispatchEvent(new CustomEvent('relay:task-action-error', { bubbles: true,
-              detail: { ...detail, message: String(error && error.message || error) } }));
-          }).finally(() => { if (action.isConnected) action.disabled = false; });
-        } else element.dispatchEvent(new CustomEvent(stopping ? 'relay:task-stop' : backgrounding ? 'relay:task-background' : 'relay:task-resource', { bubbles: true, detail }));
+        if (entry.type === 'subagent-group') {
+          for (const menu of row.querySelectorAll('details[open]')) menu.open = false;
+        }
+        dispatchTaskAction(element, item, action);
         return;
       }
       const summaryButton = event.target.closest('.process-summary');
@@ -2167,6 +2504,14 @@
       if (element._processExpanded.has(id)) restoreScrollPositions([row]);
     });
     element.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        const menu = event.target.closest('.process-subagent-group details[open]');
+        if (menu) {
+          event.preventDefault(); event.stopPropagation();
+          menu.open = false; menu.querySelector('summary').focus();
+        }
+        return;
+      }
       const row = event.target.closest('.is-inspectable');
       if (!row || event.target !== row || !['Enter', ' '].includes(event.key)) return;
       event.preventDefault();
@@ -2186,16 +2531,24 @@
     fromLegacy,
     createElement,
     updateElement,
+    updateItems,
+    appendNarrations,
     syncTaskSummary,
     clearTaskSummaries,
     renderItem,
     previewBrowserEvidence,
     renderError,
     groupToolItems,
+    isSubagent,
+    projectSubagentItems,
+    groupSubagentItems,
+    subagentDetail,
     formatDuration,
     summaryFor,
     visibleItems,
     taskResources,
+    taskControls,
+    dispatchTaskAction,
   };
   if (typeof module === 'object' && module.exports) module.exports = window.RelayActivity;
 })(typeof window !== 'undefined' ? window : {});

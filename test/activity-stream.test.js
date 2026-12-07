@@ -37,6 +37,26 @@ test('legacy task transcript buttons disappear on history restoration without sh
   assert.deepEqual(activity.serialize(state).items[0].resources, resources);
 });
 
+test('full output shortcuts sit in the tool title and keep their resource indexes after history reload', () => {
+  const state = activity.createState();
+  ingest(state, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'check', name: 'Bash',
+    input: { description: '检查分析进程状态' } }] } });
+  ingest(state, { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'check', content: '结果摘要' }] },
+    tool_use_result: { persistedOutputPath: '/project/complete.log', rawOutputPath: '/project/raw.log' } });
+  const item = state.items[0];
+  item.resources.unshift({ uri: '/project/report.md', kind: 'file', name: '交付报告' });
+  for (const row of [item, activity.hydrate(activity.serialize(state)).items[0]]) {
+    const html = activity.renderItem(row, false);
+    const title = html.match(/<div class="process-item-title">([\s\S]*?)<\/div>/)[1];
+    assert.match(title, /data-resource-index="1"[^>]*><span>完整输出<\/span>/);
+    assert.match(title, /data-resource-index="2"[^>]*><span>原始输出<\/span>/);
+    const attachments = html.match(/<div class="process-task-resources">([\s\S]*?)<\/div>/)[1];
+    assert.match(attachments, /data-resource-index="0"/);
+    assert.match(attachments, /交付报告/);
+    assert.doesNotMatch(attachments, /process-output-link/);
+  }
+});
+
 test('cold initialization and API retry have distinct progress and repeated retries update one row', () => {
   const state = activity.createState();
   ingest(state, { type: 'system', subtype: 'relay_mcp_status', phase: 'preparing', stage: 'initializing' });
@@ -410,6 +430,16 @@ test('live summaries distinguish retries and queued messages without presenting 
   state.result = { queuedTurnCount: 2 };
   assert.equal(activity.summaryFor(state).title, '正在处理排队消息');
   assert.match(activity.summaryFor(state).meta, /^· 用时 1m \d+s · 还有 2 条$/);
+});
+
+test('a staged command result shows waiting until the owning SDK reply resumes', () => {
+  const state = activity.createState();
+  ingest(state, { type: 'result', subtype: 'success', relay_pending_background_tasks: 1 });
+  assert.equal(activity.summaryFor(state).title, '正在等待后台任务');
+  ingest(state, { type: 'assistant', parent_tool_use_id: 'child', message: { content: [] } });
+  assert.equal(activity.summaryFor(state).title, '正在等待后台任务');
+  ingest(state, { type: 'stream_event', event: { type: 'message_start', message: { id: 'verification' } } });
+  assert.equal(activity.summaryFor(state).title, '正在处理');
 });
 
 test('persistent API retries show actual attempt and delay without an artificial maximum', () => {

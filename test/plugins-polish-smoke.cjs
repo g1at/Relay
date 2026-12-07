@@ -70,8 +70,10 @@ app.whenReady().then(async () => {
     const base = window.api;
     window.polishDiff = '--- a/SKILL.md\\n+++ b/SKILL.md\\n@@ -1 +1,80 @@\\n-before\\n' +
       Array.from({length:80}, (_,i) => '+' + (i+1) + ': ' + 'Local draft preview, synthetic content only. '.repeat(14)).join('\\n') + '\\n+END_OF_SYNTHETIC_DIFF';
+    const draft = {id:'polish-draft',skillName:'weekly-notes',operation:'update',status:'draft',validation:{ok:true},changes:{modified:['SKILL.md']}};
     const drafts = {
-      list: async () => ({ok:true,items:[{id:'polish-draft',skillName:'周报整理',operation:'update',status:'draft',validation:{ok:true},changes:[]}]}),
+      listSummaries: async () => ({ok:true,items:[{...draft,readiness:'checking'}]}),
+      reconcileCandidates: async ids => ({ok:true,items:ids.includes(draft.id)?[draft]:[]}),
       diff: async id => { window.polishDiffRead = id; return {ok:true,diff:{changed:true,additions:81,deletions:1,text:polishDiff}}; }
     };
     window.api = new Proxy(base, {get(target,category) {
@@ -118,7 +120,8 @@ app.whenReady().then(async () => {
   await click('#pluginsRefresh');
   await waitFor('pluginsFixture.overviewCount>pluginsFixture.refreshBefore&&!document.getElementById("pluginsRefresh").disabled');
   await check('replacementRefreshStillReloadsCurrentCategory', 'pluginsFixture.overviewCount===pluginsFixture.refreshBefore+1');
-  await click('[data-skill-view=updates]');
+  await click('[data-skill-view=maintenance]');
+  await click('[data-open-skill-records]');
   await waitFor("!!document.querySelector('#skillSection [data-draft-list] [data-action=diff]')");
   await click('#skillSection [data-draft-list] [data-action=diff]');
   await waitFor("!!document.querySelector('.preview-overlay.show .pv-code')"); await settleUI();

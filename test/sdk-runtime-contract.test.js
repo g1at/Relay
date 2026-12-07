@@ -2,7 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
-const { instructionFingerprint, requiresFreshContract, contractFingerprints, migrateLegacyRuntimeContract } = require('../src/main/sdk/sdk-runtime-contract');
+const { instructionFingerprint, requiresFreshContract, contractFingerprints, matchesLegacyRuntimeContract,
+  migrateLegacyRuntimeContract } = require('../src/main/sdk/sdk-runtime-contract');
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-instruction-contract-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -181,6 +182,20 @@ test('nonmatching legacy metadata and v2 records never gain a resume exemption o
   assert.equal(migrateLegacyRuntimeContract(record, contract), null); assert.equal(checks, 1);
   assert.equal(requiresFreshContract(record, contract.fingerprint), true);
   assert.equal(migrateLegacyRuntimeContract({ ...record, sdkRuntimeFingerprintVersion: 2 }, contract), null); assert.equal(checks, 1);
+});
+
+test('metadata alone determines whether to load history and reuses the proof when applying migration', () => {
+  const header = { sessionId: 'native', sdkRuntimeFingerprint: 'legacy-header-proof' };
+  let checks = 0;
+  const contract = { fingerprint: 'current-header-proof', legacyFingerprint: () => { checks++; return header.sdkRuntimeFingerprint; } };
+  for (const record of [null, { ...header, sessionId: null }, { ...header, sdkRuntimeFingerprint: null },
+    { ...header, sdkRuntimeFingerprint: contract.fingerprint }, { ...header, sdkRuntimeFingerprintVersion: 2 }]) {
+    assert.equal(matchesLegacyRuntimeContract(record, contract), false);
+  }
+  assert.equal(checks, 0);
+  assert.equal(matchesLegacyRuntimeContract(header, contract), true);
+  assert.equal(migrateLegacyRuntimeContract({ ...header, turns: [] }, contract).sdkRuntimeFingerprint, contract.fingerprint);
+  assert.equal(checks, 1);
 });
 
 test('inputs changed after the semantic snapshot cannot be approved by a later legacy read', t => {

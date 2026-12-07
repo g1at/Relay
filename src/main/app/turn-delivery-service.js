@@ -2,16 +2,13 @@
 
 const { createDeliveryRegistry } = require('../tasks/turn-deliverables');
 const { TaskClock } = require('../tasks/task-clock');
+const { validDeliverySnapshot: validSnapshot } = require('./history-record');
 const clone = value => JSON.parse(JSON.stringify(value));
 const validId = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(value);
 
 function matchingTurn(record, runId, turnTs) {
   const matches = (record?.turns || []).filter(turn => turn?.runId === runId);
   return matches.length === 1 && matches[0].ts === turnTs ? matches[0] : null;
-}
-function validSnapshot(value, conversationId, turn) {
-  return value?.version === 1 && value.conversationId === conversationId
-    && value.runId === turn?.runId && value.turnTs === turn?.ts && Array.isArray(value.items);
 }
 
 // Presentation snapshots cannot erase or forge the host's verified file list.
@@ -149,7 +146,7 @@ function createTurnDeliveryService({ load, persist, canWrite = () => true, emit 
     for (const state of active.values()) if (state.conversationId === record.id && state.snapshot) snapshots.push(state.snapshot);
     for (const value of snapshots) {
       const turn = matchingTurn(record, value?.runId, value?.turnTs);
-      if (!turn || !validSnapshot(value, record.id, turn)) continue;
+      if (!turn || turn.$historyStub || !validSnapshot(value, record.id, turn)) continue;
       if (validSnapshot(turn.deliverables, record.id, turn)
         && !['running', 'finishing'].includes(turn.deliverables.status)) continue;
       turn.deliverables = clone(value);

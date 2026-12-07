@@ -22,17 +22,23 @@ app.whenReady().then(async () => {
   const entries = ['src/main/app/history-search-client.js', 'src/main/app/history-search-worker.js', 'src/main/app/history-search-core.js', 'src/main/app/paths.js',
     'renderer/history-search-text.js', 'renderer/assistant-output.js', 'renderer/supplement-timeline.js',
     'renderer/task-continuity.js', 'renderer/vendor/marked.umd.js', 'src/main/projects/legacy-output-recovery.js',
-    'src/main/tasks/task-event-journal.js', 'src/main/tasks/task-protocol.js'];
+    'src/main/tasks/task-event-journal.js', 'src/main/tasks/task-protocol.js',
+    'src/main/app/history-record.js', 'src/main/app/history-json-bytes.js', 'src/main/app/history-page-index-worker.js', 'src/main/app/history-page-reader.js'];
   const patterns = manifest.build.files.filter(value => typeof value === 'string');
   const included = file => patterns.some(pattern => !pattern.startsWith('!') && match(file, pattern)) && !patterns.some(pattern => pattern.startsWith('!') && match(file, pattern.slice(1)));
   const unpacked = file => manifest.build.asarUnpack.some(pattern => match(file, pattern));
   check('ReleaseIncludesSearchRuntime', entries.every(included));
-  check('ReleaseUnpacksWorkerDependencies', entries.slice(1).every(unpacked));
+  check('ReleaseUnpacksWorkerDependencies', entries.slice(1).filter(file => !file.endsWith('/history-page-reader.js')).every(unpacked));
   const dirs = new Set(); for (const file of entries) for (let d = path.posix.dirname(file); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
   await asar.createPackageFromStreams(archive, [
     ...[...dirs].sort().map(d => ({ path: d, type: 'directory', unpacked: false })),
     ...entries.map(file => ({ path: file, type: 'file', unpacked: unpacked(file), stat: fs.statSync(path.join(root, file)), streamGenerator: () => fs.createReadStream(path.join(root, file)) })),
   ]);
+  const { createHistoryPageReader } = require(path.join(archive, 'src/main/app/history-page-reader.js'));
+  const baseline = path.join(fixture, 'legacy-page.json');
+  fs.writeFileSync(baseline, JSON.stringify({ id: 'legacy', turns: [{ user: '很长的旧轮', assistant: '0'.repeat(600000) }, { user: '最新一轮' }] }));
+  const { record: page } = await createHistoryPageReader()(baseline, 'legacy', { limit: 1 });
+  check('PackagedLegacyReaderReturnsOnlyRequestedTurnBodies', page.turns[0].$historyStub && page.turns[1].user === '最新一轮');
   const Output = require(path.join(archive, 'renderer/assistant-output.js'));
   const { createLegacyOutputRecovery } = require(path.join(archive, 'src/main/projects/legacy-output-recovery.js'));
   const recoverSnapshot = createLegacyOutputRecovery({ fileSystem: {

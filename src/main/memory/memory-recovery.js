@@ -1,7 +1,7 @@
 'use strict';
 
-// Recovery data, not a version library: one short-lived undo, one snapshot per
-// removed memory, and a journal only while a transaction is incomplete.
+// Keep review undo, short-lived conversation undo, removed memories and the
+// incomplete transaction journal separate from the searchable memory files.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -9,6 +9,7 @@ const UNDO_TTL_MS = 5 * 60 * 1000;
 const key = file => process.platform === 'win32' ? file.toLowerCase() : file;
 const same = (a, b) => key(a) === key(b);
 const digest = content => content == null ? null : crypto.createHash('sha256').update(content).digest('hex');
+const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const legacyName = name => /^[0-9a-f-]{36}\.json$/.test(name);
 const purgeName = name => /^\.purge-[0-9a-f-]{36}\.json$/.test(name);
@@ -19,6 +20,7 @@ class MemoryRecovery {
     this.store = store;
     this.now = now;
     this.path = path.join(store.dir, '.relay-memory-recovery.json');
+    this.requestsDir = path.join(store.dir, '.relay-memory-requests');
     this.legacyDir = path.join(store.dir, '.history');
     this.state = null;
   }
@@ -53,18 +55,40 @@ class MemoryRecovery {
         files.add(key(change.file));
       }
     };
-    if (state.undo) {
-      this._validateFile(state.undo.file);
-      if (typeof state.undo.id !== 'string' || !Number.isFinite(Date.parse(state.undo.expiresAt))) fail('MEMORY_RECOVERY', '记忆撤销数据无效。');
-      validateChanges(state.undo.changes);
-      if (!state.undo.changes.some(change => same(change.file, state.undo.file))) fail('MEMORY_RECOVERY', '记忆撤销目标无效。');
+    if (state.factUndos !== undefined && (!Array.isArray(state.factUndos)
+      || state.factUndos.some(item => !item || !objectOrNull(item)))) fail('MEMORY_RECOVERY', '对话记忆撤销数据无效。');
+    const validateDecisions = (decisions, allowMissing) => {
+      if (decisions === undefined) return;
+      if (!decisions || !objectOrNull(decisions) || Object.entries(decisions).some(([key, value]) =>
+        !isDigest(key) || !(allowMissing && value === null || value && objectOrNull(value)
+          && Object.entries(value).every(([field, data]) => field === 'cutoff' ? Number.isFinite(data)
+            : ['ignored', 'retired'].includes(field) && typeof data === 'boolean')))) fail('MEMORY_RECOVERY', '记忆决定格式无效。');
+    };
+    validateDecisions(state.factDecisions, false);
+    if (state.projectLabels !== undefined && (!state.projectLabels || !objectOrNull(state.projectLabels)
+      || Object.entries(state.projectLabels).some(([key, name]) => !isDigest(key) || typeof name !== 'string' || !name || name.length > 256))) {
+      fail('MEMORY_RECOVERY', '记忆项目名称记录无效。');
+    }
+    if (state.evidenceCleanup !== undefined) {
+      if (!Array.isArray(state.evidenceCleanup)) fail('MEMORY_RECOVERY', '待清理来源格式无效。');
+      state.evidenceCleanup.forEach(file => this._validateFile(file));
+    }
+    for (const undo of [state.undo, ...(state.factUndos || [])].filter(Boolean)) {
+      this._validateFile(undo.file);
+      if (typeof undo.id !== 'string' || !Number.isFinite(Date.parse(undo.expiresAt))) fail('MEMORY_RECOVERY', '记忆撤销数据无效。');
+      if (undo.requestKey !== undefined && !isDigest(undo.requestKey)) fail('MEMORY_RECOVERY', '记忆请求标识无效。');
+      validateDecisions(undo.previousDecisions, true);
+      validateChanges(undo.changes);
+      if (!undo.changes.some(change => same(change.file, undo.file))) fail('MEMORY_RECOVERY', '记忆撤销目标无效。');
     }
     if (state.pending) {
       if (state.pending.operation === 'purge') {
         this._validateFile(state.pending.file);
         if (!(state.pending.previousRevision === null || /^[0-9a-f]{64}$/.test(state.pending.previousRevision))) fail('MEMORY_RECOVERY', '永久删除事务无效。');
-      } else if (state.pending.operation === 'write') validateChanges(state.pending.changes);
-      else fail('MEMORY_RECOVERY', '未知的记忆恢复事务。');
+      } else if (state.pending.operation === 'write') {
+        validateChanges(state.pending.changes);
+        if (state.pending.requestKey !== undefined && !isDigest(state.pending.requestKey)) fail('MEMORY_RECOVERY', '记忆请求标识无效。');
+      } else fail('MEMORY_RECOVERY', '未知的记忆恢复事务。');
     }
     return state;
   }
@@ -73,6 +97,23 @@ class MemoryRecovery {
     this._validate(state);
     this.store._atomic(this.path, JSON.stringify(state));
     this.state = state;
+  }
+
+  // One opaque receipt per explicit user turn. Its contents are hashes only.
+  // Ordinary lookup never opens this directory or enumerates old receipts.
+  requestFile(requestKey) {
+    if (!isDigest(requestKey)) fail('MEMORY_RECOVERY', '记忆请求标识无效。');
+    this.store._checkNode(this.requestsDir, true);
+    const file = path.join(this.requestsDir, requestKey);
+    this.store._checkNode(file);
+    return file;
+  }
+
+  recordRequest(request) {
+    const file = this.requestFile(request.key);
+    fs.mkdirSync(this.requestsDir, { recursive: true });
+    // Abandoned writes are cleaned in the root without scanning receipts.
+    this.store._atomic(file, request.signature, this.store.dir);
   }
 
   _legacyEntries() {
@@ -151,6 +192,7 @@ class MemoryRecovery {
       if (this.state.pending.operation === 'purge') this._completePurge();
       else {
         this._rollback(this.state.pending.changes);
+        if (this.state.pending.requestKey) fs.rmSync(this.requestFile(this.state.pending.requestKey), { force: true });
         this._save({ ...this.state, pending: null });
       }
     }
@@ -186,11 +228,19 @@ class MemoryRecovery {
     const undo = this.state.undo;
     const expired = undo && Date.parse(undo.expiresAt) <= this.now();
     const stale = undo && undo.changes.some(change => (this.store._read(change.file)?.revision || null) !== change.afterRevision);
-    if (expired || stale) {
-      const next = { ...this.state, undo: null };
+    const factUndos = (this.state.factUndos || []).filter(item => Date.parse(item.expiresAt) > this.now());
+    if (expired || stale || factUndos.length !== (this.state.factUndos || []).length) {
+      const next = { ...this.state, undo: expired || stale ? null : undo, factUndos };
       if (recover) this._save(next); else this.state = next;
     } else if (saved === undefined && recover && !fs.existsSync(this.path)) this._save(this.state);
-    if (recover) this._cleanupTemporaryWrites();
+    if (recover) { this._cleanupEvidence(); this._cleanupTemporaryWrites(); }
+  }
+
+  _cleanupEvidence() {
+    if (!this.state.evidenceCleanup?.length) return;
+    for (const file of this.state.evidenceCleanup) this.store.factEvidence.forget(file);
+    const { evidenceCleanup, ...cleaned } = this.state;
+    this._save(cleaned);
   }
 
   _rollback(changes) {
@@ -206,41 +256,71 @@ class MemoryRecovery {
 
   commit(changes, operation, options = {}) {
     const before = this.state;
+    const request = operation === 'explicit' ? options.request : null;
     const id = crypto.randomUUID();
     const now = this.now(), createdAt = new Date(now).toISOString();
     const touched = file => changes.some(change => same(change.file, file));
     const snapshots = changes.map(change => ({ file: change.file, before: change.before, afterRevision: digest(change.after) }));
-    let undo = operation === 'undo' || before.undo?.changes.some(change => touched(change.file)) ? null : before.undo;
+    let undo = before.undo?.changes.some(change => touched(change.file)) ? null : before.undo;
+    const factUndos = (before.factUndos || []).filter(item => !item.changes.some(change => touched(change.file)));
+    const factDecisions = { ...before.factDecisions };
+    const previousDecisions = {};
+    for (const [key, value] of Object.entries(options.decisions || {})) {
+      if (!isDigest(key)) fail('MEMORY_RECOVERY', '记忆决定的标识无效。');
+      previousDecisions[key] = factDecisions[key] || null;
+      if (value) factDecisions[key] = value;
+      else delete factDecisions[key];
+    }
     let result = {};
-    if (operation === 'status' && options.undoFile) {
-      undo = { id, file: options.undoFile, createdAt, expiresAt: new Date(now + UNDO_TTL_MS).toISOString(), changes: snapshots };
-      result = { undoId: id, undoExpiresAt: undo.expiresAt };
+    if (['status', 'explicit', 'correction'].includes(operation) && options.undoFile) {
+      const receipt = { id, file: options.undoFile, createdAt, expiresAt: new Date(now + UNDO_TTL_MS).toISOString(),
+        changes: snapshots, ...(options.projectName ? { projectName: options.projectName } : {}),
+        ...(Object.keys(previousDecisions).length ? { previousDecisions } : {}) };
+      if (request) factUndos.push({ ...receipt, requestKey: request.key });
+      else undo = receipt;
+      result = { undoId: id, undoExpiresAt: receipt.expiresAt };
     }
     // A newly created same-name memory must not silently destroy a removed
     // memory's recovery copy. Only explicit archive/restore/purge consumes it.
     const archives = ['archive', 'restoreArchive'].includes(operation)
       ? before.archives.filter(item => !touched(item.file)) : [...before.archives];
-    if (operation === 'archive') {
-      for (const change of changes) if (change.before !== null && change.after === null) archives.push({ id, file: change.file, createdAt, content: change.before });
-      result.archiveId = id;
+    const archivedCopies = new Set(operation === 'deduplicate' ? options.archiveFiles : []);
+    for (const change of changes) {
+      if ((operation === 'archive' || archivedCopies.has(change.file)) && change.before !== null && change.after === null) {
+        archives.push({ id, file: change.file, createdAt, content: change.before });
+      }
     }
+    if (operation === 'archive') result.archiveId = id;
+    const evidenceCleanup = operation === 'deduplicate' ? changes.filter(c => !archivedCopies.has(c.file)).map(c => c.file) : [];
     const pending = { operation: 'write', changes: snapshots };
+    // Review buttons may be used outside of the project. Remember its display
+    // name so that "Orion 项目" and "本项目" use the same scoped decisions.
+    const projectName = options.context?.projectName, projectId = options.context?.projectId;
+    const projectLabels = typeof projectName === 'string' && projectName.length && projectName.length <= 256 && typeof projectId === 'string'
+      ? { ...before.projectLabels, [digest(projectId)]: projectName } : before.projectLabels;
+    if (request) pending.requestKey = request.key;
     this._save({ ...before, pending });
     try {
       for (const change of changes) {
         if (change.after === null) fs.rmSync(this.store._file(change.file), { force: true });
         else this.store._atomic(this.store._file(change.file), change.after);
       }
-      this._save({ ...before, generation: id, archives, undo, pending: null });
+      if (request) this.recordRequest(request);
+      this._save({ ...before, generation: id, archives, undo, factUndos,
+        ...(projectLabels ? { projectLabels } : {}),
+        ...(evidenceCleanup.length ? { evidenceCleanup } : {}),
+        ...(Object.keys(factDecisions).length || before.factDecisions ? { factDecisions } : {}), pending: null });
     } catch (error) {
       // An I/O wrapper can throw after a successful atomic rename. A committed
       // generation must never be rolled back after its journal disappeared.
       const durable = this._json(this.path);
       if (durable?.generation === id && !durable.pending) { this.state = this._validate(durable); return result; }
       this._rollback(snapshots);
+      if (request) fs.rmSync(this.requestFile(request.key), { force: true });
       this._save(before);
       throw error;
     }
+    this._cleanupEvidence();
     return result;
   }
 
@@ -249,8 +329,10 @@ class MemoryRecovery {
     const current = this.store._read(pending.file);
     if (current && current.revision !== pending.previousRevision) fail('MEMORY_PURGE_CONFLICT', '永久删除期间出现了同名新记忆，已保留新文件。');
     fs.rmSync(this.store._file(pending.file), { force: true });
+    this.store.factEvidence.forget(pending.file);
     this._save({ ...this.state, generation: pending.id, pending: null,
       archives: this.state.archives.filter(item => !same(item.file, pending.file)),
+      factUndos: (this.state.factUndos || []).filter(item => !item.changes.some(change => same(change.file, pending.file))),
       undo: this.state.undo?.changes.some(change => same(change.file, pending.file)) ? null : this.state.undo });
   }
 

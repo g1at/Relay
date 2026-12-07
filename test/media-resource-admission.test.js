@@ -159,6 +159,56 @@ test('interactive and scheduled media use resolved protocol modality, not input 
   video.item.resolve(); assert.equal((await video.promise).ok, true);
 });
 
+test('a skill check acquires a Claude slot independently of its optional or deleted report workspace', async t => {
+  const f = harness(t, { claude: 1 });
+  const deletedReport = crypto.randomUUID();
+  const normalConversation = crypto.randomUUID();
+  const normalDirectory = path.join(os.tmpdir(), 'scheduled-chat-project');
+  const resolved = [], checkpoints = [];
+  f.context.assertConversationAvailable = id => assert.notEqual(id, deletedReport, 'a deleted report cannot be admitted for execution');
+  f.context.resolveExecutionWorkspace = ({ conversationId, workingDir }) => {
+    resolved.push(conversationId);
+    assert.equal(conversationId, normalConversation, 'only ordinary scheduled chats resolve a conversation workspace');
+    return { cwd: workingDir };
+  };
+  f.context.waitForCheckpointUnlock = async (dir, conversationId) => {
+    checkpoints.push({ dir, conversationId });
+    return true;
+  };
+
+  for (const binding of [{}, { lastConvId: deletedReport }, { lastConvId: deletedReport, workspaceConversationId: deletedReport }]) {
+    const id = f.context.startScheduledShadowRun({ task: {
+      id: 'scheduled-skill-check', builtin: 'skill-curator', action: { type: 'chat' }, ...binding,
+    } });
+    const run = f.ledger.get(id);
+    assert.equal(run.source.scheduleId, 'scheduled-skill-check');
+    assert.equal(run.state, RUN_STATES.QUEUED);
+    assert.equal(run.source.conversationId ?? null, null);
+    assert.equal(run.metadata.workingDir ?? null, null);
+    const lease = await f.context.schedulerOptions.taskRunAcquire(id, 'chat');
+    assert.equal(lease.resource, 'claude');
+    assert.equal(f.orchestrator.getStats().byResource.claude.active, 1);
+    f.ledger.terminal(id, RUN_STATES.SUCCEEDED);
+    assert.equal(f.context.releaseTaskResource(id), true);
+    assert.equal(f.orchestrator.getStats().byResource.claude.active, 0);
+  }
+  assert.equal(resolved.length, 0);
+  assert.ok(checkpoints.every(check => !check.dir && !check.conversationId));
+
+  checkpoints.length = 0;
+  const normal = f.context.startScheduledShadowRun({ task: {
+    id: 'scheduled-chat', workspaceConversationId: normalConversation, lastConvId: deletedReport,
+    action: { type: 'chat', workingDir: normalDirectory },
+  } });
+  assert.deepEqual(resolved, [normalConversation]);
+  assert.equal(f.ledger.get(normal).source.conversationId, normalConversation);
+  assert.equal(f.ledger.get(normal).metadata.workingDir, normalDirectory);
+  assert.equal((await f.context.schedulerOptions.taskRunAcquire(normal, 'chat')).resource, 'claude');
+  assert.ok(checkpoints.length > 0 && checkpoints.every(check => check.dir === normalDirectory && check.conversationId === normalConversation));
+  f.ledger.terminal(normal, RUN_STATES.SUCCEEDED);
+  assert.equal(f.context.releaseTaskResource(normal), true);
+});
+
 test('explicit pool limits survive defaults and unrelated settings changes; queued cancellation does not submit', async t => {
   const f = harness(t, { image: 1, video: 1 });
   f.orchestrator.setPoolLimits({ claude: 4 });

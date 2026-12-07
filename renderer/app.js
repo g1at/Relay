@@ -102,7 +102,6 @@ let historyRefreshRevision = 0; // 初始加载会在文件后半段执行之前
 const chatTitle  = $('chatTitle');
 const inputCard    = $('inputCard');
 const attachmentsEl= $('attachments');
-const btnAttach    = $('btnAttach');
 const btnModelSwitch = $('btnModelSwitch');
 const msIco        = $('msIco');
 const msLabel      = $('msLabel');
@@ -257,6 +256,7 @@ let conversationIndexFrame = 0;
 let conversationIndexWaveFrame = 0;
 let conversationIndexPointerY = null;
 let conversationIndexEnabled = true;
+let activeConversationIndexKey = null;
 
 function appendConversationTurnAnchor(turnIndex) {
   const index = Number(turnIndex);
@@ -266,12 +266,98 @@ function appendConversationTurnAnchor(turnIndex) {
   anchor.className = 'conversation-turn-anchor';
   anchor.dataset.turnAnchor = String(index);
   anchor.setAttribute('aria-hidden', 'true');
-  messagesEl.appendChild(anchor);
+  messagesEl.insertBefore(anchor, messagesEl.historyInsertionPoint || null);
   return anchor;
+}
+
+function mergeTurnBackgroundSnapshot(turn, snapshot) {
+  const statusOrder = { running: 1, completed: 2, recycled: 3 };
+  if (snapshot.sdkSessionWritesLost) turn.sdkSessionWritesLost = snapshot.sdkSessionWritesLost;
+  const latest = snapshot.backgroundActivity?.status;
+  const previous = turn.backgroundActivity?.status;
+  // A foreground turn can start another Monitor after an earlier one ends.
+  const anotherMonitor = snapshot.foregroundActive && latest === 'running' && previous === 'completed'
+    && !taskTurnHasPersistedOutcome(turn);
+  if (Object.hasOwn(statusOrder, latest) && (anotherMonitor || statusOrder[latest] >= (statusOrder[previous] || 0))) {
+    turn.backgroundActivity = snapshot.backgroundActivity;
+  }
+  if (snapshot.backgroundOutput?.length >= (turn.backgroundOutput?.length || 0)) {
+    turn.backgroundOutput = snapshot.backgroundOutput;
+  }
+}
+
+function turnHasNotices(turn) {
+  return !!(turn?.backgroundOutput?.length || turn?.sdkSessionWritesLost || turn?.activity?.sdkSessionWritesLost
+    || turn?.memoryInstruction && window.RelayMemoryReceipts?.label(turn.memoryInstruction));
+}
+
+function refreshBackgroundTurn(turn, turnIndex) {
+  if (!Number.isSafeInteger(turnIndex) || turnIndex < 0) return;
+  const output = Array.isArray(turn?.backgroundOutput) ? turn.backgroundOutput.filter(entry => typeof entry?.text === 'string' && entry.text.trim()) : [];
+  const writeLoss = turn?.sdkSessionWritesLost || turn?.activity?.sdkSessionWritesLost;
+  const receipt = window.RelayMemoryReceipts?.label(turn.memoryInstruction) ? turn.memoryInstruction : null;
+  let panel = messagesEl.querySelector(`.turn-background[data-turn="${turnIndex}"]`);
+  if (!output.length && !writeLoss && !receipt) {
+    panel?.remove();
+    return;
+  }
+  if (!messagesEl.querySelector(`.conversation-turn-anchor[data-turn-anchor="${turnIndex}"]`)) return;
+  if (!panel) {
+    panel = document.createElement('section');
+    panel.className = 'turn-background';
+    panel.dataset.turn = String(turnIndex);
+  }
+  const nextTurn = messagesEl.querySelector(`.conversation-turn-anchor[data-turn-anchor="${turnIndex + 1}"]`) || messagesEl.historyInsertionPoint || null;
+  if (panel.parentNode !== messagesEl || panel.nextSibling !== nextTurn) messagesEl.insertBefore(panel, nextTurn);
+  const snapshot = JSON.stringify([output, writeLoss?.error_code, writeLoss?.lost, receipt]);
+  if (panel._snapshot === snapshot) return;
+  const children = [];
+  if (receipt) {
+    const conversationId = currentConv?.id;
+    children.push(window.RelayMemoryReceipts.render(receipt, { conversationId, runId: turn.runId, turnTs: turn.ts }, () => {
+      // The response can arrive after navigation, history reload, or job-done.
+      const live = runs.get(conversationId)?.turn;
+      const visible = currentConv?.id === conversationId ? currentConv.turns?.[turnIndex] : null;
+      for (const target of [live, visible]) {
+        if (target?.runId === turn.runId && target.memoryInstruction?.undoId === receipt.undoId) target.memoryInstruction.undone = true;
+      }
+      if (visible?.runId === turn.runId && activeView === 'chat') refreshBackgroundTurn(visible, turnIndex);
+    }));
+  }
+  if (writeLoss) {
+    const warning = document.createElement('div');
+    warning.className = 'turn-storage-warning';
+    warning.textContent = window.RelayConversationErrors.sessionWritesLost(turn);
+    children.push(warning);
+  }
+  if (output.length) {
+    const heading = document.createElement('div');
+    heading.className = 'turn-background-heading';
+    heading.textContent = '后台后续输出';
+    children.push(heading);
+    for (const entry of output) {
+      const body = document.createElement('div');
+      body.className = 'turn-background-text';
+      body.innerHTML = renderMarkdown(entry.text);
+      children.push(body);
+    }
+  }
+  panel.replaceChildren(...children);
+  panel._snapshot = snapshot;
+}
+
+function captureLaunchMemoryInstruction(run, conv, index, receipt) {
+  if (!receipt || run.finishing || run.turn.memoryInstruction) return;
+  const turn = conv.turns?.[index];
+  if (turn?.runId !== run.turn.runId || turn.ts !== run.turn.ts) return;
+  run.turn.memoryInstruction = receipt;
+  turn.memoryInstruction = receipt;
+  if (currentConv?.id === conv.id && activeView === 'chat' && !run.finishing && turnHasNotices(turn)) refreshBackgroundTurn(turn, index);
 }
 
 function clearConversationIndex() {
   resetConversationIndexWave();
+  activeConversationIndexKey = null;
   if (conversationIndexKeysEl) conversationIndexKeysEl.replaceChildren();
   if (conversationIndexEl) conversationIndexEl.classList.add('hidden');
 }
@@ -304,14 +390,14 @@ function updateConversationIndexPosition() {
   if (!conversationIndexEl || !conversationIndexKeysEl) return;
   // Width changes already relayout the visible chat. Defer the optional index
   // measurements until release, instead of measuring every history anchor.
-  if (document.querySelector('.app.is-workspace-resizing, .app.is-sidebar-resizing')) return;
-  const keys = Array.from(conversationIndexKeysEl.children);
-  const anchors = Array.from(messagesEl.querySelectorAll('.conversation-turn-anchor'));
+  if (messagesEl.closest('.app.is-workspace-resizing, .app.is-sidebar-resizing')) return;
+  const keys = conversationIndexKeysEl.children;
+  const anchors = messagesEl.getElementsByClassName('conversation-turn-anchor');
   const hasRoom = messagesEl.clientWidth >= 860;
   const hasScrollableContent = messagesEl.scrollHeight - messagesEl.clientHeight > 90;
   const shouldShow = conversationIndexEnabled
     && keys.length >= 2
-    && anchors.length === keys.length
+    && anchors.length > 0
     && hasRoom
     && hasScrollableContent;
   conversationIndexEl.classList.toggle('hidden', !shouldShow);
@@ -323,18 +409,23 @@ function updateConversationIndexPosition() {
     activeIndex = anchors.length - 1;
   } else {
     const readingLine = messagesEl.scrollTop + Math.min(messagesEl.clientHeight * 0.3, 180);
-    for (let i = 0; i < anchors.length; i++) {
-      if (anchors[i].offsetTop <= readingLine) activeIndex = i;
-      else break;
+    // Anchors follow transcript order. Read current offsets so a resized
+    // image or an expanded activity still moves the reading position.
+    let end = anchors.length;
+    while (activeIndex + 1 < end) {
+      const middle = Math.floor((activeIndex + end) / 2);
+      if (anchors[middle].offsetTop <= readingLine) activeIndex = middle;
+      else end = middle;
     }
   }
-
-  keys.forEach((key, index) => {
-    const active = index === activeIndex;
-    key.classList.toggle('is-active', active);
-    if (active) key.setAttribute('aria-current', 'true');
-    else key.removeAttribute('aria-current');
-  });
+  const key = keys[Number(anchors[activeIndex].dataset?.turnAnchor ?? activeIndex)];
+  if (!key) return;
+  if (key === activeConversationIndexKey) return;
+  activeConversationIndexKey?.classList.remove('is-active');
+  activeConversationIndexKey?.removeAttribute('aria-current');
+  key.classList.add('is-active');
+  key.setAttribute('aria-current', 'true');
+  activeConversationIndexKey = key;
 }
 
 window.addEventListener('relay:workspace-resize-end', () => {
@@ -393,7 +484,7 @@ function resetConversationIndexWave() {
 function conversationTurnQuestion(turn) {
   const files = turn && Array.isArray(turn.files) ? turn.files : [];
   const fileLabel = files.map((file) => String(file && file.name || '').trim()).filter(Boolean).join('、');
-  const raw = String((turn && turn.user) || fileLabel || '附件消息')
+  const raw = String(turn?.$historyLabel || turn?.user || fileLabel || '附件消息')
     .replace(/\s+/g, ' ')
     .trim();
   if (!raw) return '附件消息';
@@ -424,13 +515,16 @@ function refreshConversationIndex() {
     key.type = 'button';
     key.className = 'conversation-index-key';
     key.dataset.turnIndex = String(index);
-    key.dataset.label = conversationTurnQuestion(turn);
+    key.dataset.label = turn?.$historyStub && !turn.$historyLabel ? `第 ${index + 1} 轮` : conversationTurnQuestion(turn);
     key.setAttribute('aria-label', `跳转到：${key.dataset.label}`);
     key.addEventListener('click', () => {
       const anchor = messagesEl.querySelector(
         `.conversation-turn-anchor[data-turn-anchor="${key.dataset.turnIndex}"]`,
       );
-      if (!anchor) return;
+      if (!anchor) {
+        if (currentConv?.id) void loadConversation(currentConv.id, { turnIndex: index, anchor: true }).catch(error => showToast(error.message));
+        return;
+      }
       stopFollowingMessages();
       anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
       requestAnimationFrame(scheduleConversationIndexUpdate);
@@ -461,27 +555,63 @@ function newActivityState(saved = null) {
 }
 function appendActivityState(state, collapsed = false, options = {}) {
   if (!state || !window.RelayActivity) return null;
-  const welcome = document.querySelector('.welcome');
-  if (welcome) welcome.remove();
+  const welcome = messagesEl.firstElementChild;
+  if (welcome?.classList.contains('welcome')) welcome.remove();
   const el = window.RelayActivity.createElement(state, { collapsed, deferCollapsed: collapsed, collapseOnComplete: true, ...options });
-  const subagents = document.createElement('button');
-  subagents.type = 'button'; subagents.className = 'session-subagents'; subagents.textContent = '子智能体记录';
-  subagents.title = '按需查看这轮任务的原生子智能体历史';
-  subagents.addEventListener('click', event => {
-    event.preventDefault(); event.stopPropagation();
-    if (el.dataset.conversationId && el.dataset.jobId) void window.relaySubagentHistory?.open({ convId: el.dataset.conversationId, runId: el.dataset.jobId });
+  const source = () => {
+    const run = runForJob(el.dataset.jobId);
+    return (run?.convId === el.dataset.conversationId && run?.activityState) || el._turnActivityState || el._processState || state;
+  };
+  el.addEventListener('relay:open-subagent', event => {
+    const { conversationId: convId, jobId: runId } = el.dataset;
+    if (!convId || currentConv?.id !== convId) return;
+    const { item } = event.detail;
+    const refreshWork = () => subagentWorkRecord(source(), item);
+    void window.relayWorkspacePanel?.openSubagent({ convId, runId, ...event.detail, title: event.detail.displayName, refreshWork });
   });
-  el.appendChild(subagents);
   syncSubagentHistoryEntry(el, state);
   if (currentConv?.id) el.dataset.conversationId = currentConv.id;
-  messagesEl.appendChild(el);
+  messagesEl.insertBefore(el, messagesEl.historyInsertionPoint || null);
   window.RelayActivity.syncTaskSummary(el);
   scrollToBottom();
   return el;
 }
-function syncSubagentHistoryEntry(element, state) {
-  element.classList.toggle('has-subagents', !!state?.items?.some(item => /^(Agent|Task)$/.test(item.toolName || '')
-    || item.type === 'task' && /agent/i.test(item.taskType || item.task_type || '')));
+function subagentWorkRecord(state, item, captured) {
+  const { displayName: title, ...detail } = window.RelayActivity.subagentDetail(item);
+  const commands = captured || (detail.taskId ? state.items.filter(command => command.parentTaskId === detail.taskId
+    && (command.contextEpoch || 0) === (item.contextEpoch || 0) && !window.RelayActivity.isSubagent(command)) : []);
+  return { ...detail, title, commands, commandCwd: state.session?.cwd, liveCommand(command, owner, background) {
+    const run = runForJob(owner.runId);
+    if (!run?.activityState || run.convId !== owner.convId) return null;
+    const id = background ? command.toolUseId : command.taskId;
+    const active = run.activityState;
+    if (!id || (active.contextEpoch || 0) !== (item.contextEpoch || 0)) return null;
+    const target = (background ? active._tools?.get(id) : active._tasks?.get(id))
+      || active.items.findLast(row => background ? row.toolUseId === id : row.taskId === id);
+    return target && target.parentTaskId === detail.taskId && (target.contextEpoch || 0) === (item.contextEpoch || 0) ? target : null;
+  } };
+}
+function syncSubagentHistoryEntry(element, state, changed = null) {
+  const panel = window.relayWorkspacePanel, selected = panel?.subagentSelection?.();
+  if (!selected?.itemId || !selected.runId || selected.convId !== element.dataset.conversationId || selected.runId !== element.dataset.jobId) return;
+  const epoch = selected.item?.contextEpoch || 0;
+  const owns = item => (item.contextEpoch || 0) === epoch && (item.id === selected.itemId
+    || (selected.taskId && selected.taskId === item.taskId && window.RelayActivity.isSubagent(item)));
+  let item, commands;
+  if (changed) {
+    const relevant = [...changed].filter(row => owns(row)
+      || (selected.taskId && row.parentTaskId === selected.taskId && (row.contextEpoch || 0) === epoch && !window.RelayActivity.isSubagent(row)));
+    if (!relevant.length) return;
+    item = relevant.find(owns) || selected.item;
+    if (item?.taskId === selected.taskId && relevant.every(row => row === item || selected.commands?.includes(row))) {
+      commands = selected.commands;
+    }
+  }
+  item ||= state.items.find(owns);
+  if (item) {
+    const next = subagentWorkRecord(state, item, commands);
+    panel.updateSubagent({ ...selected, ...next, agentId: next.agentId || selected.agentId });
+  }
 }
 // Only persisted, validated task metadata links pause/resume runs. Identical
 // manually typed prompts and legacy text remain independent user messages.
@@ -508,15 +638,16 @@ function retirePreviousTaskProcesses(taskRun, { retry = false } = {}) {
     }
   }
 }
-function activityStateForTurn(turn, { settled = false } = {}) {
+function activityStateForTurn(turn, { settled = false, output = null } = {}) {
   if (!window.RelayActivity || !turn) return null;
   let state = turn.activity && Array.isArray(turn.activity.items) ? window.RelayActivity.hydrate(turn.activity)
     : turn.thinking ? window.RelayActivity.fromLegacy(turn.thinking) : null;
   const taskRun = window.RelayTaskContinuity?.normalize(turn.taskRun);
   if (taskRun) { if (!state) state = newActivityState(); state.taskRun = taskRun; }
-  const output = turn.output ? window.RelayAssistantOutput.createState(turn.output) : null;
+  if (!output && turn.output) output = window.RelayAssistantOutput.createState(turn.output);
   if (output) {
     if (!state) state = newActivityState();
+    window.RelayAssistantOutput.restoreToolInputEchoes(output, state.items);
     const items = activityOutputItems(output, state.items);
     state.items = window.RelayAssistantOutput.mergeActivityItems(state.items, items);
   }
@@ -560,6 +691,7 @@ function activityStateForTurn(turn, { settled = false } = {}) {
   if (state && !turn.activity) state.phase = output && output.status === 'running' ? 'running'
     : output && ['error', 'canceled'].includes(output.status) ? 'error' : 'complete';
   if (state) {
+    state.backgroundActivity = turn.backgroundActivity || null;
     // Older records stored an SDK attempt duration/early result timestamp. The
     // persisted user-send and final-answer times span the actual task instead.
     // Mini-chat persists the same clock on its turn, without an activity blob.
@@ -586,8 +718,16 @@ function activityStateForTurn(turn, { settled = false } = {}) {
   }
   return state;
 }
-function activityOutputItems(output, activityItems = []) {
-  // Child prose belongs to its task inspector, including before the complete
+function boundedChildOutput(texts) {
+  let value = '';
+  for (const text of texts) {
+    value += (value ? '\n\n' : '') + text.slice(0, 8001);
+    if (value.length > 8000) return value.slice(0, 8000) + '\n…（内容过长，已截断）';
+  }
+  return value;
+}
+function activityOutputItems(output, activityItems = [], projection) {
+  // Child prose belongs to its task record, including before the complete
   // assistant frame arrives. Never project it as anonymous main narration.
   const owners = new Map(), groups = new Map();
   const ownerKey = (epoch, owner) => JSON.stringify([Number(epoch || 0), owner]);
@@ -601,55 +741,148 @@ function activityOutputItems(output, activityItems = []) {
   }
   for (const message of output.messages) {
     if (!message.parent) continue;
-    const text = window.RelayAssistantOutput.textFor(message);
-    if (!text) continue;
     const key = ownerKey(message.contextEpoch, message.parent);
     const task = owners.get(key);
     const groupKey = task || key;
     let group = groups.get(groupKey);
     if (!group) {
-      group = { task, parent: message.parent, order: message.order, texts: [] };
+      group = { task, parent: message.parent, texts: [],
+        received: new Map((task?.childResults || []).filter(frame => frame.uuid).map(frame => [frame.uuid, frame.text])) };
       groups.set(groupKey, group);
     }
+    const text = window.RelayAssistantOutput.textFor(message, group.received);
+    if (!text) continue;
+    group.order ??= message.order;
+    // Older snapshots only identify frames at message level. A thinking frame
+    // has no text receipt, so also check the text of receipts tied to this message.
+    if (task && message.blocks.every(block => block.type !== 'text' || (!block.wireUuids?.length && block.full !== false))) {
+      const ids = message.fullFrameIds;
+      const committed = ids?.length && group.received.size
+        ? ids.every(id => group.received.has(id)) || ids.map(id => group.received.get(id) || '').join('') === text
+        : String(task.result || '').includes(text);
+      if (committed) continue;
+    }
+    projection?.children.set(message, { group, index: group.texts.length });
     group.texts.push(text);
   }
-  const items = window.RelayAssistantOutput.processItems(output);
-  const bounded = value => value.length > 8000 ? value.slice(0, 8000) + '\n…（内容过长，已截断）' : value;
+  const items = window.RelayAssistantOutput.processItems(output, { byMessage: projection?.roots });
   for (const [key, group] of groups) {
-    const text = bounded(group.texts.join('\n\n'));
+    if (!group.texts.length) continue;
+    const text = boundedChildOutput(group.texts);
     if (group.task) {
       // Complete child frames already populate the task result. Streaming-only
       // content gets its own detail section without changing receipt/status.
-      if (!group.texts.every(value => String(group.task.result || '').includes(value))) group.task.childOutput = text;
+      group.task.childOutput = text;
     } else {
-      items.push({ id: 'output:child-task:' + key, type: 'task', title: '子 Agent 输出',
+      group.row = { id: 'output:child-task:' + key, type: 'task', title: '子 Agent 输出',
         detail: '子任务执行过程', result: text, toolUseId: group.parent,
-        status: output.status === 'running' ? 'running' : 'success', outputOwned: true, order: group.order });
+        status: output.status === 'running' ? 'running' : 'success', outputOwned: true, order: group.order };
+      items.push(group.row);
     }
   }
   return items;
 }
 
 function outputStateForRun(run) {
-  if (!run.outputState) run.outputState = window.RelayAssistantOutput.createState(run.turn.output);
+  if (!run.outputState) {
+    run.outputState = window.RelayAssistantOutput.createState(run.turn.output);
+    window.RelayAssistantOutput.restoreToolInputEchoes(run.outputState, run.activityState?.items);
+  }
   return run.outputState;
 }
-function syncRunOutputActivity(run, onView) {
+// Reducers record the message/block that received each token. Reconciliation
+// of a structural event establishes the bindings for the next token batch.
+function syncActivityDelta(run, output) {
+  const projection = run.activityProjection, state = run.activityState;
+  if (!projection?.pending || projection.needsLayout || !state || output !== projection.output || output.status !== 'running'
+      || state.items !== projection.items || state.items.length !== projection.length
+      || state.phase !== projection.phase || state.hasWork !== projection.hasWork || state.startupPhase !== projection.startup) return false;
+  const changed = projection.changedItems, groups = new Set(), segmented = hasSupplementTimeline(run.turn);
+  const appended = [];
+  for (const message of projection.changedMessages) {
+    if (message.parent) {
+      const entry = projection.children.get(message);
+      if (!entry) return false;
+      entry.group.texts[entry.index] = window.RelayAssistantOutput.textFor(message, entry.group.received);
+      groups.add(entry.group);
+      continue;
+    }
+    const previous = projection.roots.get(message) || [], next = window.RelayAssistantOutput.processMessage(output, message);
+    if (next.length < previous.length || output.finalMessageId === message.id || output.answers.length) return false;
+    for (let i = 0; i < next.length; i++) {
+      const item = previous[i], value = next[i];
+      if (!item) {
+        if (segmented || value.type !== 'narration' || !(value.order > projection.lastOrder)) return false;
+        appended.push(value);
+        continue;
+      }
+      if (item.id !== value.id || item.type !== value.type || item.order !== value.order
+          || item.type !== 'narration' && item.status !== value.status) return false;
+      if (item.result !== value.result || item.displayText !== value.displayText || item.status !== value.status) {
+        Object.assign(item, value);
+        changed.add(item);
+      } else if (segmented && next.length > 1) changed.add(item); // earlier blocks can shift a boundary
+    }
+    if (next.length > previous.length) projection.roots.set(message, previous.concat(next.slice(previous.length)));
+  }
+  for (const group of groups) {
+    const row = group.task || group.row, key = group.task ? 'childOutput' : 'result';
+    const value = boundedChildOutput(group.texts);
+    if (value !== row[key]) { row[key] = value; changed.add(row); }
+  }
+  if (segmented) {
+    if (!updateSupplementItems(run, changed, projection.changedMessages)) return false;
+  } else {
+    if (!window.RelayActivity.updateItems(run.activityEl, changed)) return false;
+    if (appended.length) {
+      appended.sort((a, b) => a.order - b.order);
+      if (appended.some((item, i) => i && appended[i - 1].order === item.order)
+          || !window.RelayActivity.appendNarrations(run.activityEl, state, appended)) return false;
+      projection.length = state.items.length;
+      projection.lastOrder = appended.at(-1).order;
+    }
+    syncSubagentHistoryEntry(run.activityEl, state, changed);
+  }
+  if (changed.size || appended.length) scrollToBottom();
+  changed.clear(); projection.changedMessages.clear(); projection.pending = false;
+  return true;
+}
+function syncRunOutputActivity(run, onView, streamed = false) {
   if (run.outputRenderTimer) { clearTimeout(run.outputRenderTimer); run.outputRenderTimer = null; }
   run.outputPresentationDirty = !onView;
   const output = outputStateForRun(run);
   // A streamed message may still be followed by tools, another SDK round or an
   // in-turn requirement. Keep one process presentation until job-done confirms
   // the answer, instead of briefly displaying and retracting an answer bubble.
-  const items = activityOutputItems(output, run.activityState && run.activityState.items);
+  if (streamed && onView && syncActivityDelta(run, output)) return;
+  const projection = onView && output.status === 'running' ? {
+    output, roots: new WeakMap(), children: new WeakMap(), changedMessages: new Set(), changedItems: new Set(),
+  } : null;
+  run.activityProjection = projection;
+  const items = activityOutputItems(output, run.activityState && run.activityState.items, projection);
   if (!run.activityState && items.length) run.activityState = newActivityState();
   if (run.activityState) {
+    if (run.activityState.sdkSessionWritesLost) run.turn.sdkSessionWritesLost = run.activityState.sdkSessionWritesLost;
     run.activityState.items = window.RelayAssistantOutput.mergeActivityItems(run.activityState.items, items);
+    if (projection) {
+      let lastOrder = -1;
+      for (const item of run.activityState.items) {
+        if (!Number.isFinite(item.order)) { lastOrder = Infinity; break; }
+        lastOrder = Math.max(lastOrder, item.order);
+        const first = item.subagentEvents?.[0];
+        if (first) lastOrder = Math.max(lastOrder, first.order ?? item.order);
+      }
+      Object.assign(projection, { items: run.activityState.items, length: run.activityState.items.length,
+        phase: run.activityState.phase, hasWork: run.activityState.hasWork, startup: run.activityState.startupPhase, lastOrder });
+    }
     if (!hasSupplementTimeline(run.turn)) updateRunActivity(run, onView, true);
   }
   if (onView) {
     if (hasSupplementTimeline(run.turn)) renderSupplementTimeline(run);
-    else renderRunOutput(run);
+    else {
+      renderRunOutput(run);
+      if (turnHasNotices(run.turn)) refreshBackgroundTurn(run.turn, run.turnIndex);
+    }
   }
 }
 function scheduleRunOutputActivity(run, onView, force = false) {
@@ -657,6 +890,7 @@ function scheduleRunOutputActivity(run, onView, force = false) {
   // conversations rebuild their projection on navigation or terminal persistence.
   run.outputPresentationDirty = true;
   if (!onView) {
+    run.activityProjection = null;
     if (run.outputRenderTimer) { clearTimeout(run.outputRenderTimer); run.outputRenderTimer = null; }
     return;
   }
@@ -665,7 +899,7 @@ function scheduleRunOutputActivity(run, onView, force = false) {
   run.outputRenderTimer = setTimeout(() => {
     run.outputRenderTimer = null;
     if (runForJob(run.jobId) !== run || run.finishing || !isMountedChatJob(run.jobId)) return;
-    syncRunOutputActivity(run, true);
+    syncRunOutputActivity(run, true, true);
   }, 100);
 }
 function flushVisibleRunPresentation() {
@@ -732,14 +966,53 @@ function hasSupplementTimeline(turn) {
     .some(input => window.RelaySupplementTimeline.normalize(input.presentation));
 }
 
+function updateSupplementItems(run, changed, messages) {
+  const timeline = run.supplementTimeline;
+  if (!timeline?.end.isConnected || !timeline.bindings) return false;
+  const updates = new Map(), touched = new Map();
+  // A message may straddle one or more inputs, including inside a code fence.
+  // Reuse the boundary planner on just its changed blocks; a new segment row
+  // falls back to the structural planner so inserts keep their canonical order.
+  window.RelaySupplementTimeline.plan({ output: { status: 'running', messages: [...messages] },
+    activityItems: window.RelayActivity.projectSubagentItems([...changed], run.activityState?.items), supplements: run.turn.supplements,
+    bindItem(source, key, next) {
+      const binding = timeline.bindings.get(source.id)?.get(key);
+      if (!binding || binding.id !== next.id) { touched.set(source.id, -1); return; }
+      if (touched.get(source.id) === -1) return;
+      touched.set(source.id, (touched.get(source.id) || 0) + 1);
+      if (next !== binding && next.type !== 'subagent-event') {
+        if (binding.result === next.result && binding.displayText === next.displayText && binding.status === next.status) return;
+        Object.assign(binding, next);
+      }
+      const items = updates.get(key) || new Set();
+      items.add(binding.type === 'subagent-event' ? binding.item : binding);
+      updates.set(key, items);
+    },
+  });
+  for (const [id, count] of touched) if (timeline.bindings.get(id)?.size !== count) return false;
+  for (const [key, items] of updates) {
+    const el = timeline.segments.get(key)?.activity;
+    if (!window.RelayActivity.updateItems(el, items)) return false;
+  }
+  const activity = timeline.segments.get('start')?.activity;
+  if (activity) syncSubagentHistoryEntry(activity, run.activityState, changed);
+  return true;
+}
+
 // Keep a keyed DOM range for each turn. A supplement cuts the presentation at
 // send time; later tokens/tools update their own segment without moving the
 // user's interruption above already visible work or rebuilding the transcript.
 function renderSupplementTimeline(run, history = false) {
   const output = outputStateForRun(run);
+  const activityItems = run.activityState?.items || [];
+  const bindings = !history && output.status === 'running' ? new Map() : null;
   const segments = window.RelaySupplementTimeline.plan({ output,
-    activityItems: run.activityState && run.activityState.items || [],
-    supplements: run.turn.supplements || [] });
+    activityItems: window.RelayActivity?.projectSubagentItems?.(activityItems) ?? activityItems,
+    supplements: run.turn.supplements || [],
+    bindItem: bindings && ((source, key, item) => {
+      if (!bindings.has(source.id)) bindings.set(source.id, new Map());
+      bindings.get(source.id).set(key, item);
+    }) });
   let timeline = run.supplementTimeline;
   if (!timeline || !timeline.end.isConnected) {
     const start = document.createComment('supplement timeline');
@@ -748,10 +1021,14 @@ function renderSupplementTimeline(run, history = false) {
     if (previous.length) {
       messagesEl.insertBefore(start, previous[0]);
       messagesEl.insertBefore(end, previous[previous.length - 1].nextSibling);
-    } else { messagesEl.append(start, end); }
+    } else {
+      messagesEl.insertBefore(start, messagesEl.historyInsertionPoint || null);
+      messagesEl.insertBefore(end, messagesEl.historyInsertionPoint || null);
+    }
     timeline = run.supplementTimeline = { start, end, segments: new Map() };
     if (previous.length) timeline.segments.set('start', { activity: run.activityEl, bubble: run.outputBubble });
   }
+  timeline.bindings = bindings;
   const desired = [], active = output.status === 'running';
   const lastTextIndex = segments.findLastIndex(segment => !!segment.text);
   let latestBubble = null;
@@ -770,7 +1047,7 @@ function renderSupplementTimeline(run, history = false) {
         view.activity.dataset.turn = String(run.turnIndex ?? 0);
         view.activity.dataset.conversationId = run.convId || currentConv?.id || '';
         view.activity.dataset.jobId = run.jobId || run.turn?.runId || '';
-        syncSubagentHistoryEntry(view.activity, state);
+        view.activity._turnActivityState = run.activityState;
         desired.push(view.activity);
       }
     } else if (view.activity) { view.activity.remove(); view.activity = null; }
@@ -779,7 +1056,7 @@ function renderSupplementTimeline(run, history = false) {
       const bubble = view.bubble, body = bubble.querySelector('.body');
       bubble.dataset.turn = String(run.turnIndex ?? 0);
       bubble.dataset.messageKey = 'assistant:' + segment.key;
-      window.RelayTurnDeliveryReferences?.stampOwner(bubble, run.convId || currentConv?.id, run.turn, run.turnIndex);
+      window.RelayTurnDeliverables?.stampOwner(bubble, run.convId || currentConv?.id, run.turn, run.turnIndex);
       bubble.dataset.raw = segment.text;
       const displayText = segment.displayText ?? segment.text;
       bubble.dataset.displayRaw = displayText;
@@ -793,8 +1070,8 @@ function renderSupplementTimeline(run, history = false) {
         enhanceCodeBlocks(body, { collapse: false });
         streamMarkdownRenderer.release(body);
       }
-      if (!active && index === lastTextIndex && output.final) {
-        bubble.dataset.copyRaw = output.final;
+      if (!active && index === lastTextIndex && window.RelayAssistantOutput.displayText(output)) {
+        bubble.dataset.copyRaw = window.RelayAssistantOutput.displayText(output);
         appendAssistantCopy(bubble);
         if (history && run.turn.assistantTs) appendMessageTime(bubble, run.turn.assistantTs);
       } else {
@@ -823,8 +1100,12 @@ function renderSupplementTimeline(run, history = false) {
   // Ordering is now final: the earliest process owns the task header even
   // when the last/current segment is empty or belongs to a resumed run.
   const firstActivity = [...timeline.segments.values()].find(view => view.activity)?.activity;
-  if (firstActivity) window.RelayActivity.syncTaskSummary(firstActivity, taskSummaryKeyForTurn(run.turn));
+  if (firstActivity) {
+    window.RelayActivity.syncTaskSummary(firstActivity, taskSummaryKeyForTurn(run.turn));
+    if (run.activityState) syncSubagentHistoryEntry(firstActivity, run.activityState);
+  }
   currentAssistantBubble = latestBubble;
+  if (!history && turnHasNotices(run.turn)) refreshBackgroundTurn(run.turn, run.turnIndex);
   scrollToBottom();
 }
 
@@ -834,17 +1115,23 @@ function updateRunActivity(run, onView, force = false) {
     if (force) renderSupplementTimeline(run);
     return;
   }
+  const taskKey = taskSummaryKeyForTurn(run.turn);
   if (!run.activityEl || !run.activityEl.isConnected) {
-    run.activityEl = appendActivityState(run.activityState, false);
+    run.activityEl = appendActivityState(run.activityState, false, { taskKey });
+    if (turnHasNotices(run.turn)) refreshBackgroundTurn(run.turn, run.turnIndex);
   } else if (force) {
-    window.RelayActivity.updateElement(run.activityEl, run.activityState, { collapseOnComplete: true });
+    window.RelayActivity.updateElement(run.activityEl, run.activityState, { collapseOnComplete: true, taskKey });
     // 活动流和最终回答共用同一套“贴底跟随”语义：用户仍在底部时，
     // 每次活动节点增高后立即把最新内容带入视口；用户主动上滑后则不打断阅读。
     scrollToBottom();
   }
-  if (run.activityEl) { run.activityEl.dataset.conversationId = run.convId || currentConv?.id || ''; run.activityEl.dataset.jobId = run.jobId || run.turn?.runId || ''; }
-  if (run.activityEl) syncSubagentHistoryEntry(run.activityEl, run.activityState);
-  if (run.activityEl) window.RelayActivity.syncTaskSummary(run.activityEl, taskSummaryKeyForTurn(run.turn));
+  if (run.activityEl) {
+    const { dataset } = run.activityEl, convId = run.convId || currentConv?.id || '', jobId = run.jobId || run.turn?.runId || '';
+    if (dataset.conversationId !== convId) dataset.conversationId = convId;
+    if (dataset.jobId !== jobId) dataset.jobId = jobId;
+    if (run.activityEl._processOptions?.taskKey !== taskKey) window.RelayActivity.syncTaskSummary(run.activityEl, taskKey);
+    syncSubagentHistoryEntry(run.activityEl, run.activityState);
+  }
 }
 
 function syncMcpReconnectButtons(busyOverride = null) {
@@ -887,7 +1174,7 @@ async function resetCurrentMcpSession(triggerBtn = null) {
     // 而是让下一条消息把 Relay 保存的历史作为文本上下文带入全新 session。
     targetConv.sessionId = null;
     targetConv.carryContextOnNextTurn = 'mcp';
-    await window.api.history.save(targetConv);
+    await window.RelayHistoryWrites.save(targetConv, { fields: { sessionId: null, carryContextOnNextTurn: 'mcp' } });
     if (currentConv && currentConv.id === targetConvId) currentSessionId = null;
     showToast(r.deferred ? '已重置会话，下一条消息将重新加载 MCP' : '已新建 Claude 会话并重新加载 MCP');
     return true;
@@ -978,9 +1265,16 @@ function getProjectComposer() {
       navigationVersion: pageNavigationVersion, isDraft: !currentConv,
       executionMode: currentExecutionMode, selectedSkill: selectedQuickSkill,
       running: !!(currentConv && isConvRunning(currentConv.id)) }),
+    selectedProject: () => {
+      const settings = $('settingsModal');
+      return settings?.dataset.projectMemory && !settings.classList.contains('hidden')
+        ? settings.dataset.memoryScope || settings.dataset.projectMemory : currentProjectId;
+    },
     selectProject: selectConversationProject,
     newConversation: id => { startNewConv('plain', null, null, null, id); },
-    setMode: setComposerExecutionMode, addFiles, captureAttachmentOwner: captureComposerDraft, notify: showToast, refreshHistory: refreshHistoryList,
+    openProjectMemory: projectId => openSettings('memory', projectId),
+    setMode: setComposerExecutionMode, addFiles, citeConversation: () => editConversationReferences(),
+    captureAttachmentOwner: captureComposerDraft, notify: showToast, refreshHistory: refreshHistoryList,
     listSkills: listComposerSkills, selectSkill: selectComposerSkill, beforeOpen: () => { hideModelPopup(); permissionControls?.close(); },
     prompt: customPrompt, confirm: customConfirm,
   });
@@ -1168,7 +1462,7 @@ function selectComposerSkill(skill) {
   // 作者提供的调用模板仅填入空白草稿，不覆盖用户已经输入的内容。
   if (selectedQuickSkill && selectedQuickSkill.defaultPrompt && !inputEl.value.trim()) {
     inputEl.value = selectedQuickSkill.defaultPrompt;
-    autoGrowInput();
+    syncComposerAction();
   }
   hideSkillQuickPopup();
   inputEl.focus();
@@ -1464,6 +1758,7 @@ function ensureHistoryDelegation() {
         cvComposerDrafts.delete(id); cvComposerWrites.delete(id);
         if (cvComposerOwner?.id === id) cvComposerOwner = null;
         if (currentConv && currentConv.id === id) startNewConv();
+        window.relayHistoryReading?.forget(id);
         if (currentCreateConv && currentCreateConv.id === id) newCreateConv();
         if (result.cleanupWarning) showToast(result.cleanupWarning);
         else showToast(result.fileCleanup?.removedPaths?.length ? '会话及其临时文件已删除。' : '会话已删除。');
@@ -1616,6 +1911,13 @@ function jumpToHistoryMatch(container, turns, jumpTo, isCurrent, { quiet = false
   clearHistorySearchHighlight();
   const index = resolveHistoryJumpIndex(turns, jumpTo);
   if (index == null) { if (jumpTo.turnId && !quiet) showToast('原消息已不存在，已打开对话'); return false; }
+  if (jumpTo.anchor) {
+    const anchor = container.querySelector(`.conversation-turn-anchor[data-turn-anchor="${index}"]`);
+    if (!anchor) return false;
+    stopFollowingMessages();
+    requestAnimationFrame(() => { if (isCurrent() && anchor.isConnected) anchor.scrollIntoView({ block: 'start', behavior: 'instant' }); });
+    return true;
+  }
   const messages = [...container.querySelectorAll(`.message[data-turn="${index}"]`)];
   const side = jumpTo.side === 'assistant' ? 'assistant' : 'user';
   let candidates = jumpTo.messageKey ? messages.filter(node => node.dataset.messageKey === jumpTo.messageKey)
@@ -1650,6 +1952,61 @@ function jumpToHistoryMatch(container, turns, jumpTo, isCurrent, { quiet = false
   return true;
 }
 
+function renderHistoryTurn(conv, i, run, liveTurnIndex) {
+  const turns = conv.turns;
+  const turn = turns[i];
+  const isLiveTurn = (i === liveTurnIndex) && !!run;
+  appendConversationTurnAnchor(i);
+
+  // 每条消息打 data-turn=i 标记,供搜索跳转按 turn 索引 + 角色定位到具体消息
+  if (!window.RelayTaskContinuity?.isResume(turn) && (turn.user || (turn.files && turn.files.length))) {
+    const el = appendMessage('user', turn.user, turn.files, { ts: turn.ts, conversationReferences: turn.conversationReferences });
+    if (el) el.dataset.turn = i;
+  }
+
+  if (hasSupplementTimeline(isLiveTurn ? run.turn : turn)) {
+    if (!isLiveTurn) {
+      const outputState = window.RelayAssistantOutput.createState(turn.output);
+      renderSupplementTimeline({ turn, turnIndex: i, convId: conv.id, jobId: turn.runId, outputState,
+        activityState: activityStateForTurn(turn, { settled: true, output: turn.output ? outputState : null }) }, true);
+      appendSavedTurnError(turn, i);
+      if (turn.outputNotice) appendMessage('system', turn.outputNotice);
+      if (turnHasNotices(turn)) refreshBackgroundTurn(turn, i);
+    }
+    return;
+  }
+  for (const input of (isLiveTurn ? run.turn.supplements : turn.supplements) || []) appendSupplementMessage(input, i);
+
+  // 所有会话按同一结构化过程流重建，旧协作日志在渲染期兼容。
+  if (!isLiveTurn) {
+    const segment = taskSegmentForTurn(turn, turns);
+    const activityState = activityStateForTurn(turn, { settled: true })
+      || (segment === 'previous' ? newActivityState({ phase: 'complete', startedAt: null }) : null);
+    if (activityState && (activityState.items.length || activityState.taskRun || segment === 'previous')) {
+      const activityEl = appendActivityState(activityState, true, { segment,
+        taskKey: taskSummaryKeyForTurn(turn, turns) });
+      if (activityEl) { activityEl.dataset.turn = i; activityEl.dataset.jobId = turn.runId || ''; }
+    }
+  }
+
+  if (!isLiveTurn) {
+    currentAssistantBubble = null;
+    const display = savedAssistantDisplay(turn);
+    appendLegacyOutputDiagnostics(display.diagnostics);
+    if (display.text) appendOrUpdateAssistant(display.text, false, { ts: turn.assistantTs });
+    // appendOrUpdateAssistant 不返回元素;此处它刚新建的气泡就是 currentAssistantBubble
+    if (currentAssistantBubble) {
+      currentAssistantBubble.dataset.turn = i;
+      window.RelayTurnDeliverables?.stampOwner(currentAssistantBubble, conv.id, turn, i);
+    }
+    currentAssistantBubble = null;
+  }
+  if (!isLiveTurn) appendSavedTurnError(turn, i);
+  if (!isLiveTurn && turn.outputNotice) appendMessage('system', turn.outputNotice);
+  if (!isLiveTurn) window.relayTurnDeliverables?.render(turn, { conversationId: conv.id, turnIndex: i });
+  if (!isLiveTurn && turnHasNotices(turn)) refreshBackgroundTurn(turn, i);
+}
+
 // jumpTo(可选):{ turnIndex, turnId?, side }，记忆来源优先按稳定 ID 定位。
 async function loadConversation(id, jumpTo = null, { forceReload = false, recoveryRun = null } = {}) {
   let recoveryOwner = currentConv;
@@ -1674,10 +2031,15 @@ async function loadConversation(id, jumpTo = null, { forceReload = false, recove
   }
   // Hide the previous decision immediately while another history entry loads.
   emitConversationChanged(null, { loading: true });
+  window.relayHistoryReading?.remember();
+  const bookmark = !jumpTo && window.relayHistoryReading?.getBookmark(id);
   const completionAtLoad = window.relayHistoryCompletionView?.beginLoad('chat', id);
   let conv, model, activeProviderRoute, prespawnSessionRoute;
   try {
-    conv = await window.api.history.load(id);
+    const target = jumpTo || bookmark;
+    conv = window.api.history.supportsPaging === true
+      ? await window.api.history.loadPage(id, { turnIndex: target?.turnIndex, turnId: target?.turnId, limit: window.RelayHistoryReading.pageSize })
+      : await window.api.history.load(id);
     if (!conv || !isCurrentNavigation()) {
       if (isCurrentNavigation()) emitConversationChanged(currentConv && currentConv.id);
       return false;
@@ -1694,7 +2056,7 @@ async function loadConversation(id, jumpTo = null, { forceReload = false, recove
     if (isCurrentNavigation()) emitConversationChanged(currentConv && currentConv.id);
     throw error;
   }
-  const mode = conv.mode || 'plain';
+  window.relayHistoryReading?.remember();
   if (!showChatView(navigationIntent)) return false;
   activateComposerDraft(id);
   currentConv = conv;
@@ -1723,6 +2085,7 @@ async function loadConversation(id, jumpTo = null, { forceReload = false, recove
   updateModelSwitchUI();
   updateComposerForMode();  // 按会话模式显示/隐藏模型切换器
   clearConversationMessages();
+  if (jumpTo || bookmark) stopFollowingMessages();
   clearConversationIndex();
   chatTitle.textContent = conv.title || '历史会话';
   if (conv.forkedFrom) appendMessage('system', '此分支与原对话共享工作目录；聊天记录独立，文件不会自动回退。');
@@ -1733,61 +2096,19 @@ async function loadConversation(id, jumpTo = null, { forceReload = false, recove
   const liveTurnIndex = run ? turns.findIndex(turn => turn?.runId === run.jobId
     && (!run.turn.ts || turn.ts === run.turn.ts)) : -1;
 
-  // ── 渲染所有已存 turns ──
-  //   若该会话正在跑,最后一个 turn 的 saved 内容是空占位,改用 run.turn 的内存内容渲染。
   for (let i = 0; i < turns.length; i++) {
-    const turn = turns[i];
-    const isLiveTurn = (i === liveTurnIndex) && !!run;
-    appendConversationTurnAnchor(i);
-
-    // 每条消息打 data-turn=i 标记,供搜索跳转按 turn 索引 + 角色定位到具体消息
-    if (!window.RelayTaskContinuity?.isResume(turn) && (turn.user || (turn.files && turn.files.length))) {
-      const el = appendMessage('user', turn.user, turn.files, { ts: turn.ts });
-      if (el) el.dataset.turn = i;
-    }
-
-    if (hasSupplementTimeline(isLiveTurn ? run.turn : turn)) {
-      if (!isLiveTurn) {
-        renderSupplementTimeline({ turn, turnIndex: i, convId: conv.id, jobId: turn.runId, outputState: window.RelayAssistantOutput.createState(turn.output),
-          activityState: activityStateForTurn(turn, { settled: true }) }, true);
-        appendSavedTurnError(turn, i);
-        if (turn.outputNotice) appendMessage('system', turn.outputNotice);
-      }
-      continue;
-    }
-    for (const input of (isLiveTurn ? run.turn.supplements : turn.supplements) || []) appendSupplementMessage(input, i);
-
-    // 所有会话按同一结构化过程流重建，旧协作日志在渲染期兼容。
-    if (!isLiveTurn) {
-      const segment = taskSegmentForTurn(turn, turns);
-      const activityState = activityStateForTurn(turn, { settled: true })
-        || (segment === 'previous' ? newActivityState({ phase: 'complete', startedAt: null }) : null);
-      if (activityState && (activityState.items.length || activityState.taskRun || segment === 'previous')) {
-        const activityEl = appendActivityState(activityState, true, { segment,
-          taskKey: taskSummaryKeyForTurn(turn, turns) });
-        if (activityEl) { activityEl.dataset.turn = i; activityEl.dataset.jobId = turn.runId || ''; }
-      }
-    }
-
-    if (!isLiveTurn) {
-      currentAssistantBubble = null;
-      const display = savedAssistantDisplay(turn);
-      appendLegacyOutputDiagnostics(display.diagnostics);
-      if (display.text) appendOrUpdateAssistant(display.text, false, { ts: turn.assistantTs });
-      // appendOrUpdateAssistant 不返回元素;此处它刚新建的气泡就是 currentAssistantBubble
-      if (currentAssistantBubble) {
-        currentAssistantBubble.dataset.turn = i;
-        window.RelayTurnDeliveryReferences?.stampOwner(currentAssistantBubble, conv.id, turn, i);
-      }
-      currentAssistantBubble = null;
-    }
-    if (!isLiveTurn) appendSavedTurnError(turn, i);
-    if (!isLiveTurn && turn.outputNotice) appendMessage('system', turn.outputNotice);
-    if (!isLiveTurn) window.relayTurnDeliverables?.render(turn, { conversationId: conv.id, turnIndex: i });
+    if (!turns[i].$historyStub) renderHistoryTurn(conv, i, run, liveTurnIndex);
   }
+  window.relayHistoryReading?.mount(conv);
 
   // ── 正在跑:把该 run 后台累积的 thinking/工具/文本补渲染出来,并接回流式气泡 ──
   if (run) {
+    const savedTurn = turns[liveTurnIndex];
+    if ((savedTurn?.backgroundActivity || turnHasNotices(savedTurn)) && run.turn.ts === savedTurn.ts
+      && !turns.some((turn, i) => i !== liveTurnIndex && turn?.runId === run.jobId)) {
+      mergeTurnBackgroundSnapshot(run.turn, { backgroundActivity: savedTurn.backgroundActivity,
+        backgroundOutput: savedTurn.backgroundOutput, sdkSessionWritesLost: savedTurn.sdkSessionWritesLost || savedTurn.activity?.sdkSessionWritesLost, foregroundActive: !taskTurnHasPersistedOutcome(savedTurn) });
+    }
     window.RelayTurnDeliverables?.applySnapshot(turns[liveTurnIndex]?.deliverables, { conversation: conv, run });
     if (run.outputState) syncRunOutputActivity(run, false);
     currentSessionId = run.sessionId || currentSessionId;
@@ -1795,16 +2116,19 @@ async function loadConversation(id, jumpTo = null, { forceReload = false, recove
     if (run.activityState && !hasSupplementTimeline(run.turn)) run.activityEl = appendActivityState(run.activityState, false);
     syncRunOutputActivity(run, true);
     if (run.error) showRunError(run, run.error);
+    if (turnHasNotices(run.turn)) refreshBackgroundTurn(run.turn, liveTurnIndex);
   }
 
   refreshConversationIndex();
 
   const jumped = jumpToHistoryMatch(messagesEl, turns, jumpTo,
     () => isCurrentNavigation() && currentConv === conv && activeView === 'chat');
-  if (!jumped) {
+  const restored = !jumped && bookmark && await window.relayHistoryReading?.restore(bookmark, isCurrentNavigation);
+  if (!isCurrentNavigation()) return false;
+  if (!jumped && !restored) {
     stickToBottom = true;
     requestAnimationFrame(() => {
-      if (isCurrentNavigation() && currentConv === conv && activeView === 'chat') scrollToBottom(true);
+      if (isCurrentNavigation() && currentConv === conv && activeView === 'chat' && stickToBottom) scrollToBottom();
     });
   }
 
@@ -1816,6 +2140,8 @@ async function loadConversation(id, jumpTo = null, { forceReload = false, recove
 
 function startNewConv(mode = 'plain', agentName = null, agentLabel = null, orchestrateAgents = null, projectId = currentProjectId) {
   // 注意:不动 runs —— 让正在跑的其它会话继续在后台收数据,完成后各自写回自己的 conv。
+  window.relayHistoryReading?.remember();
+  window.relayHistoryReading?.mount(null);
   window.relayHistoryCompletionView?.reset('chat');
   showChatView();   // 若当前在「AI 创作」视图,切回聊天视图
   activateComposerDraft();
@@ -1880,6 +2206,7 @@ function startNewConv(mode = 'plain', agentName = null, agentLabel = null, orche
 async function finishRunUnsafe(jobId, doneEvt) {
   const run = runForJob(jobId);
   if (!run || run.finishing) return;
+  if (doneEvt?.memoryInstruction && !run.turn.memoryInstruction?.undone) run.turn.memoryInstruction = doneEvt.memoryInstruction;
   run.finishing = true;
   const convId = run.convId;
   const wasViewing = isMountedChatJob(jobId);
@@ -1891,7 +2218,8 @@ async function finishRunUnsafe(jobId, doneEvt) {
   const terminalResult = doneEvt && doneEvt.finalResult;
   const naturallyFinished = run.pauseRequested && terminalResult
     && terminalResult.subtype === 'success' && !terminalResult.is_error
-    && !Number(terminalResult.queued_turn_count || 0)
+    && !Number(terminalResult.queued_turn_count || 0) && !Number(terminalResult.relay_pending_inputs || 0)
+    && !Number(terminalResult.relay_pending_background_tasks || 0)
     && !/^aborted_(?:streaming|tools)$/.test(String(terminalResult.terminal_reason || ''));
   const explicitlyAborted = !naturallyFinished && (!!run.abortRequested || !!doneEvt?.aborted
     || /^aborted_/.test(String(terminalResult?.terminal_reason || '')));
@@ -1942,11 +2270,16 @@ async function finishRunUnsafe(jobId, doneEvt) {
   const output = outputStateForRun(run);
   run.turn.assistant = window.RelayAssistantOutput.finish(output, doneEvt, {
     aborted: explicitlyAborted, error: failed ? run.error || '执行失败' : null,
+    interrupted: explicitlyAborted && !!run.appInterruption,
     supplements: run.turn.supplements || [],
   });
   run.turn.output = window.RelayAssistantOutput.serialize(output);
   run.turn.error = failed ? (run.error || '任务执行失败') : null;
   run.turn.status = explicitlyAborted ? (run.pauseRequested ? 'paused' : 'canceled') : failed ? 'error' : 'complete';
+  const backgroundActivity = run.turn.backgroundActivity || run.backgroundActivity;
+  if (doneEvt?.backgroundActivity && (!backgroundActivity || backgroundActivity.status === 'running')) {
+    run.turn.backgroundActivity = doneEvt.backgroundActivity;
+  } else if (backgroundActivity) run.turn.backgroundActivity = backgroundActivity;
   const taskRun = window.RelayTaskContinuity?.finish(run.activityState?.taskRun || run.taskRun || run.turn.taskRun, {
     finishedAt: doneEvt?.relay_task_finished_at, durationMs: doneEvt?.relay_task_duration_ms,
   });
@@ -1965,6 +2298,7 @@ async function finishRunUnsafe(jobId, doneEvt) {
   }
   // result 正常到达时归并器已完成；异常退出/中止 result 缺失时由 job-done 补齐最终状态。
   if (run.activityState && window.RelayActivity) {
+    run.activityState.backgroundActivity = run.turn.backgroundActivity || null;
     window.RelayActivity.finish(
       run.activityState,
       explicitlyAborted ? (run.pauseRequested ? '已暂停' : '已由用户中止') : (failed ? (run.error || `运行异常结束（错误码 ${exitCode}）`) : null),
@@ -1973,12 +2307,15 @@ async function finishRunUnsafe(jobId, doneEvt) {
     updateRunActivity(run, wasViewing, true);
   }
   if (wasViewing && failed && !willAutoRecover) showRunError(run, run.turn.error);
+  if (wasViewing && turnHasNotices(run.turn)) refreshBackgroundTurn(run.turn, run.turnIndex);
 
   // A renderer snapshot can predate another window's send or a recovered turn.
   // Resolve this run in current history, then let the host patch only its outcome.
-  let conv = await window.api.history.load(convId);
+  const compact = window.api.history.supportsDelta === true;
   const identity = { runId: jobId, source: { conversationId: convId },
     metadata: { turnIndex: run.turnIndex, turnTs: run.turn.ts } };
+  const cached = compact && (isStillViewing() ? currentConv : run.historySnapshot?.deref());
+  let conv = cached && taskTurnLocation(cached, identity) ? cached : await window.api.history.load(convId);
   let located = taskTurnLocation(conv, identity);
   if (conv && !located) {
     const recovered = await window.api.history.recoverTurn(convId, jobId);
@@ -2009,12 +2346,13 @@ async function finishRunUnsafe(jobId, doneEvt) {
       appendMessage('system', '会话已失效，正在自动重新开始（已带上前面的对话继续）…');
     }
     await relaunchWithoutResume(conv, run.turn.user || '', run.turn.files || [], run.turn.skill || null, Date.parse(run.turn.ts),
-      { taskRun: run.taskRun, inputKind: run.turn.inputKind, retryOfRunId: jobId });
+      { taskRun: run.taskRun, inputKind: run.turn.inputKind, memoryInstruction: run.turn.memoryInstruction,
+        conversationReferences: run.turn.conversationReferences, retryOfRunId: jobId });
     return;
   }
 
   if (conv) {
-    const payload = {};
+    const payload = compact ? { compact: true, knownRevision: conv.historyRevision } : {};
     if (run.pauseRequested && explicitlyAborted) payload.paused = { runId: jobId, at: new Date().toISOString() };
     else if (failed && window.RelayTaskContinuity?.isResume(run.turn)) {
       payload.paused = { runId: jobId, at: new Date(run.turn.taskRun.segmentFinishedAt).toISOString() };
@@ -2034,6 +2372,7 @@ async function finishRunUnsafe(jobId, doneEvt) {
       outputNotice: run.turn.outputNotice || null, assistantTs,
       thinking: run.turn.thinkingList.join('\n\n--- 下一段思考 ---\n\n') || null,
     };
+    if (run.turn.memoryInstruction) payload.turn.memoryInstruction = run.turn.memoryInstruction;
     if (run.turn.supplements) payload.turn.supplements = run.turn.supplements.map(input => ({ ...input }));
     if (run.turn.taskRun) payload.turn.taskRun = run.turn.taskRun;
     if (run.turn.inputKind === 'resume') payload.turn.inputKind = 'resume';
@@ -2049,10 +2388,45 @@ async function finishRunUnsafe(jobId, doneEvt) {
         sessionAgentEnvironment: run.sessionAgentEnvironment || 'native',
       };
     }
-    const saved = await window.api.history.completeTurn(convId, jobId, run.turn.ts, payload);
+    let saved = await window.api.history.completeTurn(convId, jobId, run.turn.ts, payload);
+    if (compact && ['TURN_NOT_FOUND', 'TURN_IDENTITY_MISMATCH'].includes(saved?.code)) {
+      const recovered = await window.api.history.recoverTurn(convId, jobId);
+      if (recovered?.ok) {
+        conv = recovered.conversation || await window.api.history.load(convId);
+        if (taskTurnLocation(conv, identity)) {
+          run.recoveryRerender = true;
+          saved = await window.api.history.completeTurn(convId, jobId, run.turn.ts, payload);
+        }
+      }
+    }
     if (!saved || saved.ok === false || saved.error) throw new Error(saved?.error || '本轮记录保存失败');
-    conv = saved.conversation || await window.api.history.load(convId);
-    if (isStillViewing() && conv) currentConv = conv;
+    const local = isStillViewing() ? currentConv : conv;
+    if (payload.knownRevision && !saved.reload && saved.turn && saved.metadata && local.turns?.length === saved.turnCount
+        && local.historyRevision === payload.knownRevision
+        && taskTurnLocation(local, identity)?.index === saved.index) {
+      local.turns[saved.index] = saved.turn;
+      conv = { ...saved.metadata, turns: local.turns, historyRevision: saved.historyRevision, historyTailRevision: saved.historyTailRevision };
+      if (local.historyPage) {
+        // Paging requests and the active reader share this object. Apply the
+        // authoritative metadata (including removed fields) without detaching it.
+        for (const key of Object.keys(local)) {
+          if (key !== 'historyPage' && !Object.hasOwn(conv, key)) delete local[key];
+        }
+        Object.assign(local, conv);
+        conv = local;
+      }
+      run.turnIndex = saved.index;
+    } else {
+      conv = saved.conversation || await window.api.history.load(convId);
+      run.turnIndex = taskTurnLocation(conv, identity)?.index ?? run.turnIndex;
+    }
+    if (isStillViewing() && conv) {
+      currentConv = conv;
+      const savedTurn = conv.turns?.[run.turnIndex];
+      if (activeView === 'chat' && savedTurn?.runId === jobId && turnHasNotices(savedTurn)) {
+        refreshBackgroundTurn(savedTurn, run.turnIndex);
+      }
+    }
     if (isStillViewing() && activeView === 'chat' && assistantTs && currentAssistantBubble && currentAssistantBubble.isConnected) {
       appendMessageTime(currentAssistantBubble, assistantTs);
     }
@@ -2082,12 +2456,18 @@ async function finishRunUnsafe(jobId, doneEvt) {
 
   if (isStillViewing() && activeView === 'chat') window.relayHistoryCompletionView?.ready('chat', convId);
 
+  const allowSkillReview = !run.turn.memoryInstruction || run.turn.memoryInstruction.owner === 'skill';
+  if (allowSkillReview && isStillViewing() && !run.restoredFromLedger && !run.recoveryOnly && !failed && !explicitlyAborted
+      && conv?.kind !== 'create' && !conv?.fromScheduled) {
+    void window.relaySkillUseReminder?.complete({ conversationId: convId, runId: jobId });
+  }
+
   // 仅当首轮【成功】时才用快模型生成标题(否则会把"Not logged in"之类报错当成标题)
   if (!run.restoredFromLedger && !failed && !explicitlyAborted && isFirstLogicalTask(conv)) maybeGenerateTitle(conv);
 
-  // Curator 二期:纠正/重试/工具失败恢复等强信号立即提炼，每 N 轮兜底(fire-and-forget,不阻塞 UI)。
+  // 成功落盘后核对已有观察。用户纠正或周期回看可额外启动后台提炼。
   //   排除:失败轮 / 创作会话 / 定时任务产出的会话。节奏与开关由 main 侧配置。
-  if (!run.restoredFromLedger && !failed && !explicitlyAborted && conv && conv.kind !== 'create' && !conv.fromScheduled) maybeAutoReviewSkills(conv);
+  if (allowSkillReview && !run.restoredFromLedger && !failed && !explicitlyAborted && conv && conv.kind !== 'create' && !conv.fromScheduled) maybeAutoReviewSkills(conv, jobId);
 }
 
 // 终态清理必须比历史落盘更可靠：磁盘满、IPC 断开或历史文件损坏都只能让
@@ -2176,33 +2556,45 @@ function skillReviewSignalReasons(conv) {
   const previous = turns[turns.length - 2] || {};
   const reasons = [];
   if (SKILL_REVIEW_CORRECTION_RE.test(String(latest.user || ''))) reasons.push('用户明确纠正或重述了要求');
-  if (reviewTextSimilarity(latest.user, previous.user) >= 0.72) reasons.push('用户高相似度重发了上一轮请求');
-  const items = latest.activity && Array.isArray(latest.activity.items) ? latest.activity.items : [];
-  const tools = items.filter((item) => item && (item.type === 'tool' || item.type === 'task'));
-  const failed = tools.filter((item) => item.status === 'error');
-  if (failed.length >= 2) reasons.push('本轮出现连续工具失败');
-  if (failed.length) {
-    const failedNames = new Set(failed.map((item) => item.toolName || item.title).filter(Boolean));
-    if (tools.some((item) => item.status === 'success' && failedNames.has(item.toolName || item.title))) {
-      reasons.push('工具失败后通过替代路径恢复成功');
-    }
-  }
+  if ((!previous.memoryInstruction || previous.memoryInstruction.owner === 'skill') && reviewTextSimilarity(latest.user, previous.user) >= 0.72) reasons.push('用户高相似度重发了上一轮请求');
   return [...new Set(reasons)];
 }
 
 // 信号命中立即 review；每 N 轮只作为兜底。skillReviewThroughTurn 防止同一批轮次重复审查。
-async function maybeAutoReviewSkills(conv) {
+async function maybeAutoReviewSkills(conv, finishedRunId) {
   try {
+    const sourceConversation = conv;
     const cfg = await window.api.skills.getReviewConfig();
     if (!cfg || !cfg.ok || !cfg.enabled) return;
     const n = cfg.everyTurns || 6;
     const turnCount = (conv.turns || []).length;
-    if (turnCount < 1) return;
-    const reviewedThrough = Math.max(0, Number(conv.skillReviewThroughTurn) || 0);
+    const index = conv.turns?.findIndex(turn => turn?.runId === finishedRunId) ?? -1;
+    if (index < 0) return;
+    // Review always sees its original evidence, even when the reader has
+    // opened the conversation on an older search result.
+    const firstNeeded = Math.min(index, Math.max(0, turnCount - Math.max(n, 3)));
+    if (conv.turns.slice(firstNeeded).some(item => item?.$historyStub)) {
+      const page = await window.api.history.loadPage(conv.id, { start: firstNeeded, limit: turnCount - firstNeeded });
+      if (!page || page.historyRevision !== conv.historyRevision) return;
+      conv = page.turns.slice(firstNeeded).some(item => item?.$historyStub)
+        ? await readFullChatSnapshot(conv) : { ...conv, turns: page.turns };
+    }
+    const turn = conv.turns[index];
+    if (turn.memoryInstruction && turn.memoryInstruction.owner !== 'skill') return;
+    const task = { conversationId: conv.id, runId: finishedRunId, turnIndex: index };
+    const explicit = /^(?:(?:好的?|嗯|对)[，, ]*)?(?:(?:请(?:你)?)?记住|下次(?:就|也)?(?:都)?(?:按这个|照这样|这样|这么)|(?:yes[, ]+)?always do |do (?:it )?(?:like this|that way) from now on|从今以后|从今往后|从现在起|今后|以后|往后|后续每次|from now on|please remember to |remember to |always )/i.test(String(turn.user || '').trim());
+    if ((turn.memoryInstruction?.owner === 'skill' || !turn.memoryInstruction && explicit) && (await window.api.skills.rememberInstruction?.(task))?.saved) return;
+    const previousCursor = conv.skillReviewThroughTurn ?? null;
+    const reviewedThrough = Math.max(0, Number(previousCursor) || 0);
     if (reviewedThrough >= turnCount) return;
     const signalReasons = skillReviewSignalReasons(conv);
     const periodic = turnCount % n === 0;
-    if (!signalReasons.length && !periodic) return;
+    if (index !== turnCount - 1 || !signalReasons.length && !periodic) {
+      // Only a completed task can strengthen existing evidence. Ordinary tool
+      // failures never start a model review. SDK proposals are verified here too.
+      await window.api.skills.autoReview(null, null, null, task);
+      return;
+    }
 
     // 强信号只回看最近三轮，避免纠正信号被无关历史稀释；定期兜底只看尚未审查的窗口。
     const start = signalReasons.length
@@ -2210,7 +2602,7 @@ async function maybeAutoReviewSkills(conv) {
       : Math.max(reviewedThrough, turnCount - n);
     const blocks = [];
     for (const t of (conv.turns || []).slice(start)) {
-      if (!t) continue;
+      if (!t || t.memoryInstruction && t.memoryInstruction.owner !== 'skill') continue;
       const u = (t.user || '').trim();
       const a = (t.assistant || '').trim();
       let b = '';
@@ -2226,11 +2618,17 @@ async function maybeAutoReviewSkills(conv) {
     if (text.length > MAX) text = '（较早的对话已省略）\n\n' + text.slice(text.length - MAX);
     const workingDir = (conv.workingDir && conv.workingDir.path) ? conv.workingDir.path : null;
     const triggerReason = signalReasons.length ? signalReasons.join('；') : `每 ${n} 轮定期兜底`;
-    const result = await window.api.skills.autoReview(text, workingDir, triggerReason);
+    const result = await window.api.skills.autoReview(text, workingDir, triggerReason, task);
     if (result && result.ok && (result.started || result.queued)) {
-      conv.skillReviewThroughTurn = turnCount;
-      conv.lastSkillReviewReason = triggerReason;
-      try { await window.api.history.save(conv); } catch (_) {}
+      // A later turn may already have been accepted while this review was starting.
+      const currentCursor = sourceConversation.skillReviewThroughTurn ?? null;
+      if (Number(currentCursor) >= turnCount) return;
+      sourceConversation.skillReviewThroughTurn = turnCount;
+      sourceConversation.lastSkillReviewReason = triggerReason;
+      try {
+        await window.RelayHistoryWrites.save(sourceConversation, { fields: { skillReviewThroughTurn: turnCount, lastSkillReviewReason: triggerReason },
+          expectedFields: { skillReviewThroughTurn: currentCursor } });
+      } catch (_) {}
     }
   } catch (_) { /* review 失败不影响主流程 */ }
 }
@@ -2260,6 +2658,7 @@ async function relaunchWithoutResume(conv, userText, files, skill = null, taskSt
   const orchAgents = conv.orchestrateAgents || null;
   const workingDirPath = (conv.workingDir && conv.workingDir.path) ? conv.workingDir.path : null;
   const mode = conv.mode || 'plain';
+  const beforeAppend = { ...conv };
   if (sessionRouteForRun) {
     conv.sessionProviderId = sessionRouteForRun.providerId;
     conv.sessionProviderRevision = sessionRouteForRun.providerRevision;
@@ -2278,8 +2677,19 @@ async function relaunchWithoutResume(conv, userText, files, skill = null, taskSt
     user: userText, assistant: '', thinkingList: [], files: filesToSend, skill, taskRun, inputKind, runId: clientRunId,
     ts: new Date(startedAt).toISOString(), activityState: newActivityState({ startedAt, taskRun }), activityEl: null,
   };
-  conv.turns.push({ user: userText, assistant: '', thinking: null, files: filesToSend, skill, ts: turn.ts, runId: clientRunId, taskRun, inputKind });
-  const saved = await window.api.history.save(conv);
+  if (continuity?.memoryInstruction) turn.memoryInstruction = continuity.memoryInstruction;
+  if (continuity?.conversationReferences?.length) turn.conversationReferences = continuity.conversationReferences;
+  conv.turns.push({ ...(turn.memoryInstruction ? { memoryInstruction: turn.memoryInstruction } : {}),
+    ...(turn.conversationReferences ? { conversationReferences: turn.conversationReferences } : {}),
+    user: userText, assistant: '', thinking: null, files: filesToSend, skill, ts: turn.ts, runId: clientRunId, taskRun, inputKind });
+  let saved;
+  try {
+    saved = await window.RelayHistoryWrites.append(conv, turnIndex, beforeAppend);
+    if (saved?.error || saved?.id !== convId) throw new Error(saved?.error || '重试消息保存失败');
+  } catch (error) {
+    if (conv.turns[turnIndex]?.runId === clientRunId) conv.turns.splice(turnIndex, 1);
+    throw error;
+  }
   conv.updatedAt = saved.updatedAt;
 
   if (currentConv && currentConv.id === convId) {
@@ -2300,6 +2710,7 @@ async function relaunchWithoutResume(conv, userText, files, skill = null, taskSt
   const run = {
     jobId: clientRunId,
     convId, turnIndex,
+    historySnapshot: new WeakRef(conv),
     sessionId: null,
     sessionModel,
     sessionProviderId: sessionRouteForRun && sessionRouteForRun.providerId,
@@ -2325,19 +2736,22 @@ async function relaunchWithoutResume(conv, userText, files, skill = null, taskSt
   try {
     result = await window.api.runClaude(
       promptToSend, null, mode, filesToSend, modelToSend, effortToSend,
-      agentName, workingDirPath, orchAgents, convId, true, clientRunId, convId, { userPrompt, taskStartedAt: startedAt, taskRun, ...(inputKind ? { inputKind } : {}), retryOfRunId: continuity?.retryOfRunId, turnRef: { index: turnIndex, ts: turn.ts } }, sessionRouteForRun, conv.executionMode || { kind: 'default' },
+      agentName, workingDirPath, orchAgents, convId, true, clientRunId, convId, { userPrompt, taskStartedAt: startedAt, taskRun, ...(inputKind ? { inputKind } : {}),
+        ...(turn.conversationReferences ? { conversationReferences: turn.conversationReferences } : {}),
+        retryOfRunId: continuity?.retryOfRunId, turnRef: { index: turnIndex, ts: turn.ts } }, sessionRouteForRun, conv.executionMode || { kind: 'default' },
     );
   } catch (error) {
     result = { error: error && error.message || '自动重试启动失败' };
   }
+  if (result?.memoryInstruction && runs.get(convId) === run) captureLaunchMemoryInstruction(run, conv, turnIndex, result.memoryInstruction);
   if (!result || result.error) {
     run.launchError = result && result.error || '任务启动失败';
     if (runs.get(convId) === run) runs.delete(convId);
     jobToConv.delete(clientRunId);
     if (turn.activityState && window.RelayActivity) {
       window.RelayActivity.finish(turn.activityState, (result && result.error) || '自动重试启动失败', result);
-      const failedTurn = conv.turns && conv.turns[conv.turns.length - 1];
-      if (failedTurn) {
+      const failedTurn = conv.turns?.[turnIndex];
+      if (failedTurn?.runId === clientRunId) {
         failedTurn.activity = window.RelayActivity.serialize(turn.activityState);
         failedTurn.taskRun = turn.activityState.taskRun;
         failedTurn.error = run.launchError;
@@ -2345,8 +2759,12 @@ async function relaunchWithoutResume(conv, userText, files, skill = null, taskSt
         if (window.RelayTaskContinuity?.isResume(failedTurn)) {
           conv.paused = { runId: clientRunId, at: new Date(failedTurn.taskRun.segmentFinishedAt).toISOString() };
         }
+        try {
+          await window.RelayHistoryWrites.patchTurn(conv, turnIndex, failedTurn, {
+            activity: failedTurn.activity, taskRun: failedTurn.taskRun, error: failedTurn.error, status: failedTurn.status,
+          }, [], conv.paused?.runId === clientRunId ? { paused: conv.paused } : {});
+        } catch (_) {}
       }
-      try { await window.api.history.save(conv); } catch (_) {}
     }
     if (currentConv && currentConv.id === convId) {
       if (turn.activityEl && turn.activityState && window.RelayActivity) window.RelayActivity.updateElement(turn.activityEl, turn.activityState);
@@ -2406,6 +2824,11 @@ function buildTitleMaterial(conv) {
 // 用快模型把首轮对话总结成简短标题,写回会话 + 刷新侧边栏
 async function maybeGenerateTitle(conv) {
   if (!conv || conv.titleGenerated) return;
+  if (conv.turns?.[0]?.$historyStub) {
+    const page = await window.api.history.loadPage(conv.id, { start: 0, limit: 1 }).catch(() => null);
+    if (!page || page.historyRevision !== conv.historyRevision) return;
+    conv = { ...conv, turns: [page.turns[0], ...conv.turns.slice(1)] };
+  }
   const first = (conv.turns || [])[0];
   if (!first || !first.user) return;
   conv.titleGenerated = true;  // 占位避免并发重复;失败时不存盘,下次仍可重试
@@ -2417,12 +2840,7 @@ async function maybeGenerateTitle(conv) {
     title = (res && res.title || '').trim();
   } catch (_) {}
   if (!title) return;  // 失败保留原标题
-  // 写回前从磁盘读最新状态:等待摘要的几秒里用户可能已手动重命名(titleManual),手动命名优先。
-  //   与 maybeTitleCreateConv 同款「读回只改 title 再存」,不整存传入的 conv(它可能已积累新数据)。
-  const fresh = await window.api.history.load(conv.id);
-  if (!fresh || fresh.titleManual) return;
-  fresh.title = title; fresh.titleGenerated = true;
-  await window.api.history.save(fresh);
+  if (!await window.RelayHistoryWrites.generatedTitle(conv, title)) return;
   conv.title = title;   // 同步内存对象,防后续整存把旧标题写回
   if (currentConv && currentConv.id === conv.id) {
     currentConv.title = title;
@@ -2495,6 +2913,10 @@ function taskIsAppInterrupted(task) {
 function taskCanRepairInterruption(task, turn) {
   if (!taskIsAppInterrupted(task) || !turn || savedAssistantDisplay(turn).text) return false;
   const statuses = [turn.status, turn.output?.status].map(value => String(value || '').toLowerCase());
+  if (statuses[0] === 'paused' && statuses[1] === 'canceled' && turn.output?.resultCandidates?.length
+      && turn.outputNotice?.includes('任务因 Relay 关闭而暂停')) {
+    return window.RelayAssistantOutput.interruptedAnswers(window.RelayAssistantOutput.createState(turn.output)).length > 0;
+  }
   if (statuses.some(value => ['complete', 'completed', 'succeeded', 'success', 'paused'].includes(value))
       || ['canceled', 'cancelled', 'aborted'].includes(statuses[0])
       || statuses[0] !== 'interrupted' && ['canceled', 'cancelled', 'aborted'].includes(statuses[1])) return false;
@@ -2553,6 +2975,7 @@ async function finishRecoveredChatRun(task, run) {
       // writer that completed/edited this exact turn during journal I/O.
       if (!located || JSON.stringify(located.turn) !== JSON.stringify(run.recoveryExpectedTurn)) return;
       const terminal = run.recoveredTerminalEvent;
+      if (terminal?.memoryInstruction && !run.turn.memoryInstruction) run.turn.memoryInstruction = terminal.memoryInstruction;
       const succeeded = recoveredTerminalSucceeded(terminal) || task.state === 'succeeded';
       const result = terminal?.finalResult || outputStateForRun(run).lastResult;
       const genuineFailure = !succeeded && !terminal?.interrupted && !terminal?.aborted
@@ -2569,7 +2992,7 @@ async function finishRecoveredChatRun(task, run) {
         error, relay_task_finished_at: finishedAt };
       const output = outputStateForRun(run);
       const assistant = window.RelayAssistantOutput.finish(output, done, {
-        aborted: paused || canceled, error, supplements: run.turn.supplements || [],
+        aborted: paused || canceled, interrupted: paused, error, supplements: run.turn.supplements || [],
       });
       // Old renderers could freeze a failed segment at the next startup. Rebuild
       // its unfinished timing from the original segment and the durable cutoff.
@@ -2582,6 +3005,7 @@ async function finishRecoveredChatRun(task, run) {
       }
       syncRunOutputActivity(run, false);
       if (run.activityState) {
+        run.activityState.backgroundActivity = run.turn.backgroundActivity || done.backgroundActivity || null;
         run.activityState.taskRun = taskRun;
         run.activityState.taskFinishedAt = finishedAt;
         run.activityState.taskDurationMs = taskRun?.elapsedMs ?? null;
@@ -2596,10 +3020,12 @@ async function finishRecoveredChatRun(task, run) {
         thinking: run.turn.thinkingList.join('\n\n--- 下一段思考 ---\n\n') || null,
         supplements: run.turn.supplements.map(input => ({ ...input })),
         ...(taskRun ? { taskRun } : {}),
+        ...(run.turn.memoryInstruction ? { memoryInstruction: run.turn.memoryInstruction } : {}),
         ...(run.activityState ? { activity: window.RelayActivity.serialize(run.activityState) } : {}),
         ...(run.turn.chat?.length ? { chat: run.turn.chat } : {}),
       };
       const payload = { turn, recoveryExpectedTurn: run.recoveryExpectedTurn, recoveryPreserveUpdatedAt: true };
+      if (window.api.history.supportsDelta === true) payload.compact = true;
       if (paused) payload.paused = { runId: run.jobId, at: new Date(finishedAt).toISOString() };
       if ((paused || succeeded) && run.sessionId) {
         payload.session = { sessionId: run.sessionId, sessionProviderId: run.sessionProviderId,
@@ -2712,11 +3138,12 @@ async function reconcileCreationTask(task) {
       const state = String(task.state || '').toLowerCase();
       const paths = task.result && Array.isArray(task.result.artifactPaths)
         ? task.result.artifactPaths.filter((item) => typeof item === 'string' && item) : [];
-      let changed = false;
+      const before = { ...turn };
+      const fields = {}, unset = [];
       if (state === 'succeeded' && paths.length && (!Array.isArray(turn.resultPaths) || !turn.resultPaths.length)) {
-        turn.resultPaths = [...new Set(paths)];
+        fields.resultPaths = turn.resultPaths = [...new Set(paths)];
         delete turn.error;
-        changed = true;
+        unset.push('error');
       } else if (!Array.isArray(turn.resultPaths) || !turn.resultPaths.length) {
         const mediaLabel = (turn.mediaKind || task.metadata?.mediaKind || task.kind) === 'video' ? '视频' : '图片';
         const error = state === 'canceled'
@@ -2725,12 +3152,11 @@ async function reconcileCreationTask(task) {
             ? `任务已完成，但没有可用的${mediaLabel}结果`
             : taskErrorText(task, `${mediaLabel}生成未完成`));
         if (turn.error !== error) {
-          turn.error = error;
-          changed = true;
+          fields.error = turn.error = error;
         }
       }
-      if (!turn.runId) { turn.runId = task.runId; changed = true; }
-      if (changed) await window.api.history.save(conv);
+      if (!turn.runId) fields.runId = turn.runId = task.runId;
+      if (Object.keys(fields).length || unset.length) await window.RelayHistoryWrites.patchTurn(conv, located.index, before, fields, unset);
     }
   } catch (error) {
     console.warn('恢复创作任务结果失败', error);
@@ -2819,7 +3245,6 @@ async function restoreActiveRunsFromLedger() {
   let snapshot = null;
   const restoredJobIds = new Set();
   const restoredCreationRunIds = new Set();
-  const replayPlans = [];
   try {
     if (!window.api.tasks || typeof window.api.tasks.snapshot !== 'function'
         || typeof window.api.tasks.replayStream !== 'function') return;
@@ -2829,7 +3254,10 @@ async function restoreActiveRunsFromLedger() {
     if (!snapshot || snapshot.ok === false) return;
     const ledgerTasks = Array.isArray(snapshot.items) ? snapshot.items : [];
     syncHistoryTaskDeletionSnapshot(ledgerTasks);
-    for (const task of ledgerTasks) {
+    // Register live owners before repairing old turns, and finish each repair
+    // before reading unrelated history. A long transcript must be available
+    // on reopen even when many other conversations are still being inspected.
+    for (const task of [...ledgerTasks].sort((a, b) => Number(taskIsTerminal(a)) - Number(taskIsTerminal(b)))) {
       const runId = task && task.runId;
       const source = taskSource(task);
       const convId = source.conversationId;
@@ -2888,10 +3316,12 @@ async function restoreActiveRunsFromLedger() {
       const turn = {
         user: savedTurn.user || '', assistant: '', thinkingList: savedTurn.thinking ? [savedTurn.thinking] : [],
         runId, inputKind: savedTurn.inputKind, taskRun: window.RelayTaskContinuity?.normalize(savedTurn.taskRun),
+        ...(savedTurn.memoryInstruction ? { memoryInstruction: savedTurn.memoryInstruction } : {}),
         output: progress?.output || savedTurn.output || null,
         files: Array.isArray(savedTurn.files) ? savedTurn.files : [],
         deliverables: savedTurn.deliverables || null,
         skill: savedTurn.skill || null,
+        ...(savedTurn.conversationReferences?.length ? { conversationReferences: savedTurn.conversationReferences } : {}),
         supplements: Array.isArray(savedTurn.supplements) ? savedTurn.supplements.map(input => ({ ...input })) : [],
         ts: savedTurn.ts || task.createdAt || new Date().toISOString(),
         chat: Array.isArray(savedTurn.chat) ? savedTurn.chat.slice() : [],
@@ -2913,6 +3343,7 @@ async function restoreActiveRunsFromLedger() {
         textDeltaMessageIds: new Set(),
         currentMessageHadTextDelta: false,
         restoredFromLedger: true,
+        historySnapshot: new WeakRef(conv),
         recoveryOnly: taskIsTerminal(task), recoveryExpectedTurn, recoveryExpectedSession,
         recoveryTask: task, replayStartedAt: Date.now(), recoveryLastEventAt: null,
         replayIncomplete: progressUnavailable,
@@ -2930,39 +3361,33 @@ async function restoreActiveRunsFromLedger() {
         jobToConv.set(runId, convId);
       }
       restoredJobIds.add(runId);
-      replayPlans.push({ runId, epoch, sinceSeq: progress?.seq || 0, task });
-    }
-
-    // Each run owns an epoch and a saved cursor. A new app epoch must not hide
-    // the previous process's log; a snapshot protects long runs from rotation.
-    for (const plan of replayPlans) {
-      let sinceSeq = plan.sinceSeq;
+      let sinceSeq = progress?.seq || 0;
       for (;;) {
         let response;
-        try { response = await window.api.tasks.replayStream({ epoch: plan.epoch, runId: plan.runId, sinceSeq, limit: 5000 }); }
+        try { response = await window.api.tasks.replayStream({ epoch, runId, sinceSeq, limit: 5000 }); }
         catch (_) { response = { ok: false }; }
         if (!response || response.ok === false) {
-          const run = runForJob(plan.runId);
+          const run = runForJob(runId);
           if (run) run.replayIncomplete = true;
           break;
         }
         const events = Array.isArray(response.events) ? response.events : [];
         if (response.resetRequired || response.damagedTail) {
-          const run = runForJob(plan.runId);
+          const run = runForJob(runId);
           if (run) run.replayIncomplete = true;
         }
         for (const envelope of events) {
           const event = envelope && envelope.payload && envelope.payload.event;
-          if (!event || (envelope.runId || event.jobId) !== plan.runId
-              || (event.jobId && event.jobId !== plan.runId) || !runForJob(plan.runId)) continue;
+          if (!event || (envelope.runId || event.jobId) !== runId
+              || (event.jobId && event.jobId !== runId) || !runForJob(runId)) continue;
           const fingerprint = claudeEventFingerprint(event);
           if (fingerprint) replayed.add(fingerprint);
-          const run = runForJob(plan.runId);
+          const run = runForJob(runId);
           const emittedAt = recoveryTime(envelope.emittedAt);
           if (run?.recoveryOnly && emittedAt) run.recoveryLastEventAt = Math.max(run.recoveryLastEventAt || 0, emittedAt);
-          handleClaudeEvent({ ...event, jobId: plan.runId,
-            ...(run?.recoveryOnly ? { relay_recovery_at: emittedAt || recoveredRunFinishedAt(run, plan.task) } : {}),
-            relay_stream_epoch: plan.epoch, relay_stream_seq: event.relay_stream_seq || envelope.seq });
+          handleClaudeEvent({ ...event, jobId: runId,
+            ...(run?.recoveryOnly ? { relay_recovery_at: emittedAt || recoveredRunFinishedAt(run, task) } : {}),
+            relay_stream_epoch: epoch, relay_stream_seq: event.relay_stream_seq || envelope.seq });
         }
         if (!events.length) {
           const compactedThrough = Number(response.compactedThroughSeq || 0);
@@ -2979,7 +3404,7 @@ async function restoreActiveRunsFromLedger() {
       }
       // This terminal was already authoritative in the FIRST snapshot. Never
       // leave its completion dependent on a second IPC succeeding.
-      if (taskIsTerminal(plan.task)) await reconcileRestoredChatTask(plan.task);
+      if (taskIsTerminal(task)) await reconcileRestoredChatTask(task);
     }
     if (currentConv && restoredJobIds.has(runs.get(currentConv.id)?.jobId)) {
       if (activeView === 'chat') await loadConversation(currentConv.id, null, { forceReload: true });
@@ -3035,7 +3460,13 @@ window.addEventListener('relay:open-conversation', (event) => {
   if (!convId) return;
   event.preventDefault();
   let navigationIntent = ++pageNavigationVersion;
-  Promise.resolve(window.api.history.load(convId))
+  // Resolving the destination kind must not hydrate a long transcript before
+  // the chat loader has a chance to request its bounded opening page.
+  const destination = window.api.history.supportsPaging === true
+    ? window.api.history.list().then(items => items.find(item => item.id === convId)
+      || window.api.history.loadPage(convId, { limit: 1 }))
+    : window.api.history.load(convId);
+  Promise.resolve(destination)
     .then((conv) => {
       if (navigationIntent !== pageNavigationVersion) return false;
       if (!conv) {
@@ -3078,6 +3509,38 @@ window.addEventListener('relay:focus-interaction', (event) => {
     }
   })();
 });
+
+if (window.api.history?.onBackgroundTurnChanged) {
+  let loading = false;
+  const duringLoad = new Map();
+  const merge = (snapshot, render) => {
+    const live = runs.get(snapshot.conversationId)?.turn;
+    if (live?.runId === snapshot.runId && live.ts === snapshot.turnTs) mergeTurnBackgroundSnapshot(live, snapshot);
+    if (currentConv?.id !== snapshot.conversationId) return;
+    const turns = currentConv.turns || [];
+    const index = turns.findIndex(turn => turn?.runId === snapshot.runId);
+    if (index < 0 || turns[index].ts !== snapshot.turnTs
+      || turns.some((turn, i) => i !== index && turn?.runId === snapshot.runId)) return;
+    const target = turns[index];
+    if (target !== live) mergeTurnBackgroundSnapshot(target, snapshot);
+    if (render && activeView === 'chat') refreshBackgroundTurn(target, index);
+  };
+  window.api.history.onBackgroundTurnChanged(snapshot => {
+    if (!snapshot?.conversationId || !snapshot.runId || !snapshot.turnTs) return;
+    // A history load can be awaiting delivery hydration or session metadata.
+    // Replay receipts seen during that read into the newly mounted snapshot.
+    if (loading) {
+      const key = JSON.stringify([snapshot.conversationId, snapshot.runId, snapshot.turnTs]);
+      duringLoad.set(key, { ...duringLoad.get(key), ...snapshot });
+    }
+    merge(snapshot, true);
+  });
+  window.addEventListener('relay:conversation-changed', event => {
+    loading = !!event.detail?.loading;
+    if (!loading) for (const snapshot of duringLoad.values()) merge(snapshot, false);
+    duringLoad.clear();
+  });
+}
 
 // Quick chat writes its own history; opening Relay never resubmits the prompt.
 if (window.api.mini && window.api.mini.onOpenConversation) {
@@ -3158,10 +3621,25 @@ function handleClaudeEvent(evt) {
 
   const output = outputStateForRun(run);
   const previousOrder = output.eventOrder;
-  window.RelayAssistantOutput.ingest(output, evt);
+  const projection = run.activityProjection;
+  window.RelayAssistantOutput.ingest(output, evt, projection?.changedMessages);
   if (output.eventOrder === previousOrder) return;  // 重放重叠帧已归并，不再重复追加子任务详情。
 
   const childOutput = !!window.RelayAssistantOutput.owner(evt);
+  if (projection) {
+    const ordinaryDelta = evt.type === 'stream_event' && evt.event?.type === 'content_block_delta'
+      && ['text_delta', 'thinking_delta', 'input_json_delta'].includes(evt.event.delta?.type);
+    const textFrame = evt.type === 'stream_event' && (['message_start', 'message_delta', 'message_stop', 'content_block_stop'].includes(evt.event?.type)
+      || evt.event?.type === 'content_block_start' && evt.event.content_block?.type === 'text');
+    const fullProse = evt.type === 'assistant' && !childOutput && !evt.supersedes?.length
+      && Array.isArray(evt.message?.content) && evt.message.content.every(block => block.type === 'text');
+    const progressingTask = evt.type === 'system' && evt.subtype === 'task_progress' && run.activityState?._tasks.get(evt.task_id);
+    const agentProgress = progressingTask?.status === 'running' && window.RelayActivity.isSubagent(progressingTask);
+    if (!evt.relay_diagnostics && (ordinaryDelta || textFrame || fullProse || evt.type === 'tool_progress' && !evt.task_id
+        || agentProgress || evt.type === 'system' && evt.subtype === 'thinking_tokens')) {
+      projection.pending = true;
+    } else run.activityProjection = null;
+  }
   // 子任务的终态和会话信息不能结束主任务或覆盖主会话 ID。
   if (childOutput && (['result', 'job-done', 'stderr', 'raw'].includes(evt.type)
       || (evt.type === 'system' && evt.subtype === 'init'))) return;
@@ -3172,7 +3650,7 @@ function handleClaudeEvent(evt) {
     for (const [index, activityEvent] of activityEventsForClaudeEvent(evt, run.activityState).entries()) {
       window.RelayActivity.ingest(run.activityState, {
         ...activityEvent, presentation_order: outputStateForRun(run).eventOrder + index / 1000,
-      });
+      }, run.activityProjection);
     }
     if (run.recoveryOnly && Number.isFinite(evt.relay_recovery_at)) {
       for (const item of run.activityState.items) for (const key of ['startedAt', 'endedAt']) {
@@ -3312,8 +3790,8 @@ function appendMessageTime(el, ts) {
 }
 
 function appendMessage(role, text, files, meta = null) {
-  const welcome = document.querySelector('.welcome');
-  if (welcome) welcome.remove();
+  const welcome = messagesEl.firstElementChild;
+  if (welcome?.classList.contains('welcome')) welcome.remove();
 
   const el = document.createElement('div');
   el.className = `message ${role}`;
@@ -3339,6 +3817,9 @@ function appendMessage(role, text, files, meta = null) {
     if (role === 'user' && Array.isArray(files) && files.length) {
       el.appendChild(renderMsgAttachments(files));
     }
+    if (role === 'user' && meta?.conversationReferences?.length) {
+      window.RelayConversationReferences.renderSent(el, meta.conversationReferences);
+    }
     const bubble = document.createElement('div');
     bubble.className = 'bubble';
     bubble.textContent = text || '';
@@ -3348,7 +3829,7 @@ function appendMessage(role, text, files, meta = null) {
     }
     if (role === 'user') appendMessageTime(el, meta && meta.ts);
   }
-  messagesEl.appendChild(el);
+  messagesEl.insertBefore(el, messagesEl.historyInsertionPoint || null);
   scrollToBottom();
   return el;
 }
@@ -3418,7 +3899,7 @@ function flushStreamRender() {
 
 function renderRunOutput(run) {
   const output = outputStateForRun(run);
-  const text = output.status === 'complete' ? output.final || '' : '';
+  const text = window.RelayAssistantOutput.displayText(output);
   let bubble = run.outputBubble;
   if (!text) {
     if (bubble && bubble.isConnected) {
@@ -3435,7 +3916,7 @@ function renderRunOutput(run) {
     run.outputBubble = bubble;
     bubble.dataset.turn = String(run.turnIndex ?? 0);
   }
-  window.RelayTurnDeliveryReferences?.stampOwner(bubble, run.convId, run.turn, run.turnIndex);
+  window.RelayTurnDeliverables?.stampOwner(bubble, run.convId, run.turn, run.turnIndex);
   currentAssistantBubble = bubble;
   bubble.dataset.raw = text;
   // Render the confirmed body once, then install final-answer actions.
@@ -3534,6 +4015,7 @@ function stopFollowingMessages() {
 function noteBottomScrollIntent(direction) {
   if (activeView !== 'chat' || !direction) return;
   bottomScrollIntent = direction;
+  window.relayHistoryReading?.input(direction);
   lastMessageScrollTop = messagesEl.scrollTop;
   if (direction < 0) stickToBottom = false; // Cancel an already queued auto-scroll too.
   else if (direction === 1 && isNearBottom()) stickToBottom = true;
@@ -3636,6 +4118,37 @@ function buildContextPreamble(turns, conversation = null) {
   return window.RelayConversationContext.build({ ...conversation, turns }, { turnIndex: Array.isArray(turns) ? turns.length : 0 });
 }
 
+async function readFullChatSnapshot(conv) {
+  const full = await window.api.history.load(conv.id);
+  if (!full || full.id !== conv.id || full.historyRevision !== conv.historyRevision
+      || full.historyTailRevision !== conv.historyTailRevision) {
+    throw new Error('对话记录已变化，请重新打开后再试');
+  }
+  return full;
+}
+
+window.relayHistoryReading = window.RelayHistoryReading.create({
+  host: messagesEl, conversation: () => currentConv, visible: () => activeView === 'chat',
+  following: () => stickToBottom, stopFollowing: stopFollowingMessages, scrollIntent: () => bottomScrollIntent,
+  read: (id, options) => window.api.history.loadPage(id, options), toast: showToast,
+  refreshIndex(start, end) {
+    for (let i = start; i < end; i++) {
+      const key = conversationIndexKeysEl?.children[i];
+      if (!key) continue;
+      key.dataset.label = conversationTurnQuestion(currentConv.turns[i]);
+      key.setAttribute('aria-label', `跳转到：${key.dataset.label}`);
+    }
+    scheduleConversationIndexUpdate();
+  },
+  render(conv, start, end, before) {
+    // A historical page can arrive while the last assistant bubble is streaming.
+    const liveBubble = currentAssistantBubble;
+    messagesEl.historyInsertionPoint = before;
+    try { for (let i = start; i < end; i++) renderHistoryTurn(conv, i, null, -1); }
+    finally { currentAssistantBubble = liveBubble; messagesEl.historyInsertionPoint = null; }
+  },
+});
+
 // ─────────────────────────────────────────
 // 发送 / 中止
 // ─────────────────────────────────────────
@@ -3644,6 +4157,13 @@ async function send(options = null) {
   const sourceOwner = composerDraftOwner;
   const sourceDraft = readComposerDraft();
   const explicit = !!(options && typeof options === 'object' && options.explicit === true);
+  const selection = pendingClaudeRuntimeSelection;
+  if (selection && selection.conv === currentConv) {
+    if (!await selection.promise) return { ok: false, error: '模型设置未生效' };
+    if (currentConv !== selection.conv || sourceOwner !== composerDraftOwner
+        || claudeRuntimeUIRevision !== selection.revision) return { ok: false, error: '对话或模型已切换' };
+    if (!explicit && !composerMatchesSupplement(sourceDraft)) return { ok: false, error: '草稿已更新' };
+  }
   const pendingSupplement = !explicit && currentConv && supplementDrafts.get(currentConv.id);
   if (pendingSupplement && composerMatchesSupplement(pendingSupplement)) {
     return submitComposerSupplement(pendingSupplement, currentConv.id);
@@ -3654,8 +4174,13 @@ async function send(options = null) {
       || isConvRunning(currentConv.id))) return { ok: false, error: '暂停任务已变化，请重新打开对话后继续' };
   let prompt = wantsResume ? window.RelayTaskContinuity.RESUME_PROMPT : String(explicit ? options.prompt || '' : sourceDraft.prompt).trim();
   const sourceFiles = (explicit && Array.isArray(options.files) ? options.files : sourceDraft.files).map(file => ({ ...file }));
+  const references = explicit ? options.conversationReferences : sourceDraft.conversationReferences;
+  const referenceFields = references?.length ? { conversationReferences: references } : {};
   // 允许「纯附件」发送(有文件即可,文字可为空)
-  if (!prompt && !sourceFiles.length) return { ok: false, error: '没有可发送的内容' };
+  if (!prompt && !sourceFiles.length) {
+    if (references?.length) showToast('请输入想结合引用讨论的问题');
+    return { ok: false, error: '没有可发送的内容' };
+  }
   if (currentConv && isConvRunning(currentConv.id)) return steerCurrent(options);
   if (permissionMutation) { showToast('正在更新权限，请稍后发送'); return { ok: false, error: '权限正在更新' }; }
   const permissionTarget = currentConv;
@@ -3673,7 +4198,7 @@ async function send(options = null) {
     goalExplicit = executionMode.kind === 'goal';
     if (!await setComposerExecutionMode(executionMode)) return { ok: false, error: '模式切换失败' };
     if (sourceOwner !== composerDraftOwner) return { ok: false, error: '对话已切换' };
-    if (!prompt && !sourceFiles.length) { if (!explicit && composerMatchesSupplement(sourceDraft)) { inputEl.value = ''; autoGrowInput(); } return { ok: false, modeSelected: true }; }
+    if (!prompt && !sourceFiles.length) { if (!explicit && composerMatchesSupplement(sourceDraft)) { inputEl.value = ''; syncComposerAction(); } return { ok: false, modeSelected: true }; }
   }
   if (executionMode.kind === 'goal' && (!prompt || prompt.length > 4000)) {
     showToast('请用 1–4000 个字符说明目标和完成条件'); return { ok: false, error: '目标长度无效' };
@@ -3719,13 +4244,12 @@ async function send(options = null) {
   let promptToSend = prompt;
   let switchNotice = null;
   let needCarryContext = false;
+  const beforeAppend = currentConv && { ...currentConv };
   const carryContextReason = currentConv && currentConv.carryContextOnNextTurn;
   const carryContextPending = !!carryContextReason;
   if (carryContextPending) {
     // 工具重载、服务商切换和显式重试都会刻意放弃旧 Claude session；
     // 对话连续性由 Relay 把历史作为文本上下文带入。
-    currentSessionId = null;
-    currentConv.sessionId = null;
     needCarryContext = true;
     switchNotice = carryContextReason === 'mcp'
       ? '已在全新 Claude 会话中重新加载 MCP（已带上前面的对话继续）'
@@ -3733,17 +4257,13 @@ async function send(options = null) {
         ? `已切换到「${currentTier().label}」对应的服务商（已带上前面的对话继续）`
         : '已在全新会话中继续（已带上前面的对话）');
   }
-  if (currentConv && currentSessionId && selectedProviderRoute
+  if (!needCarryContext && currentConv && currentSessionId && selectedProviderRoute
       && !conversationSessionMatchesRoute(currentConv, selectedProviderRoute, currentModel)) {
-    currentSessionId = null;
-    currentConv.sessionId = null;
     needCarryContext = true;
     switchNotice = `已切换到「${currentTier().label}」对应的服务商（已带上前面的对话继续）`;
   }
-  if (currentConv && currentSessionId &&
+  if (!needCarryContext && currentConv && currentSessionId &&
       currentConv.sessionModel && currentConv.sessionModel !== currentModel) {
-    currentSessionId = null;
-    currentConv.sessionId = null;
     needCarryContext = true;
     switchNotice = `已切换到「${currentTier().label}」模型（已带上前面的对话继续）`;
   }
@@ -3756,9 +4276,7 @@ async function send(options = null) {
   //   注:不限定 plain 模式 —— agent 模式同样按 cwd 分桶,一样会漂移。
   const prevDirPath = (currentConv && currentConv.workingDir && currentConv.workingDir.path) || null;
   const nowDirPath  = (currentWorkingDir && currentWorkingDir.path) || null;
-  if (currentConv && currentSessionId && prevDirPath !== nowDirPath) {
-    currentSessionId = null;
-    currentConv.sessionId = null;
+  if (!needCarryContext && currentConv && currentSessionId && prevDirPath !== nowDirPath) {
     needCarryContext = true;
     const label = nowDirPath ? `「${currentWorkingDir.name || nowDirPath}」` : '默认目录';
     switchNotice = `工作目录已切换到 ${label}，已在新目录重新开始（已带上前面的对话继续）`;
@@ -3766,7 +4284,24 @@ async function send(options = null) {
 
   // 任一种切换命中,都把前文 preamble 拼进本轮 prompt（只拼一次,避免叠加）
   if (needCarryContext) {
-    const ctx = buildContextPreamble(currentConv.turns, currentConv);
+    let history = currentConv;
+    if (history.turns.some(turn => turn?.$historyStub)) {
+      try {
+        history = await readFullChatSnapshot(currentConv);
+      } catch (error) {
+        showToast(error.message);
+        return { ok: false, error: error.message };
+      }
+      if (permissionTarget !== currentConv || permissionView !== permissionViewRevision
+          || sourceOwner !== composerDraftOwner || runtimeModelForValue(currentModel) !== modelToSend
+          || (currentWorkingDir?.path || null) !== nowDirPath || currentConv.historyRevision !== history.historyRevision
+          || isConvRunning(currentConv.id) || pendingConversationSends.has(currentConv.id)) {
+        return { ok: false, error: '对话已变化，请重新发送' };
+      }
+    }
+    const ctx = buildContextPreamble(history.turns, history);
+    currentSessionId = null;
+    currentConv.sessionId = null;
     if (ctx) promptToSend = `${ctx}\n\n${prompt || ''}`.trim();
   }
   if (skillForTurn) {
@@ -3790,25 +4325,28 @@ async function send(options = null) {
   if (consumeComposer) {
     attachedFiles = [];
     renderAttachments();
+    if (references?.length) setDraftReferences([]);
   }
 
   const turnIndex = currentConv && Array.isArray(currentConv.turns) ? currentConv.turns.length : 0;
   const turnAnchor = appendConversationTurnAnchor(turnIndex);
   if (switchNotice) appendMessage('system', switchNotice);
   const turnTs = new Date(segmentStartedAt).toISOString();
-  const userMessageEl = wantsResume ? null : appendMessage('user', displayPrompt, filesToSend, { ts: turnTs });
+  const userMessageEl = wantsResume ? null : appendMessage('user', displayPrompt, filesToSend, { ts: turnTs, ...referenceFields });
   if (userMessageEl) userMessageEl.dataset.turn = String(turnIndex);
   if (consumeComposer) {
     inputEl.value = '';
     setSelectedQuickSkill(null);  // 快捷技能仅消费一次，避免下一轮误用
     hideSkillQuickPopup();
-    autoGrowInput();   // 发送后缩回去
+    syncComposerAction();
   }
   scrollToBottom(true);   // 自己刚发的消息,无条件滚到底
+  window.relayHistoryReading?.showLatest();
   currentAssistantBubble = null;
 
   const turn = {
     user: displayPrompt, taskRun, inputKind, runId: clientRunId,
+    ...referenceFields,
     assistant: '',
     thinkingList: [],
     files: filesToSend,
@@ -3858,6 +4396,7 @@ async function send(options = null) {
   currentConv.executionMode = executionMode;
   const pendingTurn = {
     executionMode, taskRun, inputKind,
+    ...referenceFields,
     user: displayPrompt,
     assistant: '',         // 占位,稍后由 finishRun 填充
     thinking: null,
@@ -3885,11 +4424,17 @@ async function send(options = null) {
   let savePromise;
   let placeholderPersisted = false;
   try {
-    savePromise = window.api.history.save(sentConv);
+    const creating = needsPermissionBinding && !sentConv.updatedAt;
+    savePromise = creating ? window.api.history.save(sentConv)
+      : window.RelayHistoryWrites.append(sentConv, turnIndex, beforeAppend);
     pendingConversationSaves.set(convId, savePromise);
     const saved = await savePromise;
     if (!saved || saved.error || saved.id !== convId) throw new Error(saved && saved.error || '对话保存结果无效');
     sentConv.updatedAt = saved.updatedAt;
+    if (creating && saved.historyRevision) {
+      sentConv.historyRevision = saved.historyRevision;
+      sentConv.historyTailRevision = saved.historyTailRevision;
+    }
     placeholderPersisted = true;
     // Bind the visible draft choice before any SDK call. Another window may
     // have changed the default while this draft was being composed.
@@ -3907,14 +4452,18 @@ async function send(options = null) {
     if (pendingConversationSaves.get(convId) === savePromise) pendingConversationSaves.delete(convId);
     const pendingIndex = sentConv.turns.indexOf(pendingTurn);
     if (pendingIndex >= 0) sentConv.turns.splice(pendingIndex, 1);
-    if (placeholderPersisted) {
+    if (placeholderPersisted && pendingIndex >= 0) {
       // Permission binding can fail after history was saved. Remove the
       // unlaunched placeholder while keeping this conversation's send gate.
-      try { await window.api.history.save(sentConv); } catch (_) {}
+      try {
+        await window.RelayHistoryWrites.save(sentConv, { baseTurnCount: turnIndex + 1, turnCount: turnIndex,
+          turns: [{ index: turnIndex, expectedRunId: clientRunId, expectedTs: turn.ts, remove: true }] });
+      } catch (_) {}
     }
     setPendingConversationSend(convId, false);
     if (consumeComposer) restoreFailedComposerDraft(sourceOwner, sourceDraft);
     const message = `对话保存失败：${error && error.message || '请稍后重试'}`;
+    if (error?.code === 'HISTORY_DELTA_CONFLICT') pendingConversationViewReloads.add(`chat:${convId}`);
     if (currentConv === sentConv) {
       if (userMessageEl) userMessageEl.remove();
       if (turnAnchor) turnAnchor.remove();
@@ -3939,12 +4488,14 @@ async function send(options = null) {
   // 若此时没有 jobId → convId 映射，旧逻辑会把这些事件当成“迟到事件”直接丢掉。
   const taskContextForRun = {
     ...((explicit && options.taskContext) || {}),
+    ...referenceFields,
     turnRef: { index: turnIndex, ts: turnTs },
     taskStartedAt: segmentStartedAt, taskRun, ...(inputKind ? { inputKind } : {}),
   };
   const run = {
     jobId: clientRunId,
     convId,
+    historySnapshot: new WeakRef(sentConv),
     sessionId: resumeSessionId,
     nativeFork: !!sentConv.pendingSdkFork,
     resumedPauseId, carryContextReason, taskRun,
@@ -3988,12 +4539,13 @@ async function send(options = null) {
     return { ok: !!result && !result.error, settled: true, runId: clientRunId, conversationId: convId };
   }
 
+  if (result?.memoryInstruction) captureLaunchMemoryInstruction(run, sentConv, turnIndex, result.memoryInstruction);
   if (!result || result.error) {
     run.launchError = result && result.error || '任务启动失败';
     if (runs.get(convId) === run) runs.delete(convId);
     jobToConv.delete(clientRunId);
-    const failedTurn = sentConv.turns && sentConv.turns.find(item => item.runId === clientRunId);
-    if (failedTurn) {
+    const failedTurn = sentConv.turns?.[turnIndex];
+    if (failedTurn?.runId === clientRunId) {
       failedTurn.error = run.launchError;
       failedTurn.status = 'error';
       if (turn.activityState && window.RelayActivity) {
@@ -4004,7 +4556,12 @@ async function send(options = null) {
           sentConv.paused = { runId: clientRunId, at: new Date(failedTurn.taskRun.segmentFinishedAt).toISOString() };
         }
       }
-      try { await window.api.history.save(sentConv); } catch (_) {}
+      try {
+        await window.RelayHistoryWrites.patchTurn(sentConv, turnIndex, failedTurn, {
+          error: failedTurn.error, status: failedTurn.status,
+          ...(failedTurn.activity ? { activity: failedTurn.activity, taskRun: failedTurn.taskRun } : {}),
+        }, [], sentConv.paused?.runId === clientRunId ? { paused: sentConv.paused } : {});
+      } catch (_) {}
     }
     // spawn 失败 / 超并发上限:只影响这一条,回滚 UI(若仍在看这个会话)
     if (currentConv && currentConv.id === convId) {
@@ -4023,8 +4580,11 @@ async function send(options = null) {
   if (!run.finishing && (consumeContext || consumePaused)) {
     if (consumePaused) delete sentConv.paused;
     if (consumeContext) delete sentConv.carryContextOnNextTurn;
-    if (runs.get(convId) === run) {
-      const resetSaved = await window.api.history.save(sentConv);
+    if (window.api.history.supportsDelta === true || runs.get(convId) === run) {
+      const resetSaved = await window.RelayHistoryWrites.save(sentConv, {
+        clearPausedRunId: consumePaused ? pausedRunToConsume : undefined,
+        clearCarryContextReason: consumeContext ? carryContextReason : undefined,
+      });
       sentConv.updatedAt = resetSaved.updatedAt;
     } else {
       // 极快任务可能在 invoke 返回前就已完成。此时重新读取终态记录，只删除一次性标记，
@@ -4062,10 +4622,36 @@ async function resumeBrowserFeedbackForSubmission(draft, conversationId, isCurre
 }
 function readComposerDraft() {
   return { prompt: inputEl.value, files: attachedFiles.map(file => ({ ...file })),
+    conversationReferences: composerDraftOwner.conversationReferences || [],
     browserFeedbackResumes: window.RelayBrowserFeedback?.retainResumes(composerDraftOwner, inputEl.value) || [],
     skill: selectedQuickSkill ? { ...selectedQuickSkill } : null,
     selectionStart: inputEl.selectionStart, selectionEnd: inputEl.selectionEnd,
     scrollTop: inputEl.scrollTop || 0 };
+}
+function editConversationReferences(editingId) {
+  const owner = composerDraftOwner;
+  window.RelayConversationReferences.pick({
+    references: owner.conversationReferences || [], editingId, excludeId: currentConv?.id || workspaceDraftId,
+    onConfirm(references) {
+      if (composerDraftOwner !== owner || activeView !== 'chat') return;
+      setDraftReferences(references);
+      syncComposerAction();
+    },
+  });
+}
+function setDraftReferences(references) {
+  composerDraftOwner.conversationReferences = references;
+  renderDraftReferences();
+}
+function renderDraftReferences() {
+  window.RelayConversationReferences?.renderDraft($('composerConversationRefs'), composerDraftOwner.conversationReferences || [], {
+    edit: editConversationReferences,
+    remove(id) {
+      setDraftReferences(composerDraftOwner.conversationReferences.filter(ref => ref.conversationId !== id));
+      syncComposerAction();
+      inputEl.focus();
+    },
+  });
 }
 function captureComposerDraft() {
   const draft = readComposerDraft();
@@ -4079,7 +4665,8 @@ function renderComposerDraft() {
   inputEl.value = composerDraftOwner.prompt || '';
   attachedFiles = (composerDraftOwner.files || []).map(file => ({ ...file }));
   setSelectedQuickSkill(composerDraftOwner.skill || null);
-  renderAttachments(); hideSkillQuickPopup(); autoGrowInput();
+  renderAttachments(); hideSkillQuickPopup();
+  renderDraftReferences();
   if (Number.isInteger(composerDraftOwner.selectionStart)) {
     inputEl.setSelectionRange(composerDraftOwner.selectionStart, composerDraftOwner.selectionEnd);
   }
@@ -4091,6 +4678,7 @@ function activateComposerDraft(conversationId = null) {
   const next = conversationId ? composerDrafts.get(conversationId) || {} : {};
   if (conversationId) composerDrafts.set(conversationId, next);
   if (next === composerDraftOwner) return;
+  window.RelayConversationReferences?.close();
   composerDraftOwner = next;
   renderComposerDraft();
 }
@@ -4099,7 +4687,7 @@ function bindComposerDraft(conversationId) {
 }
 function restoreFailedComposerDraft(owner, draft) {
   if (owner === composerDraftOwner) captureComposerDraft();
-  if ((owner.prompt || '').trim() || owner.files?.length || owner.skill) return;
+  if ((owner.prompt || '').trim() || owner.files?.length || owner.skill || owner.conversationReferences?.length) return;
   Object.assign(owner, draft, { files: draft.files.map(file => ({ ...file })) });
   if (owner === composerDraftOwner) renderComposerDraft();
 }
@@ -4107,9 +4695,14 @@ function sameComposerContent(left, right) {
   if (!left || !right || String(left.prompt || '').trim() !== String(right.prompt || '').trim()) return false;
   const fileKey = files => JSON.stringify((files || []).map(file => [file.path, file.name, file.ext, file.size, !!file.isDirectory]));
   const skillKey = skill => skill && (skill.callName || skill.name) || '';
-  return fileKey(left.files) === fileKey(right.files) && skillKey(left.skill) === skillKey(right.skill);
+  return fileKey(left.files) === fileKey(right.files) && skillKey(left.skill) === skillKey(right.skill)
+    && sameDraftReferences(left, right);
 }
 
+function sameDraftReferences(left, right) {
+  return left.conversationReferences === right.conversationReferences
+    || JSON.stringify(left.conversationReferences || []) === JSON.stringify(right.conversationReferences || []);
+}
 function composerMatchesSupplement(draft) {
   return sameComposerContent(readComposerDraft(), draft);
 }
@@ -4117,7 +4710,7 @@ function composerMatchesSupplement(draft) {
 function sameRecoveredSupplementContent(left, right) {
   return !!left && !!right && String(left.prompt || '') === String(right.prompt || '')
     && JSON.stringify(left.files || []) === JSON.stringify(right.files || [])
-    && JSON.stringify(left.skill || null) === JSON.stringify(right.skill || null);
+    && JSON.stringify(left.skill || null) === JSON.stringify(right.skill || null) && sameDraftReferences(left, right);
 }
 
 function clearDeliveredSupplementComposer(run, input) {
@@ -4128,7 +4721,7 @@ function clearDeliveredSupplementComposer(run, input) {
   const unchanged = sameRecoveredSupplementContent(owner, source);
   delete owner.supplementSource;
   if (!unchanged) return;
-  Object.assign(owner, { prompt: '', files: [], skill: null });
+  Object.assign(owner, { prompt: '', files: [], skill: null, conversationReferences: [] });
   if (current) renderComposerDraft();
 }
 
@@ -4136,26 +4729,30 @@ function clearSupplementComposer(draft, convId) {
   if (!currentConv || currentConv.id !== convId) {
     const saved = composerDrafts.get(convId);
     if (sameComposerContent(saved, draft)) {
-      Object.assign(saved, { prompt: '', files: [], skill: null });
+      Object.assign(saved, { prompt: '', files: [], skill: null, conversationReferences: [] });
       delete saved.supplementSource;
     }
     return;
   }
   if (!composerMatchesSupplement(draft)) return;
   inputEl.value = ''; attachedFiles = []; renderAttachments();
-  setSelectedQuickSkill(null); hideSkillQuickPopup(); autoGrowInput(); captureComposerDraft();
+  if (draft.conversationReferences?.length) setDraftReferences([]);
+  setSelectedQuickSkill(null); hideSkillQuickPopup(); captureComposerDraft();
 }
 
 function restoreSupplementComposerDraft(convId) {
   // Each recovered input is reconciled only with its owning conversation.
   const draft = convId && supplementDrafts.get(convId);
-  if (!draft || draft.composerSubmitting || inputEl.value.trim() || attachedFiles.length || selectedQuickSkill) return;
+  if (!draft || draft.composerSubmitting || inputEl.value.trim() || attachedFiles.length || selectedQuickSkill
+      || composerDraftOwner.conversationReferences?.length) return;
   inputEl.value = draft.prompt || '';
   attachedFiles = (draft.files || []).map(file => ({ ...file })); renderAttachments();
-  setSelectedQuickSkill(draft.skill || null); autoGrowInput();
+  setSelectedQuickSkill(draft.skill || null);
+  if (draft.conversationReferences?.length) setDraftReferences(draft.conversationReferences);
   const owner = captureComposerDraft();
   owner.supplementSource = { convId, jobId: draft.jobId, sourceMessageId: draft.sourceMessageId || draft.messageId,
-    prompt: owner.prompt, files: owner.files.map(file => ({ ...file })), skill: owner.skill ? { ...owner.skill } : null };
+    prompt: owner.prompt, files: owner.files.map(file => ({ ...file })), skill: owner.skill ? { ...owner.skill } : null,
+    conversationReferences: owner.conversationReferences };
   // Confirmed undelivered input is now an ordinary editable composer draft.
   // Uncertain receipts keep their stable ID until the original run is reconciled.
   if (draft.sendAsNew) supplementDrafts.delete(convId);
@@ -4176,13 +4773,15 @@ async function submitComposerSupplement(draft, convId) {
 // 全局兼容标记(部分旧代码可能引用);真正的运行态以 runs 为准。
 function setRunning(running) {
   isRunning = !!(running != null ? running : currentConv && isConvRunning(currentConv.id));
+  window.relaySkillUseReminder?.sync();
   const convId = currentConv && currentConv.id;
   const control = convId && conversationControls.get(convId);
   const controlling = !!control;
   getProjectComposer()?.sync();
   if (!controlling) restoreSupplementComposerDraft(convId);
   syncComposerAction();
-  if (btnModelSwitch) btnModelSwitch.disabled = isRunning || controlling;
+  if (btnModelSwitch) btnModelSwitch.disabled = isRunning || controlling
+    || !!(currentConv && pendingClaudeRuntimeSelection?.conv === currentConv);
   syncMcpReconnectButtons(isRunning || controlling);
   syncPermissionControl();
   syncContextUsagePolling();
@@ -4190,7 +4789,7 @@ function setRunning(running) {
 function syncRunningUI() { setRunning(currentConv && isConvRunning(currentConv.id)); }
 
 function syncComposerAction() {
-  const hasDraft = !!inputEl.value.trim() || attachedFiles.length > 0;
+  const hasDraft = !!inputEl.value.trim() || attachedFiles.length > 0 || !!composerDraftOwner.conversationReferences?.length;
   const stopping = isRunning && !hasDraft;
   const resuming = !isRunning && !!(currentConv && currentConv.paused) && !hasDraft;
   sendBtn.classList.toggle('is-stop', stopping);
@@ -4203,7 +4802,7 @@ function syncComposerAction() {
 
 function submitComposer(options = null) {
   if (currentConv && conversationControls.has(currentConv.id)) return;
-  const hasDraft = !!inputEl.value.trim() || attachedFiles.length > 0;
+  const hasDraft = !!inputEl.value.trim() || attachedFiles.length > 0 || !!composerDraftOwner.conversationReferences?.length;
   if (!hasDraft && (isRunning || currentConv && currentConv.paused)) return pauseCurrent();
   return send(options);
 }
@@ -4340,7 +4939,7 @@ function appendSupplementMessage(input, turnIndex, before = null) {
   let el = [...messagesEl.querySelectorAll('.message.user[data-supplement-id]')]
     .find(node => node.dataset.supplementId === input.id);
   if (!el) {
-    el = appendMessage('user', input.text, input.files, { ts: input.ts });
+    el = appendMessage('user', input.text, input.files, { ts: input.ts, conversationReferences: input.conversationReferences });
     el.dataset.supplementId = input.id;
     el.dataset.messageKey = 'supplement:' + input.id;
     el.dataset.turn = String(turnIndex ?? 0);
@@ -4386,7 +4985,8 @@ function applyRunSupplement(run, input) {
       draft.sendAsNew = true;
     }
   } else if (draft && accepted.status === 'applied' && draft.jobId === run.jobId && draft.sourceMessageId === input.id
-      && sameRecoveredSupplementContent(draft, { prompt: accepted.text || '', files: accepted.files, skill: accepted.skill })) {
+      && sameRecoveredSupplementContent(draft, { prompt: accepted.text || '', files: accepted.files, skill: accepted.skill,
+        conversationReferences: accepted.conversationReferences })) {
     supplementDrafts.delete(run.convId);
   }
   if (!draft && ['rejected', 'canceled'].includes(accepted.status)
@@ -4396,6 +4996,7 @@ function applyRunSupplement(run, input) {
     supplementDrafts.set(run.convId, {
       jobId: run.jobId, messageId: newClientRunId(), sourceMessageId: input.id, prompt: accepted.text || '',
       files: (accepted.files || []).map(file => ({ ...file })), skill: accepted.skill || null, sendAsNew: true,
+      ...(accepted.conversationReferences?.length ? { conversationReferences: accepted.conversationReferences } : {}),
     });
     if (currentConv && currentConv.id === run.convId) syncRunningUI();
   }
@@ -4414,6 +5015,7 @@ async function steerCurrent(options = null) {
   if (conversationControls.has(convId)) return { ok: false, pending: true };
   const explicit = !!(options && options.explicit);
   const feedbackDraft = !explicit ? readComposerDraft() : null, feedbackOwner = composerDraftOwner;
+  const references = explicit ? options.conversationReferences : feedbackDraft.conversationReferences;
   if (explicit && options.jobId && options.jobId !== run.jobId) return { ok: false, pending: true };
   // Flush buffered tokens before capturing the send boundary. The first segment
   // must match the text visible when the user submits, even within our throttle.
@@ -4424,6 +5026,7 @@ async function steerCurrent(options = null) {
       || window.RelaySupplementTimeline.capture(outputStateForRun(run)),
     messageId: explicit && options.messageId || newClientRunId(),
     prompt: String(explicit ? options.prompt || '' : inputEl.value).trim(),
+    ...(references?.length ? { conversationReferences: references } : {}),
     files: (explicit && Array.isArray(options.files) ? options.files : attachedFiles).map(file => ({ ...file })),
     skill: explicit && Object.prototype.hasOwnProperty.call(options, 'skill') ? options.skill : selectedQuickSkill,
     followUpMode: explicit && ['steer', 'queue'].includes(options.followUpMode) ? options.followUpMode
@@ -4433,7 +5036,8 @@ async function steerCurrent(options = null) {
   supplementDrafts.set(convId, draft);
   if (!explicit) {
     inputEl.value = ''; attachedFiles = []; renderAttachments();
-    setSelectedQuickSkill(null); hideSkillQuickPopup(); autoGrowInput();
+    if (references?.length) setDraftReferences([]);
+    setSelectedQuickSkill(null); hideSkillQuickPopup();
   }
   const operation = Promise.resolve().then(async () => {
     // Resume only the exact feedback the user submitted, after all input validation.
@@ -4537,16 +5141,6 @@ inputEl.addEventListener('keydown', (e) => {
   }
 });
 
-// 输入框自适应高度(豆包式:输入越多越高,到一定高度后内部滚动)
-function autoGrowInput() {
-  syncComposerAction();
-  inputEl.style.height = 'auto';
-  const max = 280;
-  const full = inputEl.scrollHeight;
-  inputEl.style.height = Math.min(full, max) + 'px';
-  // 只有内容超过最大高度时才显示滚动条,单行/未超高时隐藏
-  inputEl.style.overflowY = full > max ? 'auto' : 'hidden';
-}
 function composerPrewarmIntent() {
   if (activeView !== 'chat' || !providerRoutingLoaded || !currentConv?.id || !inputEl.value.trim()
       || ['agent', 'orchestrate'].includes(currentMode) || isConvRunning(currentConv.id)
@@ -4567,7 +5161,7 @@ window.relayComposerPrewarm = window.RelayComposerPrewarm.create({
   }),
 });
 inputEl.addEventListener('input', () => {
-  autoGrowInput();
+  syncComposerAction();
   window.relayComposerPrewarm.schedule();
 });
 
@@ -4792,7 +5386,7 @@ window.relayAddBrowserFeedback = item => {
   inputEl.value = result.draft.prompt;
   attachedFiles = result.draft.files;
   composerDraftOwner.browserFeedbackResumes = result.draft.browserFeedbackResumes;
-  renderAttachments(); autoGrowInput(); captureComposerDraft(); inputEl.focus();
+  renderAttachments(); captureComposerDraft(); inputEl.focus();
   return { ok: true };
 };
 
@@ -5397,9 +5991,11 @@ async function selectModelTier(tier) {
 
   const convId = changingConv && changingConv.id;
   if (!convId || !window.api.setClaudeRuntime) return;
-  const pendingSelection = { conv: changingConv, revision: requestRevision };
+  const { promise, resolve } = Promise.withResolvers();
+  const pendingSelection = { conv: changingConv, revision: requestRevision, promise };
   pendingClaudeRuntimeSelection = pendingSelection;
   btnModelSwitch.disabled = true;
+  let committed = false;
   try {
     const result = await window.api.setClaudeRuntime(
       convId, runtimeModelForValue(tier.value), nextEffort,
@@ -5409,7 +6005,8 @@ async function selectModelTier(tier) {
     if (!isCurrentSelection() || result?.stale) return;
     if (!result || !result.ok) throw new Error(result && result.message || '模型切换失败');
     let appliedEffort = Object.prototype.hasOwnProperty.call(result, 'effort') ? result.effort || null : nextEffort;
-    const persistedRouteChanged = !!(changingConv.sessionProviderId && result.providerId
+    const persistedRouteChanged = result.runtimePatch ? result.runtimePatch.carryContextOnNextTurn === 'provider'
+      : !!(changingConv.sessionProviderId && result.providerId
       && (changingConv.sessionProviderId !== result.providerId
         || Number(changingConv.sessionProviderRevision || 0) !== Number(result.providerRevision || 0)));
     if (result.restartRequired || persistedRouteChanged) {
@@ -5458,17 +6055,19 @@ async function selectModelTier(tier) {
       }
       updateModelSwitchUI();
     }
+    committed = true;
   } catch (e) {
-    if (isCurrentSelection()) {
+    if (isCurrentSelection()) showToast(e.message || '模型切换失败');
+  } finally {
+    if (!committed && isCurrentSelection()) {
       // A previous UI value may belong to another still-pending selection.
       // Roll back to the conversation's committed metadata instead.
       currentModel = changingConv.model || previousModel;
       currentEffort = changingConv.effort || null;
       updateModelSwitchUI();
-      showToast(e.message || '模型切换失败');
     }
-  } finally {
     if (pendingClaudeRuntimeSelection === pendingSelection) pendingClaudeRuntimeSelection = null;
+    resolve(committed);
     if (requestRevision === claudeRuntimeUIRevision) {
       btnModelSwitch.disabled = !!(currentConv && isConvRunning(currentConv.id));
     }
@@ -5488,9 +6087,11 @@ async function selectEffortLevel(level) {
 
   const convId = changingConv && changingConv.id;
   if (!convId || !window.api.setClaudeRuntime) return;
-  const pendingSelection = { conv: changingConv, revision: requestRevision };
+  const { promise, resolve } = Promise.withResolvers();
+  const pendingSelection = { conv: changingConv, revision: requestRevision, promise };
   pendingClaudeRuntimeSelection = pendingSelection;
   btnModelSwitch.disabled = true;
+  let committed = false;
   try {
     const result = await window.api.setClaudeRuntime(
       convId, runtimeModelForValue(changingModel), level,
@@ -5512,18 +6113,21 @@ async function selectEffortLevel(level) {
       currentEffort = changingConv.effort || null;
       updateModelSwitchUI();
     }
+    committed = true;
   } catch (e) {
-    if (isCurrentSelection()) {
+    if (isCurrentSelection()) showToast(e.message || '推理强度切换失败');
+  } finally {
+    if (!committed && isCurrentSelection()) {
+      currentModel = changingConv.model || changingModel;
       currentEffort = changingConv.effort || null;
       updateModelSwitchUI();
       if (modelPopup && modelPopup.classList.contains('show')) {
         modelPopupTransition = 'refresh';
         renderModelPopup();
       }
-      showToast(e.message || '推理强度切换失败');
     }
-  } finally {
     if (pendingClaudeRuntimeSelection === pendingSelection) pendingClaudeRuntimeSelection = null;
+    resolve(committed);
     if (requestRevision === claudeRuntimeUIRevision) {
       btnModelSwitch.disabled = !!(currentConv && isConvRunning(currentConv.id));
     }
@@ -5847,9 +6451,12 @@ function renderModelPopup() {
     if (previousBounds && (transition === 'forward' || transition === 'back')
         && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const nextBounds = pop.getBoundingClientRect();
+      // The incoming page already has its final height. Clip the reveal when
+      // it fits the viewport, so temporary overflow cannot move the rows.
+      const overflowY = pop.scrollHeight > pop.clientHeight ? 'auto' : 'hidden';
       modelPopupMorph = pop.animate([
-        { height: `${previousBounds.height}px`, top: `${previousBounds.top}px` },
-        { height: `${nextBounds.height}px`, top: `${nextBounds.top}px` },
+        { height: `${previousBounds.height}px`, top: `${previousBounds.top}px`, overflowY },
+        { height: `${nextBounds.height}px`, top: `${nextBounds.top}px`, overflowY },
       ], { duration: 220, easing: 'cubic-bezier(.22,.8,.2,1)' });
     }
     if (previousFocus) {
@@ -5970,6 +6577,31 @@ let imageConfigLoading = null;
 
 // 当前所在视图,用于历史侧边栏高亮哪条会话(避免聊天/创作的 active 互相串台)
 let activeView = 'chat';   // chat | create | library | scheduler | settings | plugins
+if (window.RelaySkillUseReminder && window.api.skillDrafts?.afterTurn) {
+  window.relaySkillUseReminder = window.RelaySkillUseReminder.create({
+    api: window.api.skillDrafts, mount: $('skillUseReminder'), storage: window.localStorage,
+    currentTask: () => {
+      const turn = currentConv?.turns?.at(-1);
+      return { conversationId: currentConv?.id, runId: turn?.runId, skill: turn?.skill };
+    },
+    visible: () => activeView === 'chat', foreground: () => !document.hidden && document.hasFocus(), running: () => isRunning,
+    place: el => { if (el.parentNode !== messagesEl) messagesEl.append(el); scrollToBottom(); },
+    watchVisible: callback => {
+      const observer = new IntersectionObserver(entries => {
+        if (entries.some(entry => entry.isIntersecting && entry.intersectionRatio >= 0.5)) callback();
+      }, { root: messagesEl, threshold: 0.5 });
+      observer.observe($('skillUseReminder'));
+      return () => observer.disconnect();
+    },
+    showDiff: openSkillDraftDiff, showTask: context => loadConversation(context.conversationId, { turnId: context.runId, side: 'user' }), toast: showToast,
+  });
+  window.api.skillDrafts.onEvent(event => window.relaySkillUseReminder.event(event));
+  window.addEventListener('relay:conversation-changed', event => window.relaySkillUseReminder.navigation(event.detail?.loading));
+  window.addEventListener('relay:view-changed', () => window.relaySkillUseReminder.sync());
+  window.addEventListener('focus', () => window.relaySkillUseReminder.sync());
+  window.addEventListener('blur', () => window.relaySkillUseReminder.sync());
+  document.addEventListener('visibilitychange', () => window.relaySkillUseReminder.sync());
+}
 let lastConversationView = 'chat';
 const pageScrollPositions = new WeakMap();
 let chatWasFollowingOutput = true;
@@ -5981,7 +6613,7 @@ function appViewElements() {
 }
 function syncPageNavigation() {
   document.querySelectorAll('[data-nav-view]').forEach((button) => {
-    const selected = button.dataset.navView === activeView;
+    const selected = button.dataset.navView === activeView && !(activeView === 'settings' && $('settingsModal')?.hasAttribute('data-project-memory'));
     button.classList.toggle('active', selected);
     if (selected) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
@@ -6005,6 +6637,7 @@ function showAppView(view, navigationIntent = null) {
   if (activeView === 'create' && view !== 'create') cvCaptureComposer({ persist: true });
   const navigationVersion = navigationIntent == null ? ++pageNavigationVersion : navigationIntent;
   if (changed && previous) {
+    if (activeView === 'chat') window.relayHistoryReading?.remember();
     previous.querySelectorAll('.messages, .workspace-page-body, .modal-body, .set-content, .set-nav, .sv-listbody, .sv-detail-column').forEach((el) => {
       pageScrollPositions.set(el, el.scrollTop);
     });
@@ -6012,9 +6645,11 @@ function showAppView(view, navigationIntent = null) {
   }
   if (view !== 'chat') window.relayComposerPrewarm?.cancel();
   activeView = view;
+  if (view !== 'chat') window.RelayConversationReferences?.close();
   projectComposer?.close();
   if (view === 'chat' || view === 'create') lastConversationView = view;
   Object.entries(views).forEach(([key, el]) => { if (el) el.classList.toggle('hidden', key !== view); });
+  projectComposer?.syncSelection?.();
   const app = document.querySelector('.app');
   app.dataset.view = view;
   app.classList.remove('sidebar-mobile-open');
@@ -6473,10 +7108,23 @@ function cvLastResultPath(conv = currentCreateConv) {
   return null;
 }
 // 保存创作会话到历史(复用聊天的 history 机制)
-async function saveCreateConv(targetConv = currentCreateConv) {
+async function saveCreateConv(targetConv = currentCreateConv, beforeAppend) {
   if (!targetConv) return null;
   const unsavedDraft = !targetConv.id ? cvSavedDraft(targetConv) : null;
-  const saved = await window.api.history.save(targetConv);
+  const index = targetConv.turns.length - 1, pendingTurn = targetConv.turns[index];
+  let saved;
+  try {
+    saved = targetConv.id && beforeAppend ? await window.RelayHistoryWrites.append(targetConv, index, beforeAppend)
+      : await window.api.history.save(targetConv);
+    if (!saved?.id || saved.error) throw new Error(saved?.error || '创作任务保存失败');
+    if (!targetConv.id && saved.historyRevision) {
+      targetConv.historyRevision = saved.historyRevision;
+      targetConv.historyTailRevision = saved.historyTailRevision;
+    }
+  } catch (error) {
+    if (beforeAppend && targetConv.turns[index] === pendingTurn) targetConv.turns.splice(index, 1);
+    throw error;
+  }
   // await 期间可能已切到另一条创作历史：只更新本次发送时捕获的对象，
   // 绝不用返回的 id/updatedAt 污染新的 currentCreateConv。
   if (saved && saved.id) { targetConv.id = saved.id; if (unsavedDraft) cvStoreDraft(targetConv, cvNewComposerDrafts.get(targetConv) || unsavedDraft); if (targetConv.mediaComposer) void cvPersistComposer(targetConv, targetConv.mediaComposer); }
@@ -6821,10 +7469,11 @@ async function generateImages() {
   cvPendingGenerations.add(runId);
   const turn = { prompt, model, size, mediaKind, parameters, resultPaths: [], usedRef, refPaths, runId };
   const turnIndex = sentConv.turns.length;
+  const beforeAppend = { ...sentConv };
   sentConv.turns.push(turn);
   const isFirstTurn = sentConv.turns.length === 1;
   if (!sentConv.title) sentConv.title = truncateByWidth(prompt, 64);
-  await saveCreateConv(sentConv);
+  await saveCreateConv(sentConv, beforeAppend);
   cvPendingCreationConversations.add(sentConv.id);
   if (isFirstTurn && !sentConv.titleGenerated) void maybeTitleCreateConv(prompt, sentConv);
 
@@ -6853,7 +7502,7 @@ async function generateImages() {
   if (!tracked || !tracked.runId || tracked.runId === runId) cvJobs.delete(convId);
 
   // 回填结果到对应会话并落盘(按 id + 下标 找回,即便期间被 loadCreateConv 换了对象/用户切走也写对)
-  await cvFinishTurn(convId, turnIndex, prompt, res, loadingMsg);
+  await cvFinishTurn(convId, turnIndex, prompt, res, loadingMsg, sentConv, runId);
   } catch (error) { showToast(error.message || '生成任务保存失败'); }
   finally {
     if (pendingRunId) cvPendingGenerations.delete(pendingRunId);
@@ -6862,26 +7511,28 @@ async function generateImages() {
   }
 }
 
-// 回填本轮结果:始终从【磁盘真相】按 id 读回该会话,写第 turnIndex 轮的 resultPaths,再存。
-//   关键:不依赖 turn 对象引用(loadCreateConv 会用磁盘新对象替换 currentCreateConv,旧引用会失效)。
-async function cvFinishTurn(convId, turnIndex, prompt, res, loadingNode) {
+// 回填提交时的会话和轮次。宿主校验 runId 后合并结果，切换视图不会改变归属。
+async function cvFinishTurn(convId, turnIndex, prompt, res, loadingNode, submitted, runId) {
   const resultPaths = Array.isArray(res?.paths) ? res.paths : [];
   // 失败原因:持久化到 turn.error,这样切走再切回(从历史重渲染)也能看到具体为什么没出图,
   //   而不是只显示笼统的「本轮无结果」。成功则清空该字段。
   const errMsg = (!res || !res.ok) ? ((res && res.error) || '未知错误') : '';
   try {
-    const conv = await window.api.history.load(convId);
-    if (conv && Array.isArray(conv.turns) && conv.turns[turnIndex]) {
-      conv.turns[turnIndex].resultPaths = resultPaths;
-      if (['image', 'video'].includes(res?.mediaKind)) conv.turns[turnIndex].mediaKind = res.mediaKind;
-      if (res?.taskId) conv.turns[turnIndex].mediaTaskId = res.taskId;
-      conv.turns[turnIndex].error = errMsg || undefined;
-      await window.api.history.save(conv);
-      // 若该会话正是当前内存里这个,把结果也同步进内存对象(保持一致)
-      if (currentCreateConv && currentCreateConv.id === convId && currentCreateConv.turns[turnIndex]) {
-        currentCreateConv.turns[turnIndex].resultPaths = resultPaths;
-        if (['image', 'video'].includes(res?.mediaKind)) currentCreateConv.turns[turnIndex].mediaKind = res.mediaKind;
-        currentCreateConv.turns[turnIndex].error = errMsg || undefined;
+    const conv = window.api.history.supportsDelta === true && submitted?.id === convId && submitted.turns[turnIndex]?.runId === runId
+      ? submitted : await window.api.history.load(convId);
+    const turn = conv?.turns?.[turnIndex];
+    if (turn && (!runId || runId === turn.runId)) {
+      const fields = { resultPaths };
+      if (['image', 'video'].includes(res?.mediaKind)) fields.mediaKind = res.mediaKind;
+      if (res?.taskId) fields.mediaTaskId = res.taskId;
+      if (errMsg) fields.error = errMsg;
+      Object.assign(turn, fields);
+      if (!errMsg) delete turn.error;
+      await window.RelayHistoryWrites.patchTurn(conv, turnIndex, turn, fields, errMsg ? [] : ['error']);
+      const visibleTurn = currentCreateConv?.id === convId && currentCreateConv.turns[turnIndex];
+      if (visibleTurn && visibleTurn.runId === turn.runId) {
+        Object.assign(visibleTurn, fields);
+        if (!errMsg) delete visibleTurn.error;
       }
     }
   } catch (_) {}
@@ -6924,11 +7575,7 @@ async function maybeTitleCreateConv(firstPrompt, targetConv = currentCreateConv)
     const res = await window.api.summarizeTitle(`用户想生成的${mediaLabel}:` + firstPrompt);
     const t = (res && res.title || '').trim();
     if (!t) return;
-    // 始终从磁盘读回再只改 title 字段后存盘,避免与结果回填(cvFinishTurn)互相覆盖
-    const conv = await window.api.history.load(convId);
-    if (conv && !conv.titleManual) {   // 等待摘要期间用户手动重命名了 → 手动命名优先
-      conv.title = t; conv.titleGenerated = true;
-      await window.api.history.save(conv);
+    if (await window.RelayHistoryWrites.generatedTitle(targetConv, t)) {
       targetConv.title = t;
       if (currentCreateConv && currentCreateConv.id === convId) {
         currentCreateConv.title = t;  // 只同步同一条会话，不依赖等待期间的全局指针
@@ -7636,6 +8283,10 @@ let pendingSettings = null;  // 用户改了但还没保存的值
 let lastSettingsCat = 'profile'; // 进入全屏子面板前所在的一级菜单(子面板「返回」回到它)
 let activeSettingsBackHandler = null;
 let generalPreferencesView = null;
+let storageSettingsView = null;
+window.addEventListener('relay:view-changed', event => {
+  if (event.detail?.view !== 'settings') storageSettingsView?.suspend();
+});
 let personalizationGuidanceView = null;
 let settingsFormLoaded = false;
 let settingsFormPromise = null;
@@ -7744,16 +8395,31 @@ function normalizeSettingsCategory(category) {
   return category;
 }
 
-async function openSettings(category) {
+async function openSettings(category, projectId = null) {
   if (['agent', 'skill', 'data', 'mcp'].includes(category)) {
     openPlugins(category === 'data' ? 'mcp' : category); return;
   }
+  const previousProject = modal.dataset.projectMemory;
+  if (projectId) modal.dataset.projectMemory = projectId;
+  else delete modal.dataset.projectMemory;
+  delete modal.dataset.memoryScope;
+  modal.querySelector('.modal-title').textContent = projectId ? '项目记忆' : '设置';
   showAppView('settings');
+  const navigation = pageNavigationVersion;
   const explicitCategory = typeof category === 'string' ? normalizeSettingsCategory(category) : null;
   if (!settingsFormLoaded) await loadSettingsForm(explicitCategory || lastSettingsCat);
-  if (explicitCategory && selectSettingsCategory) {
-    restoreSettingsView();
-    selectSettingsCategory(explicitCategory);
+  if (activeView !== 'settings' || navigation !== pageNavigationVersion) return;
+  if (previousProject || explicitCategory) restoreSettingsView();
+  if (explicitCategory && selectSettingsCategory) selectSettingsCategory(explicitCategory);
+  else if (lastSettingsCat === 'storage') storageSettingsView?.show();
+  const mount = $('memorySection');
+  const overview = mount?._memoryOverview;
+  if (projectId || previousProject || (lastSettingsCat === 'memory' && overview && overview.scope !== 'all')) {
+    mount?._memoryPage?.back();
+    mount?._memoryCloseMaintenance?.();
+    overview?.setProjectScope(projectId);
+    const content = $('setContent');
+    if (content) content.scrollTop = 0;
   }
 }
 function closeSettings() { returnToConversationView(); }
@@ -7778,7 +8444,7 @@ function updateProfileIdentity(brand) {
   setBrandLogo(node('profileLogo'), brand?.logo);
 }
 function updateMainSettingsFooter(category = lastSettingsCat) {
-  const managed = ['profile', 'providers', 'shortcuts', 'browser', 'memory'].includes(category);
+  const managed = ['profile', 'providers', 'shortcuts', 'browser', 'storage', 'memory'].includes(category);
   if (btnSettingsSaveEl) btnSettingsSaveEl.style.display = managed ? 'none' : '';
   if (settingsFooterEl) settingsFooterEl.style.display = managed ? 'none' : '';
 }
@@ -7798,6 +8464,8 @@ function loadSettingsForm(activeCat = lastSettingsCat) {
   usagePageView = null;
   browserSettingsPageView?.destroy();
   browserSettingsPageView = null;
+  storageSettingsView?.destroy();
+  storageSettingsView = null;
   window.relayShortcutPage = null;
   selectSettingsCategory = null;
   if (settingsThemeObserver) settingsThemeObserver.disconnect();
@@ -7847,6 +8515,7 @@ async function renderSettingsForm(activeCat = lastSettingsCat) {
       <button class="set-nav-item" data-cat="general"><span class="sn-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h7M15 7h5M4 17h3M11 17h9"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></span><span>常规</span></button>
       <button class="set-nav-item" data-cat="conversation"><span class="sn-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11a8 8 0 0 1-8 8H7l-4 3V6a3 3 0 0 1 3-3h7a8 8 0 0 1 8 8Z"/><path d="M7 8h10M7 12h6"/></svg></span><span>对话与任务</span></button>
       <button class="set-nav-item" data-cat="workspace"><span class="sn-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3Z"/></svg></span><span>工作区</span></button>
+      <button class="set-nav-item" data-cat="storage"><span class="sn-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13 5.5 5h13L21 13v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/><path d="M3 13h18m-5 3h.01M18 16h.01"/></svg></span><span>存储</span></button>
       <button class="set-nav-item" data-cat="memory"><span class="sn-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 9h.01M16 9h.01M8 14a4 4 0 0 0 8 0"/></svg></span><span>个性化</span></button>
       <button class="set-nav-item" data-cat="providers"><span class="sn-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg></span><span>服务商</span></button>
       <button class="set-nav-item" data-cat="browser"><span class="sn-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/></svg></span><span>浏览器</span></button>
@@ -7919,6 +8588,7 @@ async function renderSettingsForm(activeCat = lastSettingsCat) {
       <div id="toolRulesPreferencesSection"></div>
      </section>
      <section class="set-cat" data-cat="workspace" aria-label="工作区"><div id="workspacePreferencesSection"></div></section>
+     <section class="set-cat" data-cat="storage" aria-label="存储"><div id="storageSettingsSection"></div></section>
 
      <section class="set-cat" data-cat="shortcuts" aria-label="键盘快捷键"><div id="keyboardShortcutsSection"></div></section>
 
@@ -8057,6 +8727,7 @@ async function renderSettingsForm(activeCat = lastSettingsCat) {
     if (!modalBody.querySelector(`.set-cat[data-cat="${cat}"]`)) return;
     window.relayShortcutPage?.cancelRecording(false);
     if (cat !== 'browser') browserSettingsPageView?.suspend();
+    if (cat !== 'storage') storageSettingsView?.suspend();
     const content = $('setContent');
     if (content && selectedCategory) categoryScroll.set(selectedCategory, content.scrollTop);
     selectedCategory = cat;
@@ -8068,7 +8739,13 @@ async function renderSettingsForm(activeCat = lastSettingsCat) {
     updateMainSettingsFooter(cat);
     if (['conversation', 'workspace', 'memory'].includes(cat)) void generalPreferencesView?.refresh();
     // 用量页结构轻量且自带快照缓存，本次点击立即呈现；其他管理页仍延后一帧构建。
-    if (cat === 'browser') {
+    if (cat === 'storage') {
+      storageSettingsView ||= window.RelayStorageSettings.create({
+        mount: $('storageSettingsSection'), api: window.api.storage,
+        openConversation: (id, kind) => kind === 'create' ? loadCreateConv(id) : loadConversation(id),
+      });
+      storageSettingsView.show();
+    } else if (cat === 'browser') {
       if (lazyCatLoaded.browser === 'idle') ensureLazyCat(cat);
       else browserSettingsPageView?.refresh();
     } else if (cat === 'profile') {
@@ -9368,9 +10045,10 @@ function closeDpMenus() {
   active.menu.style.visibility = '';
   active.button.classList.remove('open');
   active.button.setAttribute('aria-expanded', 'false');
+  active.release?.();
 }
 
-function bindDpMenu(row, { topLayer = false } = {}) {
+function bindDpMenu(row, { topLayer = false, hold = null } = {}) {
   const button = row.querySelector('.dp-more');
   const menu = row.querySelector('.dp-menu');
   if (!button || !menu) return;
@@ -9421,7 +10099,7 @@ function bindDpMenu(row, { topLayer = false } = {}) {
     const willOpen = !menu.classList.contains('open');
     closeDpMenus();
     if (willOpen) {
-      activeDpMenu = { button, menu, frame: 0 };
+      activeDpMenu = { button, menu, frame: 0, release: hold?.() };
       place();
       button.classList.add('open');
       button.setAttribute('aria-expanded', 'true');
@@ -9885,20 +10563,31 @@ const MAINTENANCE_MODEL_OPTIONS = [
 ];
 const MAINTENANCE_MODEL_VALUES = new Set(MAINTENANCE_MODEL_OPTIONS.map((item) => item.value));
 
+async function findMaintenanceTask(builtin) {
+  const result = await window.api.scheduler.list();
+  if (!result?.ok || !Array.isArray(result.items)) throw new Error(result?.error || '读取定时任务失败');
+  return result.items.find(task => task.builtin === builtin) || null;
+}
+
+async function setMaintenanceEnabled(builtin, enabled, buildTask) {
+  const task = await findMaintenanceTask(builtin);
+  if (!task && !enabled) return;
+  const result = task ? await window.api.scheduler.toggle(task.id, enabled)
+    : await window.api.scheduler.create(buildTask(true));
+  if (!result?.ok) throw new Error(result?.error || '定时任务设置失败');
+}
+
 async function getMaintenanceModel(settingKey, builtin, fallback = 'opus') {
   let configured = '';
   let taskModel = '';
   try {
-    const [settings, tasks] = await Promise.all([
+    const [settings, task] = await Promise.all([
       window.api.settings.read(),
-      window.api.scheduler.list(),
+      findMaintenanceTask(builtin).catch(() => null),
     ]);
     configured = settings && settings.app && MAINTENANCE_MODEL_VALUES.has(settings.app[settingKey])
       ? settings.app[settingKey]
       : '';
-    const task = tasks && tasks.ok
-      ? (tasks.items || []).find((item) => item.builtin === builtin)
-      : null;
     taskModel = task && task.action && MAINTENANCE_MODEL_VALUES.has(task.action.model)
       ? task.action.model
       : '';
@@ -9933,6 +10622,7 @@ function describeSkillDraftSource(draft) {
   if (typeof source === 'string') return source;
   const typeLabels = {
     'conversation-review': '对话自动回看',
+    'sdk-proposal': '对话中提出',
     'skill-curator': '技能库体检',
     'draft-rebase': '基于当前版本重新整理',
     rebase: '基于当前版本重新整理',
@@ -9955,7 +10645,7 @@ function summarizeSkillDraftChanges(changes) {
   ];
   const visible = groups.filter(([, files]) => Array.isArray(files) && files.length);
   return {
-    text: visible.length ? visible.map(([label, files]) => `${label} ${files.length}`).join(' · ') : '无文件变更',
+    text: visible.length ? visible.map(([label, files]) => `${label} ${files.length} 个文件`).join(' · ') : '无文件变更',
     title: visible.map(([label, files]) => `${label}：${files.join('、')}`).join('\n'),
   };
 }
@@ -9977,13 +10667,14 @@ function skillDraftUiState(draft) {
   const status = draft.status || 'draft';
   const completed = { published: '已发布', rejected: '已忽略', superseded: '已重新整理', merged: '已合并' };
   if (status !== 'draft') return { key: status, label: completed[status] || '已处理', processed: true, canPublish: false, canRebase: false };
+  if (draft.readiness === 'checking') return { key: 'checking', label: '正在核验', processed: false, canPublish: false, canRebase: false };
   const invalid = draft.readiness === 'invalid' || draft.validation?.ok === false;
   if (!invalid && draft.readiness === 'already_applied') return { key: 'already_applied', label: '当前版本已包含', processed: true, canPublish: false, canRebase: false };
-  const stale = draft.readiness === 'stale' || draft.baseMatches === false;
+  const stale = ['stale', 'conflict'].includes(draft.readiness) || draft.baseMatches === false;
   if (invalid) return { key: 'invalid', label: '结构需要修复', processed: false, canPublish: false, canRebase: stale };
-  if (stale) return { key: 'stale', label: '当前版本已变化', processed: false, canPublish: false, canRebase: true };
+  if (stale) return { key: draft.readiness === 'conflict' ? 'conflict' : 'stale', label: draft.readiness === 'conflict' ? '存在冲突' : '当前版本已变化', processed: false, canPublish: false, canRebase: true };
   const ready = draft.canPublish !== false;
-  return { key: ready ? 'ready' : 'unavailable', label: ready ? '可以发布' : '暂不可发布', processed: false, canPublish: ready, canRebase: false };
+  return { key: ready ? 'ready' : 'unavailable', label: ready ? '可以采用' : '暂不可采用', processed: false, canPublish: ready, canRebase: false };
 }
 
 function groupSkillDraftUpdates(drafts) {
@@ -10014,13 +10705,62 @@ function groupSkillDraftUpdates(drafts) {
   return { groups: [...groups.values()].sort((a, b) => newestFirst(a.records[0], b.records[0])), processed: processed.sort(newestFirst) };
 }
 
-async function openSkillDraftRebase(draft, onChanged) {
+// Several alternatives for one skill are one decision. An old copy of the
+// same proposal stays with its canonical candidate and retains its sources.
+function skillDraftInbox(groups) {
+  const lanes = { ready: [], conflict: [], repair: [] };
+  const eligible = new Map();
+  for (const group of groups) {
+    const candidatesByLane = { ready: [], conflict: [], repair: [] };
+    for (const candidate of group.candidates) {
+      const state = skillDraftUiState(candidate.draft);
+      const lane = state.canPublish || state.key === 'checking' ? 'ready'
+        : state.canRebase && state.key !== 'invalid' ? 'conflict' : 'repair';
+      candidatesByLane[lane].push(candidate);
+      if (state.canPublish) eligible.set(candidate.draft.id, candidate.draft);
+    }
+    for (const [lane, candidates] of Object.entries(candidatesByLane)) {
+      if (candidates.length) lanes[lane].push({
+        skillName: group.skillName, candidates,
+        records: candidates.flatMap(candidate => [candidate.draft, ...candidate.duplicates]),
+      });
+    }
+  }
+  return { lanes, eligible, count: new Set([...eligible.values()].map(draft => draft.skillName)).size };
+}
+
+// Offer a business-level choice only when the complete proposed change can be
+// described by two short instructions. Do not infer intent from a file excerpt.
+function skillConflictInstructions(draft, plan) {
+  const changes = draft.changes || {};
+  if (changes.modified?.length !== 1 || changes.modified[0] !== 'SKILL.md'
+      || [changes.added, changes.removed, changes.modeChanged].some(paths => paths?.length)
+      || plan.conflicts.length !== 1) return null;
+  const file = plan.conflicts[0];
+  if (file.path !== 'SKILL.md' || file.structural || file.binary
+      || typeof file.current !== 'string' || typeof file.proposed !== 'string') return null;
+  const current = file.current.split('\n'), proposed = file.proposed.split('\n');
+  if (current.length !== proposed.length || current[0].trim() !== '---') return null;
+  const end = current.findIndex((line, i) => i > 0 && line.trim() === '---');
+  const index = current.findIndex((line, i) => line !== proposed[i]);
+  if (end < 0 || index <= end || current.some((line, i) => i !== index && line !== proposed[i])) return null;
+  if (current.slice(end + 1, index).some(line => /^\s*(?:```|~~~)/.test(line))) return null;
+  const lines = [current[index], proposed[index]];
+  if (lines.some(line => /^(?: {4}|\t)/.test(line))) return null;
+  const texts = lines.map(line => line.trim().replace(/^(?:[-*+] |\d+[.)] )/, ''));
+  const prose = text => text.length >= 4 && text.length <= 96 && /^[\p{L}]/u.test(text)
+    && !/[<>{}\[\]`#|=\/\\_:：]/.test(text) && !/[A-Za-z0-9-]{24,}/.test(text)
+    && /[。！？.!?]$/.test(text);
+  return texts.every(prose) && texts[0] !== texts[1] ? texts : null;
+}
+
+async function openSkillDraftRebase(draft, onChanged, displayName = draft.skillName) {
   const api = window.api?.skillDrafts;
   if (typeof api?.rebase !== 'function') { showToast('当前版本暂不支持重新整理'); return; }
   const resultValue = response => response?.result || response;
-  const completed = async response => {
+  const completed = async (response, published = false) => {
     const result = resultValue(response);
-    showToast(result.alreadyApplied ? '当前技能已包含这些内容，记录已归入已处理' : '已生成新的待审核更新，请查看差异后发布');
+    showToast(result.alreadyApplied ? '已保留当前技能版本' : published ? '已采用，可在版本历史中撤销' : '已与当前版本对齐，可在改进记录中查看');
     await onChanged();
   };
   const request = options => api.rebase(draft.id, options || {});
@@ -10037,17 +10777,28 @@ async function openSkillDraftRebase(draft, onChanged) {
   overlay.className = 'preview-overlay show skill-rebase-overlay';
   overlay.innerHTML = `<section class="preview-box skill-rebase-box" role="dialog" aria-modal="true" aria-label="整理技能更新">
     <header class="preview-head"><div class="preview-title"></div><div class="dp-head-spacer"></div><button class="preview-close" type="button" aria-label="关闭"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button></header>
-    <div class="skill-rebase-body"><p class="skill-rebase-explanation">这些文件在当前技能与草稿中都有变化。逐项选择要保留的内容，整理后会生成新的待审核更新。</p><div data-rebase-files></div></div>
-    <footer class="skill-rebase-footer"><p data-rebase-status role="status"></p><button class="row-btn" type="button" data-rebase-reload hidden>重新比较</button><button class="row-btn" type="button" data-rebase-cancel>取消</button><button class="btn-primary" type="button" data-rebase-save disabled>生成待审核更新</button></footer>
+    <div class="skill-rebase-body">
+      <p class="skill-rebase-explanation" data-conflict-explanation></p>
+      <div class="skill-business-choices" data-business-options hidden></div>
+      <details class="skill-rebase-technical" data-rebase-technical><summary>技术详情</summary>
+        <div data-rebase-files></div>
+      </details>
+    </div>
+    <footer class="skill-rebase-footer"><p data-rebase-status role="status"></p><button class="row-btn" type="button" data-rebase-reload hidden>重新比较</button><button class="row-btn" type="button" data-rebase-cancel>继续使用当前版本</button><button class="btn-primary" type="button" data-rebase-save disabled hidden>采用所选改进</button></footer>
   </section>`;
-  overlay.querySelector('.preview-title').textContent = `${draft.skillName} · 整理更新`;
+  overlay.querySelector('.preview-title').textContent = `${displayName} · 版本有分歧`;
   const files = overlay.querySelector('[data-rebase-files]'), notice = overlay.querySelector('[data-rebase-status]');
   const save = overlay.querySelector('[data-rebase-save]'), refresh = overlay.querySelector('[data-rebase-reload]');
   let plan = response.details, busy = false, outdated = false;
   const choices = new Map(), edits = new Map();
+  const technical = overlay.querySelector('[data-rebase-technical]');
+  const business = overlay.querySelector('[data-business-options]');
   const updateReady = (updateNotice = true) => {
-    save.disabled = busy || outdated || plan.conflicts.some(conflict => !choices.has(conflict.path));
-    if (updateNotice && !busy && !outdated) notice.textContent = `已处理 ${choices.size} / ${plan.conflicts.length} 个冲突文件`;
+    save.hidden = !technical.open;
+    save.disabled = !api.resolveAndPublish || busy || outdated || plan.conflicts.some(conflict => !choices.has(conflict.path));
+    const proposed = business.querySelector('[data-business-choice=proposed]');
+    if (proposed) proposed.disabled = !api.resolveAndPublish || busy || outdated;
+    if (updateNotice && !busy && !outdated) notice.textContent = technical.open ? `已选择 ${choices.size} / ${plan.conflicts.length} 个文件` : '';
   };
   const close = () => {
     if (busy) return;
@@ -10058,7 +10809,7 @@ async function openSkillDraftRebase(draft, onChanged) {
     if (!overlay.isConnected || event.isComposing) return;
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
     if (event.key !== 'Tab') return;
-    const focusable = [...overlay.querySelectorAll('button:not(:disabled), textarea:not(:disabled), input:not(:disabled)')].filter(node => node.getClientRects().length);
+    const focusable = [...overlay.querySelectorAll('button:not(:disabled), textarea:not(:disabled), summary')].filter(node => node.getClientRects().length);
     const first = focusable[0], last = focusable.at(-1);
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
@@ -10069,8 +10820,8 @@ async function openSkillDraftRebase(draft, onChanged) {
     overlay.querySelectorAll('button,textarea').forEach(button => { button.disabled = value; });
     updateReady(false);
   };
-  const renderPlan = () => {
-    choices.clear(); files.replaceChildren();
+  const renderFiles = () => {
+    files.replaceChildren();
     for (const conflict of plan.conflicts) {
       const item = document.createElement('section'); item.className = 'skill-rebase-file'; item.dataset.conflictPath = conflict.path;
       const heading = document.createElement('h3'); heading.textContent = conflict.path;
@@ -10109,9 +10860,36 @@ async function openSkillDraftRebase(draft, onChanged) {
     }
     updateReady();
   };
-  const handleResponse = async next => {
+  const renderPlan = () => {
+    choices.clear(); files.replaceChildren(); business.replaceChildren();
+    const instructions = skillConflictInstructions(draft, plan);
+    business.hidden = !instructions;
+    overlay.querySelector('[data-conflict-explanation]').textContent = instructions
+      ? '下次使用这个技能时，采用哪条做法？'
+      : '这项建议与当前技能内容有冲突，当前版本仍在使用。可展开技术详情核对改动。';
+    if (instructions) {
+      for (const [index, key] of ['current', 'proposed'].entries()) {
+        const option = document.createElement('div');
+        const label = document.createElement('strong'); label.textContent = index ? '建议做法' : '当前做法';
+        const text = document.createElement('p'); text.textContent = instructions[index];
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'row-btn'; button.dataset.businessChoice = key;
+        button.textContent = index ? '采用这条做法' : '保留这条做法';
+        // Applying a prose rule only changes text; preserve the live file mode.
+        button.onclick = () => index ? submit({ 'SKILL.md': { text: plan.conflicts[0].proposed } }) : close();
+        option.append(label, text, button); business.append(option);
+      }
+    }
+    overlay.querySelector('[data-rebase-cancel]').hidden = !!instructions && !technical.open;
+    if (technical.open) renderFiles(); else updateReady();
+  };
+  technical.addEventListener('toggle', () => {
+    if (technical.open && !files.childElementCount) renderFiles();
+    overlay.querySelector('[data-rebase-cancel]').hidden = !business.hidden && !technical.open;
+    updateReady();
+  });
+  const handleResponse = async (next, published = false) => {
     if (next?.ok && resultValue(next)?.ok !== false) {
-      setBusy(false); close(); await completed(next); return true;
+      setBusy(false); close(); await completed(next, published); return true;
     }
     if (next?.code === 'REBASE_CONFLICT' && Array.isArray(next.details?.conflicts)) {
       plan = next.details; outdated = false; refresh.hidden = true; renderPlan();
@@ -10122,13 +10900,15 @@ async function openSkillDraftRebase(draft, onChanged) {
     }
     await onChanged(); return false;
   };
-  save.addEventListener('click', async () => {
-    if (busy || save.disabled) return;
-    const resolutions = Object.fromEntries([...choices].map(([path, choice]) => [path, choice === 'edit' ? { text: edits.get(path) || '' } : { choice }]));
-    setBusy(true); notice.textContent = '正在生成待审核更新…';
-    try { await handleResponse(await request({ expectedCurrentTreeHash: plan.currentTreeHash, resolutions })); }
-    catch (error) { notice.textContent = error.message || '生成失败，请重试'; }
-    finally { if (overlay.isConnected) { setBusy(false); if (outdated) save.disabled = true; } }
+  const submit = async resolutions => {
+    if (busy || outdated || !api.resolveAndPublish) return;
+    setBusy(true); notice.textContent = '正在采用…';
+    try { await handleResponse(await api.resolveAndPublish(draft.id, { expectedCurrentTreeHash: plan.currentTreeHash, resolutions }), true); }
+    catch (error) { notice.textContent = error.message || '采用失败，请重试'; }
+    finally { if (overlay.isConnected) setBusy(false); }
+  };
+  save.addEventListener('click', () => {
+    if (!save.disabled) void submit(Object.fromEntries([...choices].map(([path, choice]) => [path, choice === 'edit' ? { text: edits.get(path) || '' } : { choice }])));
   });
   refresh.addEventListener('click', async () => {
     if (busy) return;
@@ -10346,7 +11126,13 @@ function createSkillPanelRefreshQueue({ load, render, onError, isConnected }) {
     pending = false; pendingOptions = {}; running = true;
     let failure;
     try {
-      const result = await load(options);
+      const isCurrent = () => !holds && revision === startedRevision && isConnected();
+      const emit = partial => {
+        if (!isCurrent()) return false;
+        render(partial, options);
+        return true;
+      };
+      const result = await load(options, emit, isCurrent);
       if (holds || revision !== startedRevision) {
         // A completed read cannot cover invalidations that arrived after it began.
         pending = true;
@@ -10376,6 +11162,7 @@ function createSkillPanelRefreshQueue({ load, render, onError, isConnected }) {
     },
     hold() {
       holds++;
+      if (running) { pending = true; revision++; }
       let released = false;
       return () => { if (!released) { released = true; holds--; schedule(); } };
     },
@@ -10425,9 +11212,14 @@ async function renderSkillCuratorPanel(mount) {
         <div class="set-panel mem-auto-panel">
           <div class="set-row">
             <div class="set-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6m-5 3h4M8.6 14.5a6 6 0 1 1 6.8 0c-.9.6-1.4 1.3-1.4 2.5h-4c0-1.2-.5-1.9-1.4-2.5Z"/></svg></div>
-            <div class="set-label">自动提炼技能<div class="set-sub">从纠正和完成的任务中提出改进，确认后生效。</div></div>
+            <div class="set-label">自动提炼技能<div class="set-sub">从任务经验中学习，在相关任务完成后提示有依据的改进。</div></div>
             <button class="switch ${reviewCfg.enabled ? 'on' : ''}" type="button" role="switch" aria-checked="${!!reviewCfg.enabled}" data-review-on aria-label="自动提炼技能"></button>
           </div>
+          <button class="set-row skill-records-entry" type="button" data-open-skill-records>
+            <span class="set-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7H2V3m1 4a9 9 0 1 1 0 9m9-9v5l3 2"/></svg></span>
+            <span class="set-label">改进记录<span class="set-sub">查看历次建议、文件差异与已采用的版本。</span></span>
+            <span class="skill-records-chevron" aria-hidden="true">›</span>
+          </button>
           <div class="set-row" data-review-freq-row${reviewCfg.enabled ? '' : ' style="opacity:0.45"'}>
             <div class="set-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M20 12a8 8 0 0 0-14-5M4 12a8 8 0 0 0 14 5"/></svg></div>
             <div class="set-label">定期回顾<div class="set-sub">没有明显改进信号时，按轮次补充检查。</div></div>
@@ -10481,18 +11273,24 @@ async function renderSkillCuratorPanel(mount) {
       </section>
     </section>
     <div class="set-panel dp-list" data-list></div>
-    <div data-draft-review style="order:4;margin-top:20px">
-      <div class="set-section-head">
-        待处理更新
-        <span class="set-section-spacer"></span>
-        <span class="set-section-count" data-draft-count>读取中…</span>
-        <button class="row-btn" type="button" data-draft-refresh>刷新</button>
-      </div>
-      <p class="skill-updates-hint">按技能整理候选更新，发布后才会生效。</p>
-      <div class="skill-update-list" data-draft-list>
-        <div class="dp-empty">正在读取更新…</div>
-      </div>
-      <details class="skill-updates-processed" data-draft-processed hidden><summary>已处理 <span data-draft-processed-count></span></summary><div data-draft-processed-list></div></details>
+    <div data-draft-review hidden style="order:4;margin-top:20px">
+      <button type="button" class="skill-records-back" data-back-skill-maintenance>‹ 返回维护</button>
+      <section class="skill-inbox-ready" data-inbox-category="ready" aria-label="可采用的改进">
+        <header class="skill-inbox-heading">
+          <div><h2>改进记录</h2><p data-draft-count>正在读取候选…</p></div>
+          <div class="skill-inbox-tools"><button class="row-btn" type="button" data-draft-refresh>刷新</button>
+          <button class="btn-primary" type="button" data-batch-adopt disabled>采用所选</button></div>
+        </header>
+        <div class="skill-inbox-result" data-batch-result role="status" hidden></div>
+        <div class="skill-update-list" data-draft-list><div class="dp-empty">正在读取更新…</div></div>
+      </section>
+      <details class="skill-inbox-secondary" data-inbox-category="conflict" hidden>
+        <summary>版本有分歧 <span data-lane-count></span></summary><div class="skill-update-list" data-lane-list></div>
+      </details>
+      <details class="skill-inbox-secondary" data-inbox-category="repair" hidden>
+        <summary>需要修复 <span data-lane-count></span></summary><div class="skill-update-list" data-lane-list></div>
+      </details>
+      <details class="skill-inbox-secondary skill-updates-processed" data-inbox-category="history" data-draft-processed hidden><summary>处理历史 <span data-draft-processed-count></span></summary><div data-draft-processed-list></div></details>
     </div>
     <div class="skill-arch" data-arch-wrap hidden>
       <div class="skill-arch-head" data-arch-toggle>
@@ -10509,14 +11307,80 @@ async function renderSkillCuratorPanel(mount) {
   const draftApi = window.api && window.api.skillDrafts;
 
   const draftExpanded = new Set();
-  const rememberExpansion = (details, key) => {
+  const lazyDetails = (details, key, populate) => {
+    const sync = () => {
+      if (details.open) {
+        draftExpanded.add(key);
+        if (details.children.length === 1) populate(details);
+      } else {
+        draftExpanded.delete(key);
+        while (details.children.length > 1) details.lastElementChild.remove();
+      }
+    };
     details.open = draftExpanded.has(key);
-    details.addEventListener('toggle', () => { if (details.isConnected) { if (details.open) draftExpanded.add(key); else draftExpanded.delete(key); } });
+    sync();
+    details.addEventListener('toggle', () => { if (details.isConnected) sync(); });
   };
   const refreshDraftState = () => {
     draftRefresh.invalidate(); overviewRefresh.invalidate({ refresh: false });
   };
 
+  const draftDateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const draftRowLabel = draft => {
+    const timestamp = new Date(draft.createdAt || draft.updatedAt || '');
+    const operation = draft.operation === 'create' ? '新建技能' : '更新技能';
+    return Number.isNaN(timestamp.getTime()) ? operation : `${operation} · ${draftDateFormat.format(timestamp)}`;
+  };
+
+  let skillNames = new Map();
+  const displaySkill = name => skillNames.get(name) || name;
+  const labelForSkill = name => {
+    const label = document.createElement('span');
+    label.dataset.draftSkillName = name; label.title = name; label.textContent = displaySkill(name);
+    return label;
+  };
+  const selectedDrafts = new Map();
+  let eligibleDrafts = new Map(), batchBusy = false, activeMutations = 0;
+  const batchButton = q('[data-batch-adopt]'), batchResult = q('[data-batch-result]');
+  const draftIdentity = draft => draft.fingerprint || draft.proposed?.treeHash || draft.id;
+  const choices = () => [...selectedDrafts.values()].filter(choice => {
+    const draft = eligibleDrafts.get(choice.id);
+    return draft && draftIdentity(draft) === draftIdentity(choice);
+  });
+  const syncSelection = () => {
+    const count = choices().length;
+    const verifying = count !== selectedDrafts.size;
+    batchButton.disabled = !count || verifying || batchBusy || !!activeMutations || typeof draftApi?.publish !== 'function';
+    batchButton.textContent = verifying ? '核验所选中…' : count ? `采用所选（${count}）` : '采用所选';
+    for (const input of mount.querySelectorAll('[data-draft-select]')) {
+      const draft = eligibleDrafts.get(input.dataset.draftSelect);
+      input.disabled = !draft || batchBusy;
+      input.checked = !!draft && selectedDrafts.get(draft.skillName)?.id === draft.id;
+    }
+    for (const group of mount.querySelectorAll('[data-inbox-category=ready] [data-skill-group]')) {
+      const choice = selectedDrafts.get(group.dataset.skillGroup);
+      group.toggleAttribute('data-selected', !!choice && eligibleDrafts.has(choice.id));
+      const more = group.querySelector('.skill-update-alternatives > summary');
+      if (more) {
+        const selectedElsewhere = choice && eligibleDrafts.has(choice.id) && choice.id !== group.querySelector('[data-draft-id]').dataset.draftId;
+        const text = selectedElsewhere ? `${more.dataset.label} · 已选其中一份` : more.dataset.label;
+        if (more.textContent !== text) more.textContent = text;
+      }
+    }
+  };
+  const preflight = async draft => {
+    if (typeof draftApi.validate !== 'function') return null;
+    const checked = await draftApi.validate(draft.id);
+    if (!checked || checked.ok === false) return checked || { error: '草稿校验失败' };
+    const state = checked.validation || checked;
+    if (state.ok === false || state.readiness === 'invalid') return { code: 'DRAFT_INVALID' };
+    if (state.readiness === 'already_applied') return { code: 'ALREADY_APPLIED', error: '当前版本已包含这份更新' };
+    if (['stale', 'conflict'].includes(state.readiness) || state.baseMatches === false) return { code: 'BASE_CONFLICT' };
+    if (state.canPublish === false) return { code: 'INVALID_DRAFT_STATE' };
+    return null;
+  };
+
+  const pendingDiffs = new Map();
   const renderDraftRow = (draft, options = {}) => {
     const row = document.createElement('div');
     row.className = 'set-row dp-item skill-update-candidate'; row.dataset.draftId = draft.id;
@@ -10526,32 +11390,51 @@ async function renderSkillCuratorPanel(mount) {
     const operation = draft.operation === 'create' ? '新建技能' : '更新技能';
     row.innerHTML = `<div class="dp-item-main">
       <div class="skill-update-candidate-title"><span class="dp-item-name"></span><span class="skill-update-state" data-draft-readiness></span></div>
-      <div class="dp-item-desc" data-draft-source></div><div class="skill-update-meta" data-draft-changes></div>
+      <div class="dp-item-desc skill-update-meta"><span data-draft-source></span><span data-draft-changes></span></div>
       <p class="skill-update-message" data-draft-message hidden></p>
     </div><div class="dp-item-actions">
       <button class="row-btn" type="button" data-action="diff">查看差异</button>
       <button class="row-btn" type="button" data-action="rebase" title="基于当前版本重新整理" hidden>重新整理</button>
-      <button class="row-btn" type="button" data-action="publish">发布</button>
+      <button class="row-btn" type="button" data-action="publish">采用</button>
       <button class="row-btn" type="button" data-action="history" hidden>版本历史</button>
+      <button class="row-btn" type="button" data-action="restore" hidden>重新考虑</button>
       <div class="dp-menu-wrap"><button class="dp-more" type="button" aria-label="更多草稿操作">···</button><div class="dp-menu"><button class="danger" type="button" data-action="reject">忽略这份草稿</button></div></div>
     </div>`;
-    const timestamp = new Date(draft.createdAt || draft.updatedAt || '');
-    const time = Number.isNaN(timestamp.getTime()) ? '' : timestamp.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    row.querySelector('.dp-item-name').textContent = readiness.processed ? draft.skillName : [operation, time].filter(Boolean).join(' · ');
+    const title = row.querySelector('.dp-item-name');
+    const summaryText = draft.behaviorSummary || (changes.title ? changes.title.split('\n').join(' · ') : changes.text);
+    title.textContent = summaryText;
+    if (readiness.processed) title.prepend(labelForSkill(draft.skillName), ' · ');
+    if (options.selectable) {
+      const select = document.createElement('input'); select.type = 'checkbox'; select.className = 'skill-inbox-choice';
+      select.dataset.draftSelect = draft.id; select.setAttribute('aria-label', `选择「${displaySkill(draft.skillName)}」的改进：${summaryText}`);
+      select.checked = selectedDrafts.get(draft.skillName)?.id === draft.id;
+      select.addEventListener('change', () => {
+        if (select.checked) selectedDrafts.set(draft.skillName, draft);
+        else selectedDrafts.delete(draft.skillName);
+        syncSelection();
+      });
+      row.prepend(select);
+    }
     const source = row.querySelector('[data-draft-source]');
-    source.textContent = describeSkillDraftSource(draft); source.title = [source.textContent, draft.note].filter(Boolean).join('\n');
-    row.querySelector('[data-draft-changes]').textContent = changes.text; row.querySelector('[data-draft-changes]').title = changes.title;
+    source.textContent = describeSkillDraftSource(draft);
+    source.title = [draftRowLabel(draft), source.textContent, draft.note].filter(Boolean).join('\n');
+    row.querySelector('[data-draft-changes]').textContent = changes.text;
+    row.querySelector('[data-draft-changes]').title = changes.title;
     const badge = row.querySelector('[data-draft-readiness]');
     const diffButton = row.querySelector('[data-action="diff"]'), publishButton = row.querySelector('[data-action="publish"]');
     const rebaseButton = row.querySelector('[data-action="rebase"]'), rejectButton = row.querySelector('[data-action="reject"]');
-    const historyButton = row.querySelector('[data-action="history"]');
+    const historyButton = row.querySelector('[data-action="history"]'), restoreButton = row.querySelector('[data-action="restore"]');
     const syncState = () => {
+      const locked = readiness.key === 'checking' || row.dataset.busy === '1';
+      diffButton.disabled = locked; rejectButton.disabled = locked;
+      row.querySelector('.dp-more').disabled = locked;
       row.dataset.readiness = readiness.key; badge.dataset.state = readiness.key; badge.textContent = readiness.label;
       badge.title = readiness.key === 'invalid' ? validation.title : readiness.key === 'stale' ? '正式技能已变化，需要先重新整理，避免覆盖后续修改。' : '';
-      publishButton.hidden = readiness.processed; publishButton.disabled = !readiness.canPublish;
+      publishButton.hidden = !readiness.canPublish && readiness.key !== 'checking'; publishButton.disabled = locked || !readiness.canPublish;
       publishButton.title = readiness.canPublish ? '发布前会保存可回滚版本' : readiness.label;
       rebaseButton.hidden = !readiness.canRebase;
       historyButton.hidden = !readiness.processed;
+      restoreButton.hidden = draft.status !== 'rejected' || typeof draftApi?.restore !== 'function';
       row.querySelector('.dp-menu-wrap').hidden = readiness.processed;
     };
     syncState();
@@ -10561,25 +11444,29 @@ async function renderSkillCuratorPanel(mount) {
       const text = document.createElement('p'); text.textContent = validation.title || '请查看差异并修复技能包结构后，再生成更新。';
       problems.append(summary, text); row.querySelector('.dp-item-main').append(problems);
     }
+    const lockRow = value => {
+      row.dataset.busy = value ? '1' : '';
+      row.querySelectorAll('button').forEach(button => { button.disabled = value; });
+      if (!value) syncState();
+    };
     let releaseRefresh = null;
     const setBusy = value => {
       if (value && !releaseRefresh) {
         const releaseDraft = draftRefresh.hold(), releaseOverview = overviewRefresh.hold();
         releaseRefresh = () => { releaseDraft(); releaseOverview(); };
-      } else if (!value && releaseRefresh) {
-        releaseRefresh(); releaseRefresh = null;
+        activeMutations++; syncSelection();
       }
-      row.dataset.busy = value ? '1' : '';
-      row.querySelectorAll('button').forEach(button => { button.disabled = value; });
-      if (!value) syncState();
+      lockRow(value);
     };
     const finishBusy = async () => {
       if (releaseRefresh) { releaseRefresh(); releaseRefresh = null; }
-      // Keep the old row disabled until its replacement is ready; a slow list
-      // must not expose a second publish/reject for the just-completed mutation.
+      // A late IPC event must not expose a second publish before the read settles.
       try { await Promise.all([draftRefresh.whenIdle(), overviewRefresh.whenIdle()]); }
-      catch (_) { /* The refresh queues already display their read error. */ }
-      finally { if (row.isConnected) setBusy(false); }
+      catch (_) { /* Read errors appear in the refresh queues. */ }
+      finally {
+        activeMutations--; syncSelection();
+        if (row.isConnected) lockRow(false);
+      }
     };
     const failed = async (response, fallback) => {
       if (response?.code === 'BASE_CONFLICT' || response?.code === 'CURRENT_CHANGED') readiness = { ...readiness, key: 'stale', label: '当前版本已变化', canPublish: false, canRebase: true };
@@ -10590,39 +11477,57 @@ async function renderSkillCuratorPanel(mount) {
       showToast(message.textContent);
       draftRefresh.invalidate();
     };
-    diffButton.addEventListener('click', async () => { setBusy(true); try { await openSkillDraftDiff(draft); } finally { await finishBusy(); } });
+    // A diff reads by ID. Only its row needs to wait; unrelated validation and
+    // refreshes can continue. A replacement row joins the same in-flight read.
+    const waitForDiff = reading => {
+      lockRow(true);
+      reading.then(() => { if (row.isConnected) lockRow(false); });
+    };
+    if (pendingDiffs.has(draft.id)) waitForDiff(pendingDiffs.get(draft.id));
+    diffButton.addEventListener('click', () => {
+      if (row.dataset.busy || pendingDiffs.has(draft.id)) return;
+      const reading = openSkillDraftDiff(draft).catch(error => showToast(error.message || '读取差异失败'))
+        .finally(() => pendingDiffs.delete(draft.id));
+      pendingDiffs.set(draft.id, reading);
+      waitForDiff(reading);
+    });
     historyButton.addEventListener('click', () => openSkillVersionHistory(draft.skillName, refreshDraftState));
     rebaseButton.addEventListener('click', async () => {
-      if (!readiness.canRebase) return;
+      if (!readiness.canRebase || batchBusy || row.dataset.busy) return;
       setBusy(true);
-      try { await openSkillDraftRebase(draft, refreshDraftState); }
+      try { await openSkillDraftRebase(draft, refreshDraftState, displaySkill(draft.skillName)); }
       finally { await finishBusy(); }
     });
     publishButton.addEventListener('click', async () => {
-      if (!readiness.canPublish || row.dataset.busy) return;
+      if (!readiness.canPublish || batchBusy || row.dataset.busy) return;
       if (typeof draftApi?.publish !== 'function') { showToast('当前版本暂不支持发布 Skill 草稿'); return; }
       setBusy(true);
       try {
-        if (typeof draftApi.validate === 'function') {
-          const checked = await draftApi.validate(draft.id);
-          if (!checked || checked.ok === false) { await failed(checked, '草稿校验失败'); return; }
-          if (checked.validation?.ok === false) { await failed({ code: 'DRAFT_INVALID' }, '草稿需要修复'); return; }
-          if (checked.validation?.readiness === 'stale' || checked.validation?.baseMatches === false) { await failed({ code: 'BASE_CONFLICT' }, '当前技能已变化'); return; }
-          if (checked.validation?.readiness === 'already_applied') { draftRefresh.invalidate(); showToast('当前版本已包含这份更新'); return; }
-        }
-        const ok = await customConfirm({ title: `发布「${draft.skillName}」？`, message: `${operation}，${changes.text}。发布前会保存当前版本，之后可安全回滚。`, confirmText: '发布', cancelText: '取消' });
+        const blocked = await preflight(draft);
+        if (blocked) { await failed(blocked, '草稿校验失败'); return; }
+        const ok = await customConfirm({ title: `采用「${displaySkill(draft.skillName)}」的改进？`, message: `${summaryText}\n${operation}，${changes.text}。采用后可在版本历史中回滚。`, confirmText: '采用', cancelText: '取消' });
         if (!ok) return;
         const response = await draftApi.publish(draft.id);
         if (!response || response.ok === false) { await failed(response, '发布失败'); return; }
-        showToast(`已发布技能「${draft.skillName}」`); await refreshDraftState();
+        showToast(`已采用「${displaySkill(draft.skillName)}」的改进`); await refreshDraftState();
       } catch (error) { showToast(error.message || '发布失败'); }
       finally { await finishBusy(); }
     });
-    rejectButton.addEventListener('click', async () => {
-      if (row.dataset.busy || typeof draftApi?.reject !== 'function') return;
+    restoreButton.addEventListener('click', async () => {
+      if (row.dataset.busy || batchBusy || !draftApi?.restore) return;
       setBusy(true);
       try {
-        const ok = await customConfirm({ title: `忽略「${draft.skillName}」的这份更新？`, message: '记录会移入已处理，不改动正式技能；其他候选仍然保留。', confirmText: '忽略', cancelText: '取消', danger: true });
+        const result = await draftApi.restore(draft.id);
+        if (!result || result.ok === false) { await failed(result, '恢复候选失败'); return; }
+        showToast('已恢复候选，正在核验'); draftRefresh.invalidate();
+      } catch (error) { showToast(error.message || '恢复候选失败'); }
+      finally { await finishBusy(); }
+    });
+    rejectButton.addEventListener('click', async () => {
+      if (row.dataset.busy || batchBusy || typeof draftApi?.reject !== 'function') return;
+      setBusy(true);
+      try {
+        const ok = await customConfirm({ title: `忽略「${displaySkill(draft.skillName)}」的这份更新？`, message: typeof draftApi?.restore === 'function' ? '相同内容再次出现时会自动收起。可在处理历史中重新考虑。' : '记录会移入处理历史，其他候选仍可审核。', confirmText: '忽略', cancelText: '取消', danger: true });
         if (!ok) return;
         const response = await draftApi.reject(draft.id, '用户在插件页忽略技能草稿');
         if (!response || response.ok === false) { await failed(response, '忽略失败'); return; }
@@ -10630,75 +11535,276 @@ async function renderSkillCuratorPanel(mount) {
       } catch (error) { showToast(error.message || '忽略失败'); }
       finally { await finishBusy(); }
     });
-    bindDpMenu(row);
+    bindDpMenu(row, { hold: () => draftRefresh.hold() });
     const entries = Array.isArray(draft.sources) && draft.sources.length ? draft.sources : [{ sourceRef: draft.sourceRef, note: draft.note }];
     const sourceCount = Math.max(1, Number(options.sourceCount) || 0, Number(draft.sourceCount) || 0, entries.reduce((total, entry) => total + Math.max(1, Number(entry.count) || 1), 0));
     if (sourceCount > 1 || options.duplicates?.length) {
       const records = document.createElement('details'); records.className = 'skill-update-sources';
       const summary = document.createElement('summary'); summary.textContent = `来源与记录 · ${sourceCount}`; records.append(summary);
-      const sources = document.createElement('ul');
-      entries.forEach(entry => { const item = document.createElement('li'); item.textContent = [describeSkillDraftSource(entry), entry.note].filter(Boolean).join(' · '); sources.append(item); });
-      records.append(sources);
-      for (const duplicate of options.duplicates || []) records.append(renderDraftRow(duplicate));
-      rememberExpansion(records, `sources:${draft.id}`); row.querySelector('.dp-item-main').append(records);
+      lazyDetails(records, `sources:${draft.id}`, details => {
+        const sources = document.createElement('ul');
+        entries.forEach(entry => { const item = document.createElement('li'); item.textContent = [describeSkillDraftSource(entry), entry.note].filter(Boolean).join(' · '); sources.append(item); });
+        details.append(sources);
+        for (const duplicate of options.duplicates || []) details.append(renderDraftRow(duplicate));
+      });
+      row.querySelector('.dp-item-main').append(records);
     }
     return row;
   };
 
-  const renderDrafts = drafts => {
-    const list = q('[data-draft-list]'), count = q('[data-draft-count]');
-    if (!list || !count) return;
-    const { groups, processed } = groupSkillDraftUpdates(drafts);
-    count.textContent = `${groups.length} 个技能 · ${groups.reduce((total, group) => total + group.candidates.length, 0)} 份候选`;
-    list.replaceChildren();
-    if (!groups.length) list.innerHTML = '<div class="dp-empty">没有待处理更新</div>';
-    for (const group of groups) {
-      const box = document.createElement('section'); box.className = 'skill-update-group'; box.dataset.skillGroup = group.skillName;
-      const header = document.createElement('header'); header.className = 'skill-update-group-head';
-      const title = document.createElement('h3'); title.textContent = group.skillName;
-      const count = document.createElement('span'); count.textContent = `${group.candidates.length} 份候选`;
-      header.append(title, count); box.append(header);
-      const renderCandidate = candidate => renderDraftRow(candidate.draft, candidate);
-      box.append(renderCandidate(group.candidates[0]));
-      if (group.candidates.length > 1) {
-        const more = document.createElement('details'); more.className = 'skill-update-alternatives';
-        const summary = document.createElement('summary'); summary.textContent = `其他候选 · ${group.candidates.length - 1}`; more.append(summary);
-        group.candidates.slice(1).forEach(candidate => more.append(renderCandidate(candidate)));
-        rememberExpansion(more, `skill:${group.skillName}`); box.append(more);
-      }
-      list.append(box);
+  const searchableDraft = draft => [draft.skillName, displaySkill(draft.skillName), draft.behaviorSummary, draftRowLabel(draft),
+    describeSkillDraftSource(draft), ...(draft.sources || []).map(describeSkillDraftSource)].filter(Boolean).join(' ').toLocaleLowerCase();
+  function renderGroup(group, lane) {
+    const box = document.createElement('section'); box.className = 'skill-update-group'; box.dataset.skillGroup = group.skillName;
+    box.skillDraftSearchText = group.records.map(searchableDraft).join(' ');
+    const header = document.createElement('header'); header.className = 'skill-update-group-head';
+    const title = document.createElement('h3'); title.append(labelForSkill(group.skillName));
+    header.append(title);
+    if (group.candidates.length > 1) {
+      const count = document.createElement('span');
+      count.textContent = lane === 'ready' ? `${group.candidates.length} 个方案 · 选一份` : `${group.candidates.length} 个方案`;
+      header.append(count);
     }
-    const archive = q('[data-draft-processed]'), archivedList = q('[data-draft-processed-list]');
-    archive.hidden = !processed.length; q('[data-draft-processed-count]').textContent = String(processed.length);
-    archivedList.replaceChildren(...processed.map(draft => renderDraftRow(draft)));
+    box.append(header);
+    const renderCandidate = candidate => renderDraftRow(candidate.draft, { ...candidate, selectable: skillDraftUiState(candidate.draft).canPublish });
+    box.append(renderCandidate(group.candidates[0]));
+    if (group.candidates.length > 1) {
+      const more = document.createElement('details'); more.className = 'skill-update-alternatives';
+      const summary = document.createElement('summary'); summary.dataset.label = `比较其他方案（${group.candidates.length - 1}）`; summary.textContent = summary.dataset.label; more.append(summary);
+      lazyDetails(more, `${lane}:${group.skillName}`, details => {
+        for (const candidate of group.candidates.slice(1)) details.append(renderCandidate(candidate));
+      });
+      box.append(more);
+    }
+    return box;
+  }
+
+  const draftList = q('[data-draft-list]'), draftCount = q('[data-draft-count]');
+  const groupNodes = new Map();
+  const archive = q('[data-draft-processed]'), archivedList = q('[data-draft-processed-list]');
+  let archived = [];
+  const renderArchive = () => {
+    archivedList.replaceChildren(...(archive.open ? archived.map(draft => {
+      const row = renderDraftRow(draft);
+      row.skillDraftSearchText = searchableDraft(draft); return row;
+    }) : []));
+  };
+  archive.addEventListener('toggle', renderArchive);
+
+  function syncGroups(list, nodes, groups, changed, lane) {
+    list.querySelector(':scope > .dp-empty')?.remove();
+    const names = new Set(groups.map(group => group.skillName));
+    for (const [name, node] of nodes) {
+      if (!names.has(name)) { node.remove(); nodes.delete(name); }
+    }
+    let cursor = list.firstElementChild;
+    for (const group of groups) {
+      let node = nodes.get(group.skillName);
+      if (!node || !changed || changed.has(group.skillName)) {
+        const updated = renderGroup(group, lane);
+        if (node) { if (node === cursor) cursor = updated; node.replaceWith(updated); }
+        nodes.set(group.skillName, updated); node = updated;
+      }
+      if (node !== cursor) list.insertBefore(node, cursor);
+      cursor = node.nextElementSibling;
+    }
+  }
+  const secondary = ['conflict', 'repair'].map(lane => {
+    const section = q(`[data-inbox-category="${lane}"]`), list = section.querySelector('[data-lane-list]');
+    const nodes = new Map();
+    const entry = { lane, groups: [], section, render: changed => {
+      if (section.open) syncGroups(list, nodes, entry.groups, changed, lane);
+      else { list.replaceChildren(); nodes.clear(); }
+    } };
+    section.addEventListener('toggle', () => entry.render());
+    return entry;
+  });
+
+  const renderDrafts = ({ items, model, changed, complete = true }) => {
+    const { groups, processed } = model || groupSkillDraftUpdates(items);
+    const { lanes, count, eligible } = skillDraftInbox(groups);
+    eligibleDrafts = eligible;
+    if (complete) {
+      for (const [name, choice] of selectedDrafts) {
+        const current = eligible.get(choice.id);
+        if (!current || draftIdentity(current) !== draftIdentity(choice)) selectedDrafts.delete(name);
+      }
+    }
+    syncGroups(draftList, groupNodes, lanes.ready, changed, 'ready');
+    if (!lanes.ready.length && !lanes.conflict.length && !lanes.repair.length) draftList.innerHTML = '<div class="dp-empty">当前没有可采用的改进</div>';
+    draftList.dataset.actionableCount = String(count);
+    draftList.dataset.reviewState = complete ? 'complete' : 'checking';
+    draftCount.textContent = complete
+      ? count ? `${count} 个技能有可采用的建议。` : lanes.conflict.length || lanes.repair.length ? '暂无可直接采用的改进' : '本次核验已完成'
+      : '正在核验候选…';
+    for (const entry of secondary) {
+      entry.groups = lanes[entry.lane];
+      entry.section.hidden = !entry.groups.length;
+      entry.section.skillDraftSearchText = entry.groups.flatMap(group => group.records.map(searchableDraft)).join(' ');
+      entry.section.querySelector('[data-lane-count]').textContent = `${entry.groups.length} 个技能`;
+      entry.render(changed);
+    }
+    if (!changed || archived.length !== processed.length || processed.some((draft, index) => draft !== archived[index])) {
+      archived = processed;
+      archive.hidden = !archived.length;
+      archive.skillDraftSearchText = processed.map(searchableDraft).join(' ');
+      q('[data-draft-processed-count]').textContent = `${archived.length} 条`;
+      renderArchive();
+    }
+    syncSelection();
+  };
+
+  const unwrapDraftRows = response => {
+    if (response?.ok === false) throw Error(response.error || '读取技能草稿失败');
+    const items = Array.isArray(response) ? response : response?.items;
+    if (!Array.isArray(items)) throw Error('读取技能草稿失败');
+    return items;
   };
 
   const draftRefresh = createSkillPanelRefreshQueue({
-    isConnected: () => mount.isConnected,
-    load: () => typeof draftApi?.list === 'function' ? draftApi.list({}) : null,
-    render: response => {
-      const list = q('[data-draft-list]');
-      const count = q('[data-draft-count]');
-      if (!draftApi || typeof draftApi.list !== 'function') {
-        if (list) list.innerHTML = '<div class="dp-empty">当前版本暂不支持 Skill 草稿</div>';
-        if (count) count.textContent = '不可用';
-        return;
+    isConnected: () => draftList.isConnected,
+    load: async (_options, emit, isCurrent) => {
+      const review = draftApi?.reconcileCandidates || draftApi?.reviewCandidates;
+      if (!draftApi?.listSummaries || !review) {
+        if (!draftApi?.list) return null;
+        return { items: unwrapDraftRows(await draftApi.list({})) };
       }
-      if (!response || response.ok === false) {
-        if (list) list.innerHTML = '<div class="dp-empty">草稿加载失败，请稍后重试</div>';
-        if (count) count.textContent = '加载失败';
-        return;
+      const items = unwrapDraftRows(await draftApi.listSummaries());
+      const model = groupSkillDraftUpdates(items);
+      const pending = new Set(model.groups);
+      if (!pending.size) return { items, model };
+      if (!emit({ items, model, complete: false })) return;
+      const records = new Map(items.map(draft => [draft.id, draft]));
+      const visible = new Set();
+      const visibility = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (entry.intersectionRect.height > 0 && entry.intersectionRect.width > 0) visible.add(entry.target.dataset.skillGroup);
+          else visible.delete(entry.target.dataset.skillGroup);
+        }
+      });
+      for (const group of pending) visibility.observe(groupNodes.get(group.skillName));
+      try {
+        let first = true;
+        while (pending.size && isCurrent()) {
+          // Keep the very first group and newly visible groups responsive. When
+          // only off-screen rows remain, amortize IPC without enqueuing ahead of user actions.
+          const matching = [...pending].filter(group => !groupNodes.get(group.skillName)?.hidden);
+          const onScreen = matching.filter(group => visible.has(group.skillName));
+          // A refresh may start scrolled halfway down the list, before the
+          // observer has delivered its first frame. Resolve that first row once.
+          if (first && !onScreen.length && draftList.getClientRects().length) {
+            const firstVisible = matching.find(group => {
+              const bounds = groupNodes.get(group.skillName).getBoundingClientRect();
+              return bounds.height > 0 && bounds.bottom > 0 && bounds.top < window.innerHeight;
+            });
+            if (firstVisible) onScreen.push(firstVisible);
+          }
+          const preferred = onScreen.length ? onScreen : matching;
+          const batch = preferred.length ? preferred : pending;
+          const ids = [], changed = new Set();
+          for (const group of batch) {
+            pending.delete(group); changed.add(group.skillName);
+            for (const draft of group.records) ids.push(draft.id);
+            if (first || ids.length >= 48) break;
+          }
+          first = false;
+          const verified = unwrapDraftRows(await review.call(draftApi, ids));
+          if (!isCurrent()) return;
+          const missing = new Set(ids);
+          for (const draft of verified) {
+            records.set(draft.id, draft);
+            missing.delete(draft.id);
+            changed.add(draft.skillName);
+          }
+          for (const id of missing) records.delete(id);
+          const update = { items: [...records.values()], changed, complete: !pending.size };
+          if (!pending.size) return update;
+          if (!emit(update)) return;
+        }
+      } finally {
+        visibility.disconnect();
       }
-      renderDrafts(Array.isArray(response) ? response : response.items);
+    },
+    render: update => {
+      if (update) renderDrafts(update);
+      else if (!draftApi?.list) {
+        draftList.innerHTML = '<div class="dp-empty">当前版本暂不支持 Skill 草稿</div>';
+        draftCount.textContent = '不可用';
+      }
     },
     onError: error => {
-      const list = q('[data-draft-list]'), count = q('[data-draft-count]');
-      if (list) list.innerHTML = '<div class="dp-empty">草稿加载失败，请稍后重试</div>';
-      if (count) count.textContent = '加载失败';
+      groupNodes.clear(); archived = []; archive.hidden = true; archive.skillDraftSearchText = ''; renderArchive();
+      for (const entry of secondary) { entry.groups = []; entry.section.hidden = true; entry.section.skillDraftSearchText = ''; entry.render(); }
+      eligibleDrafts.clear(); syncSelection(); draftList.dataset.actionableCount = '0';
+      draftList.dataset.reviewState = 'error';
+      draftList.innerHTML = '<div class="dp-empty">草稿加载失败，请稍后重试</div>';
+      draftCount.textContent = '加载失败';
       console.warn('[skills] Skill 草稿读取失败', error);
     },
   });
-  const reloadDrafts = () => draftRefresh.request().catch(() => {});
+  const recordsView = q('[data-draft-review]');
+  let recordsDirty = true;
+  const reloadDrafts = () => {
+    recordsDirty = false;
+    return draftRefresh.request().catch(() => {});
+  };
+  recordsView.addEventListener('skill-records-open', () => {
+    if (recordsDirty) void reloadDrafts();
+  });
+
+  batchButton.addEventListener('click', async () => {
+    const targets = choices();
+    if (!targets.length || batchButton.disabled) return;
+    const releaseDraft = draftRefresh.hold(), releaseOverview = overviewRefresh.hold();
+    batchBusy = true; syncSelection();
+    const sections = [draftList, ...secondary.map(entry => entry.section), archive];
+    sections.forEach(section => { section.inert = true; });
+    try {
+      const confirmed = await customConfirm({
+        title: `采用 ${targets.length} 个技能的改进？`,
+        message: '每个技能会在采用前重新校验。已采用的改进可在版本历史中分别回滚。',
+        items: targets.map(draft => [displaySkill(draft.skillName), draft.behaviorSummary || summarizeSkillDraftChanges(draft.changes).text, draft.skillName]),
+        confirmText: `采用 ${targets.length} 项`, cancelText: '取消',
+      });
+      if (!confirmed) return;
+      const failures = [];
+      let succeeded = 0;
+      batchResult.hidden = false;
+      for (const [index, draft] of targets.entries()) {
+        batchResult.textContent = `正在采用 ${index + 1} / ${targets.length} · ${displaySkill(draft.skillName)}`;
+        try {
+          const blocked = await preflight(draft);
+          if (blocked) throw Error(skillDraftErrorMessage(blocked));
+          const response = await draftApi.publish(draft.id);
+          if (!response || response.ok === false) throw Error(skillDraftErrorMessage(response, '采用失败'));
+          selectedDrafts.delete(draft.skillName); succeeded++;
+        } catch (error) {
+          failures.push(`${displaySkill(draft.skillName)}：${error.message || '采用失败'}`);
+        }
+      }
+      batchResult.textContent = succeeded ? `已采用 ${succeeded} 项，可在处理历史中查看版本。` : '';
+      if (failures.length) {
+        const info = document.createElement('details');
+        const summary = document.createElement('summary'); summary.textContent = `${failures.length} 项未采用，查看原因`;
+        const list = document.createElement('ul');
+        for (const failure of failures) { const li = document.createElement('li'); li.textContent = failure; list.append(li); }
+        info.append(summary, list); batchResult.append(info);
+      }
+      draftRefresh.invalidate();
+      if (succeeded) overviewRefresh.invalidate({ refresh: false });
+    } finally {
+      releaseDraft(); releaseOverview();
+      try { await Promise.all([draftRefresh.whenIdle(), overviewRefresh.whenIdle()]); }
+      catch (_) { /* The inbox reports refresh failures and keeps the batch result. */ }
+      finally {
+        batchBusy = false; sections.forEach(section => { section.inert = false; }); syncSelection();
+        if (batchButton.isConnected && document.activeElement === document.body) {
+          const focus = batchButton.disabled ? batchResult : batchButton;
+          focus.tabIndex = batchButton.disabled ? -1 : 0; focus.focus({ preventScroll: true });
+        }
+      }
+    }
+  });
 
   q('[data-draft-refresh]').addEventListener('click', async (event) => {
     const button = event.currentTarget;
@@ -10710,6 +11816,20 @@ async function renderSkillCuratorPanel(mount) {
   // 渲染主列表(已安装技能 + 用量/状态徽标 + 置顶/归档/删除)
   const renderList = (items, usageReady = true) => {
     const list = q('[data-list]');
+    const nameCounts = new Map();
+    for (const item of items || []) {
+      const name = item.displayName || item.name; nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
+    }
+    skillNames = new Map((items || []).map(item => {
+      const name = item.displayName || item.name;
+      return [item.name, nameCounts.get(name) > 1 && name !== item.name ? `${name}（${item.name}）` : name];
+    }));
+    for (const entry of secondary) entry.section.skillDraftSearchText = entry.groups.flatMap(group => group.records.map(searchableDraft)).join(' ');
+    archive.skillDraftSearchText = archived.map(searchableDraft).join(' ');
+    for (const label of mount.querySelectorAll('[data-draft-skill-name]')) {
+      const value = displaySkill(label.dataset.draftSkillName);
+      if (value !== label.textContent) label.textContent = value;
+    }
     const count = q('[data-skill-count]');
     if (count) count.textContent = `${items ? items.length : 0} 个技能`;
     if (!items || !items.length) {
@@ -10983,36 +12103,25 @@ async function renderSkillCuratorPanel(mount) {
     if (txt) txt.textContent = opt ? opt.textContent.trim() : val;
     root.querySelectorAll('.cs-option').forEach((o) => o.classList.toggle('selected', o === opt));
   };
-  const curFindTask = async () => {
-    try {
-      const r = await window.api.scheduler.list();
-      if (r && r.ok) return (r.items || []).find((t) => t.builtin === CURATOR_BUILTIN) || null;
-    } catch (_) {}
-    return null;
-  };
   const curBuildCron = () => {
     const [h, m] = curGetTime().split(':').map((x) => parseInt(x, 10) || 0);
     return `${m} ${h} * * ${curGetDow()}`;
   };
-  // 体检任务体:prompt + workingDir 都从 main 现取(prompt 自带最新技能清单)
-  const curTaskBody = async (enabled) => {
-    let prompt = '', dir = '';
-    try { const p = await window.api.skills.curatorPrompt(); if (p && p.ok) prompt = p.prompt; } catch (_) {}
-    try { const d = await window.api.skills.getDir(); if (d && d.ok) dir = d.dir; } catch (_) {}
-    return {
-      name: '技能库体检', builtin: CURATOR_BUILTIN, enabled,
-      schedule: { kind: 'cron', cron: curBuildCron() },
-      action: { type: 'chat', prompt, model: curGetModel(), memory: 'off', sessionMode: 'isolated', mode: 'plain', workingDir: dir },
-      delivery: { notify: true, saveToHistory: true },
-    };
-  };
+  // 调度器在实际运行时准备隔离工作区及对应的技能清单。
+  const curTaskBody = enabled => ({
+    name: '技能库体检', builtin: CURATOR_BUILTIN, enabled,
+    schedule: { kind: 'cron', cron: curBuildCron() },
+    action: { type: 'chat', prompt: '运行隔离的技能库体检，并把任何候选变更提交为待审核草稿。',
+      model: curGetModel(), memory: 'off', sessionMode: 'isolated', mode: 'plain', workingDir: null },
+    delivery: { notify: true, saveToHistory: true },
+  });
   if (curModelRoot) {
     curModelRoot.setAttribute('aria-label', '技能体检模型');
     curModelRoot.addEventListener('settings-segment-change', async () => {
       const model = curGetModel();
       try {
         await saveMaintenanceModel('skillMaintenanceModel', model);
-        const t = await curFindTask();
+        const t = await findMaintenanceTask(CURATOR_BUILTIN);
         if (t) {
           await window.api.scheduler.update(t.id, {
             action: { ...(t.action || {}), model },
@@ -11025,7 +12134,9 @@ async function renderSkillCuratorPanel(mount) {
   }
   let curFirstFill = true;
   const refreshCur = async () => {
-    const t = await curFindTask();
+    let t;
+    try { t = await findMaintenanceTask(CURATOR_BUILTIN); }
+    catch (error) { curNext.textContent = error.message || '读取定时任务失败'; return; }
     if (curFirstFill) {
       curFirstFill = false;
       curOn.classList.add('no-anim');
@@ -11055,42 +12166,50 @@ async function renderSkillCuratorPanel(mount) {
   if (curOn) {
     curOn.addEventListener('click', async () => {
       const turnOn = !curOn.classList.contains('on');
-      curOn.classList.toggle('on', turnOn);
-      curOn.setAttribute('aria-checked', String(turnOn));
-      if (curSchedRow) curSchedRow.style.opacity = turnOn ? '' : '0.45';
-      const t = await curFindTask();
-      if (turnOn) {
-        if (t) await window.api.scheduler.toggle(t.id, true);
-        else await window.api.scheduler.create(await curTaskBody(true));
-        showToast('已开启定期技能体检');
-      } else if (t) {
-        await window.api.scheduler.toggle(t.id, false);
-        showToast('已关闭定期技能体检');
+      curOn.disabled = true;
+      try {
+        await setMaintenanceEnabled(CURATOR_BUILTIN, turnOn, curTaskBody);
+        showToast(turnOn ? '已开启定期技能体检' : '已关闭定期技能体检');
+      } catch (error) { showToast(error.message || '定时任务设置失败'); }
+      finally {
+        await refreshCur();
+        curOn.disabled = false;
       }
-      refreshCur();
     });
   }
   const curOnSchedChange = async () => {
-    const t = await curFindTask();
-    if (t) { await window.api.scheduler.update(t.id, { schedule: { kind: 'cron', cron: curBuildCron() } }); refreshCur(); }
+    try {
+      const t = await findMaintenanceTask(CURATOR_BUILTIN);
+      if (t) await window.api.scheduler.update(t.id, { schedule: { kind: 'cron', cron: curBuildCron() } });
+    } catch (error) { showToast(error.message || '定时任务设置失败'); }
+    void refreshCur();
   };
   for (const root of [curDowRoot, curTimeRoot]) {
     if (root) root.querySelectorAll('.cs-option').forEach((o) => o.addEventListener('click', curOnSchedChange));
   }
   if (curRun) {
     curRun.addEventListener('click', async () => {
-      let t = await curFindTask();
-      if (!t) {
-        const r = await window.api.scheduler.create(await curTaskBody(false));
-        t = r && r.task;
-        if (!t) { showToast('创建体检任务失败'); return; }
-      } else {
-        // 已存在任务:用最新技能清单刷新它的 prompt(技能库可能已变)
-        try { const p = await window.api.skills.curatorPrompt(); if (p && p.ok) { const body = await curTaskBody(t.enabled); await window.api.scheduler.update(t.id, { action: body.action }); } } catch (_) {}
+      if (curRun.disabled) return;
+      curRun.disabled = true;
+      try {
+        let t = await findMaintenanceTask(CURATOR_BUILTIN);
+        const body = curTaskBody(false);
+        if (!t) {
+          const result = await window.api.scheduler.create(body);
+          t = result?.task;
+          if (!t) throw new Error(result?.error || '创建体检任务失败');
+        } else if (Object.entries(body.action).some(([key, value]) => t.action?.[key] !== value)) {
+          const result = await window.api.scheduler.update(t.id, { action: body.action });
+          if (!result?.ok) throw new Error(result?.error || '更新体检任务失败');
+        }
+        const result = await window.api.scheduler.runNow(t.id);
+        showToast(result?.ok ? '技能体检已开始，完成后会通知' : result?.error || '技能体检未启动');
+      } catch (error) {
+        showToast(error.message || '技能体检未启动');
+      } finally {
+        curRun.disabled = false;
+        void refreshCur();
       }
-      window.api.scheduler.runNow(t.id);   // 不等待体检完成；结束后由系统通知
-      showToast('技能体检已开始,完成后会通知');
-      refreshCur();
     });
   }
   refreshCur();
@@ -11107,7 +12226,8 @@ async function renderSkillCuratorPanel(mount) {
   if (draftApi && typeof draftApi.onEvent === 'function') {
     skillDraftEventOff = draftApi.onEvent((event) => {
       if (!mount.isConnected) return;
-      draftRefresh.invalidate();
+      if (mount.dataset.recordsVisible === 'true' && recordsView.getClientRects().length) draftRefresh.invalidate();
+      else recordsDirty = true;
       if (event && ['skillDraft.published', 'skillDraft.rolledBack'].includes(event.type)) {
         overviewRefresh.invalidate({ refresh: false });
       }
@@ -11154,7 +12274,7 @@ async function renderSkillCuratorPanel(mount) {
     }
   }).catch((error) => console.warn('[settings] 技能维护配置读取失败', error));
 
-  await Promise.all([reload({ throwOnError: true }), reloadDrafts(), applyConfigPromise]);
+  await Promise.all([reload({ throwOnError: true }), applyConfigPromise]);
 
   // 旧版本已安装的 Skill 可能没有 agents/relay.yaml。技能页先正常展示，
   // 再后台增量补齐；完成后原位刷新，不把 LLM 扫描塞进 Relay 启动流程。
@@ -11167,16 +12287,41 @@ async function renderSkillCuratorPanel(mount) {
       showToast(`已为 ${result.total} 个历史技能生成中文标题和摘要`);
     }
   }).catch((error) => console.warn('[skills] 历史技能元数据补齐失败', error));
-  return { refresh: () => Promise.all([reload({ throwOnError: true }), reloadDrafts()]) };
+  return {
+    refresh: () => {
+      recordsDirty = true;
+      return Promise.all([reload({ throwOnError: true }), !recordsView.hidden && reloadDrafts()]);
+    },
+    whenDraftsReady: () => recordsDirty ? reloadDrafts() : draftRefresh.whenIdle(),
+  };
 }
 
 // Relay 记忆管理：模型通过受控工具提出候选，用户可确认、编辑和恢复。
 //   在设置右侧查看/编辑单条、删除、查看只读索引 MEMORY.md。
 //   mount = #memorySection 容器。
-function memoryHealthPresentation(health) {
-  const labels = { active: '可用', draft: '待确认', inactive: '未生效', invalid: '需修复' };
-  if (!health || !Object.hasOwn(labels, health.state)) return null;
-  return { state: health.state, label: labels[health.state], reason: health.reason || '', legacy: !!health.legacy };
+function memoryHealthPresentation(record, historyLabel) {
+  const health = record.health;
+  if (!health || record.isIndex) return null;
+  if (health.state === 'inactive') {
+    const item = { scope: record.scope, status: record.memoryStatus, health, reviewDisposition: record.reviewDisposition };
+    return { state: health.state, label: historyLabel?.(item) || health.label,
+      reason: item.reviewDisposition === 'ignored' ? '同一条建议不会再次提醒。' : health.reason };
+  }
+  return { state: health.state, label: { draft: '待确认', invalid: '需修复' }[health.state] || '', reason: health.reason || '' };
+}
+
+function memoryMaintenanceStatus(state) {
+  if (state?.running) return '正在整理…';
+  const run = state?.lastRun;
+  if (!run) return '';
+  if (run.ok === false) return run.cancelled ? '上次整理已取消' : '上次整理未完成，可重新运行';
+  const parts = [];
+  if (run.compacted > 0) parts.push(`已合并 ${run.compacted} 条重复记忆`);
+  const suggested = (run.candidates || 0) + (run.merged || 0);
+  if (suggested > 0) parts.push(`新增 ${suggested} 条待确认建议`);
+  if (run.pending) parts.push('仍有变动待整理');
+  if (!parts.length) parts.push('没有新的待确认记忆');
+  return '上次整理 · ' + parts.join(' · ');
 }
 
 async function renderMemoryPanel(mount) {
@@ -11191,7 +12336,6 @@ async function renderMemoryPanel(mount) {
   mount.innerHTML = `
     <div data-memory-overview></div>
     <section class="memory-maintenance" aria-label="自动整理与维护">
-    <h3 class="set-section-head mem-auto-heading">自动整理与维护</h3>
     <div class="set-panel mem-auto-panel" data-mem-auto-panel>
       <div class="set-row">
         <div class="set-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg></div>
@@ -11215,6 +12359,12 @@ async function renderMemoryPanel(mount) {
         </div>
       </div>
     </div>
+    <div class="mem-overview-footer">
+      <button class="mem-btn mem-quiet-button" type="button" data-mem-check>检查记忆</button>
+      <button class="mem-btn mem-quiet-button" type="button" data-mem-index>查看索引</button>
+      <span role="status" data-memory-maintenance-check-result></span>
+      <button class="mem-btn mem-quiet-button" type="button" data-memory-show-repairs hidden>查看需修复记忆</button>
+    </div>
     </section>
 
   `;
@@ -11223,7 +12373,7 @@ async function renderMemoryPanel(mount) {
   //   开关=创建或启停;周几+时间=改 cron;「立即整理」=没有任务就先建一个(不启用),然后手动跑一次。
   let overview = null;
   const CONSOLIDATE_BUILTIN = 'memory-consolidate';
-  const CONSOLIDATE_PROMPT = '增量提炼已结束的历史会话，生成带来源的记忆候选；在同一作用域内归并重复和冲突，等待用户确认。';
+  const CONSOLIDATE_PROMPT = '从已结束对话的新增或修改轮次中提炼记忆。在同一适用范围内合并重复记录，保留已确认或忽略的决定，新建议交给用户确认。';
   const autoOn = q('[data-auto-on]'), autoNext = q('[data-auto-next]'), autoRun = q('[data-auto-run]');
   bindCustomSelects(mount);   // 激活「每周X」「时间」自绘下拉(与设置其它下拉同款)
   bindSettingsSegmented(mount);
@@ -11245,13 +12395,6 @@ async function renderMemoryPanel(mount) {
     root.querySelectorAll('.cs-option').forEach((o) => o.classList.toggle('selected', o === opt));
   };
 
-  const findConsolidate = async () => {
-    try {
-      const r = await window.api.scheduler.list();
-      if (r && r.ok) return (r.items || []).find((t) => t.builtin === CONSOLIDATE_BUILTIN) || null;
-    } catch (_) {}
-    return null;
-  };
   const buildCron = () => {
     const [h, m] = getTime().split(':').map((x) => parseInt(x, 10) || 0);
     return `${m} ${h} * * ${getDow()}`;
@@ -11270,7 +12413,7 @@ async function renderMemoryPanel(mount) {
       const model = getAutoModel();
       try {
         await saveMaintenanceModel('memoryMaintenanceModel', model);
-        const t = await findConsolidate();
+        const t = await findMaintenanceTask(CONSOLIDATE_BUILTIN);
         if (t) {
           await window.api.scheduler.update(t.id, {
             action: { ...(t.action || {}), model },
@@ -11283,19 +12426,22 @@ async function renderMemoryPanel(mount) {
   }
   // 把任务现状回填到控件;cron 不是「分 时 * * 周」简单形态(对话里改过)就原样展示不动控件
   let autoFirstFill = true;   // 首次回填时抑制开关滑动动画(状态来自异步,避免"先关后开"滑入)
+  let refreshSequence = 0, submittingRun = false;
   const refreshAuto = async () => {
+    const seq = ++refreshSequence;
     const statusNode = q('[data-memory-learning-status]');
-    let learningRunning = false;
-    if (window.api.memory.learningStatus) {
-      try {
-        const state = await window.api.memory.learningStatus();
-        learningRunning = !!state?.running;
-        statusNode.hidden = !state?.running && !state?.lastRun;
-        statusNode.textContent = state?.running ? '正在提炼与整理…' : state?.lastRun ? `新增 ${state.lastRun.candidates || 0} 条 · 归并 ${state.lastRun.merged || 0} 条` : '';
-        if (!state?.running && state?.lastRun?.ok === false) statusNode.textContent = state.lastRun.cancelled ? '上次整理已取消' : '上次整理未完成，可重新运行';
-      } catch (_) { statusNode.hidden = true; }
+    const [status, task] = await Promise.allSettled([window.api.memory.learningStatus?.(), findMaintenanceTask(CONSOLIDATE_BUILTIN)]);
+    if (seq !== refreshSequence) return;
+    const state = status.value, t = task.value;
+    const learningRunning = !!(state?.running || t?.running || submittingRun);
+    statusNode.textContent = learningRunning ? '正在整理…' : memoryMaintenanceStatus(state);
+    statusNode.hidden = !statusNode.textContent;
+    autoRun.disabled = learningRunning;
+    if (task.status === 'rejected') {
+      autoNext.textContent = task.reason?.message || '读取定时任务失败';
+      overview?.setSchedule(autoNext.textContent, learningRunning);
+      return;
     }
-    const t = await findConsolidate();
     if (autoFirstFill) {
       autoFirstFill = false;
       autoOn.classList.add('no-anim');
@@ -11325,42 +12471,49 @@ async function renderMemoryPanel(mount) {
     }
   };
   autoOn.addEventListener('click', async () => {
+    if (autoOn.getAttribute('aria-busy') === 'true') return;
     const turnOn = !autoOn.classList.contains('on');
-    autoOn.classList.toggle('on', turnOn);   // 先乐观切换,随后 refreshAuto 校准
-    const t = await findConsolidate();
-    if (turnOn) {
-      if (t) await window.api.scheduler.toggle(t.id, true);
-      else await window.api.scheduler.create(consolidateTaskBody(true));
-      showToast('已开启定期整理');
-    } else if (t) {
-      await window.api.scheduler.toggle(t.id, false);
-      showToast('已关闭定期整理');
+    autoOn.setAttribute('aria-busy', 'true');
+    try {
+      await setMaintenanceEnabled(CONSOLIDATE_BUILTIN, turnOn, consolidateTaskBody);
+      showToast(turnOn ? '已开启定期整理' : '已关闭定期整理');
+    } catch (error) { showToast(error.message || '定时任务设置失败'); }
+    finally {
+      await refreshAuto();
+      autoOn.removeAttribute('aria-busy');
     }
-    refreshAuto();
   });
   const onSchedChange = async () => {
-    const t = await findConsolidate();
-    if (t) { await window.api.scheduler.update(t.id, { schedule: { kind: 'cron', cron: buildCron() } }); refreshAuto(); }
+    try {
+      const t = await findMaintenanceTask(CONSOLIDATE_BUILTIN);
+      if (t) await window.api.scheduler.update(t.id, { schedule: { kind: 'cron', cron: buildCron() } });
+    } catch (error) { showToast(error.message || '定时任务设置失败'); }
+    void refreshAuto();
   };
   for (const root of [dowRoot, timeRoot]) {
     if (root) root.querySelectorAll('.cs-option').forEach((o) => o.addEventListener('click', onSchedChange));
   }
   autoRun.addEventListener('click', async () => {
-    let t = await findConsolidate();
-    if (!t) {
-      const r = await window.api.scheduler.create(consolidateTaskBody(false));
-      t = r && r.task;
-      if (!t) { showToast('创建整理任务失败'); return; }
-    } else {
-      // 立即执行也使用面板当前选择，避免旧任务仍带着历史模型。
-      const body = consolidateTaskBody(t.enabled);
-      await window.api.scheduler.update(t.id, { action: body.action });
-    }
-    const started = await window.api.scheduler.runNow(t.id);
-    showToast(started?.ok ? '提炼与整理已开始，完成后会通知' : started?.message || started?.error || '整理任务未启动');
-    refreshAuto();
+    if (submittingRun || autoRun.disabled) return;
+    submittingRun = autoRun.disabled = true;
+    overview?.setSchedule('正在整理…', true);
+    try {
+      let t = await findMaintenanceTask(CONSOLIDATE_BUILTIN);
+      if (!t) {
+        const r = await window.api.scheduler.create(consolidateTaskBody(false));
+        t = r && r.task;
+        if (!t) { showToast('创建整理任务失败'); return; }
+      } else if (t.running) return;
+      else {
+        // 立即执行也使用面板当前选择，避免旧任务仍带着历史模型。
+        const body = consolidateTaskBody(t.enabled);
+        await window.api.scheduler.update(t.id, { action: body.action });
+      }
+      const started = await window.api.scheduler.runNow(t.id);
+      showToast(started?.ok ? '记忆整理已开始' : started?.message || started?.error || '整理任务未启动');
+    } catch (error) { showToast(error.message || '整理任务未启动'); }
+    finally { submittingRun = false; void refreshAuto(); }
   });
-  refreshAuto();
 
   const host = getMemoryPageHost(mount);
   const listPage = mount.querySelector('.memory-list-page');
@@ -11382,8 +12535,46 @@ async function renderMemoryPanel(mount) {
   maintenancePage.addEventListener('keydown', event => {
     if (event.key === 'Escape' && !activeCustomSelect) { event.preventDefault(); event.stopPropagation(); closeMaintenance(); }
   });
+  const checkButton = q('[data-mem-check]'), checkResult = q('[data-memory-maintenance-check-result]'), repairs = q('[data-memory-show-repairs]');
+  const openMaintenance = (focus = maintenancePage.querySelector('[data-memory-maintenance-back]'), scrollTop = 0) => {
+    host.back();
+    const content = mount.closest('.set-content'); maintenanceScroll = content?.scrollTop || 0;
+    closeCustomSelect(); listPage.hidden = true; maintenancePage.hidden = false; mount.dataset.memoryView = 'maintenance';
+    if (content) content.scrollTop = scrollTop;
+    checkResult.textContent = ''; repairs.hidden = true;
+    focus.focus({ preventScroll: true }); void refreshAuto();
+  };
+  checkButton.addEventListener('click', async () => {
+    if (checkButton.disabled) return;
+    checkButton.disabled = true; checkButton.textContent = '检查中…';
+    checkResult.textContent = ''; repairs.hidden = true;
+    try {
+      const result = await overview.load({ check: true });
+      if (!result || maintenancePage.hidden) return;
+      if (!result.ok) { checkResult.textContent = result.message || '检查失败，请重试'; return; }
+      const count = result.summary?.invalid ?? result.items.filter(item => item.health?.state === 'invalid').length;
+      const incomplete = result.projectCheck?.available === false;
+      checkResult.textContent = [count ? `${count} 条需修复` : incomplete ? '' : '检查完成，未发现异常', incomplete ? '项目归属检查未完成，请重试' : ''].filter(Boolean).join(' · ');
+      repairs.hidden = !count;
+    } catch (error) { checkResult.textContent = error.message || '检查失败，请重试'; }
+    finally { checkButton.disabled = false; checkButton.textContent = '检查记忆'; }
+  });
+  repairs.addEventListener('click', () => { closeMaintenance(); overview.showRepairs(); });
+  const indexButton = q('[data-mem-index]');
+  indexButton.addEventListener('click', () => {
+    const scrollTop = mount.closest('.set-content')?.scrollTop || 0;
+    void host.open('MEMORY.md', '记忆索引', { backToMaintenance: () => openMaintenance(indexButton, scrollTop) });
+  });
   overview = window.RelayMemoryOverview.create({
     mount: q('[data-memory-overview]'), api: window.api.memory, notify: showToast, confirm: customConfirm,
+    initialProjectId: modal.dataset.projectMemory || null,
+    onScopeChange: scope => {
+      if (!modal.hasAttribute('data-project-memory')) return;
+      modal.dataset.memoryScope = scope;
+      projectComposer?.syncSelection();
+      const label = scope === 'all' ? '全部范围' : scope === 'global' ? '所有对话' : getProjectComposer()?.project(scope)?.name;
+      modal.querySelector('.modal-title').textContent = label ? `${label} / 记忆` : '项目记忆';
+    },
     owned: () => $('memorySection') === mount || !!settingsViewSnapshot?.fragment?.contains(mount),
     openDetail: renderMemoryEditor, renderBody: content => {
       const body = memoryMarkdownBody(String(content || ''));
@@ -11400,19 +12591,16 @@ async function renderMemoryPanel(mount) {
       if (!badge) { badge = document.createElement('span'); badge.className = 'mem-nav-count'; nav.append(badge); }
       badge.textContent = String(count); badge.hidden = !count; badge.setAttribute('aria-label', `${count} 条待确认记忆`);
     },
-    openMaintenance: () => {
-      host.back(); const content = mount.closest('.set-content'); maintenanceScroll = content?.scrollTop || 0;
-      closeCustomSelect(); listPage.hidden = true; maintenancePage.hidden = false; mount.dataset.memoryView = 'maintenance';
-      if (content) content.scrollTop = 0;
-      maintenancePage.querySelector('[data-memory-maintenance-back]').focus({ preventScroll: true });
-      void refreshAuto();
-    },
+    openMaintenance,
     run: () => autoRun.click(),
     openConversation: async source => {
       try { if (!await loadConversation(source.conversationId, { turnId: source.turnId, turnIndex: source.turnIndex, side: source.role })) showToast('原对话已不存在，仍保留提炼时的摘录'); }
       catch (_) { showToast('原对话暂时无法打开'); }
     },
   });
+  mount._memoryOverview = overview;
+  host.scopeLabel = item => overview.scopeLabel(item);
+  host.historyLabel = item => overview.historyLabel(item);
   mount._memoryFileBusy = file => overview.isBusy(file);
   host.refreshList = () => overview.load();
   if (memoryUsageUpdateOff) memoryUsageUpdateOff();
@@ -11452,9 +12640,8 @@ function renderStatsPanel(mount) {
 
 function memoryMarkdownBody(content) {
   const text = String(content || '').replace(/^\uFEFF/, '');
-  if (!/^---\s*(?:\r?\n)/.test(text)) return text;
-  const match = text.match(/^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/);
-  return match ? text.slice(match[0].length).trimStart() : text;
+  const match = text.match(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/);
+  return match ? text.slice(match[0].length) : text;
 }
 
 // Agent / 技能详情复用记忆详情的 Markdown 阅读 + 源码编辑结构。
@@ -11570,9 +12757,9 @@ function getMemoryPageHost(mount) {
   detail.setAttribute('aria-label', '记忆详情'); mount.append(list, detail);
   const records = new Map();
   const recordKey = file => /^Win/i.test(navigator.platform || '') ? file.toLowerCase() : file;
-  let active = null, listScroll = 0, listFocus = null, motion = null;
+  let active = null, listScroll = 0, listFocus = null, motion = null, backToMaintenance = null;
   const owned = () => $('memorySection') === mount || !!settingsViewSnapshot?.fragment?.contains(mount);
-  const visible = () => mount.isConnected && mount.closest('.set-cat')?.classList.contains('active');
+  const visible = () => activeView === 'settings' && mount.isConnected && mount.closest('.set-cat')?.classList.contains('active');
   const notify = record => { if (owned() && active === record) record.paint?.(); };
   const animate = (node, direction) => {
     motion?.cancel(); motion = null;
@@ -11582,32 +12769,48 @@ function getMemoryPageHost(mount) {
   };
   const returnToList = () => {
     if (!active) return;
-    active.paint = null; active = null;
+    active.paint = null; active = null; backToMaintenance = null;
     detail.hidden = true; detail.replaceChildren(); list.hidden = false;
     const content = mount.closest('.set-content');
     if (content) content.scrollTop = listScroll;
     animate(list, 'back');
     requestAnimationFrame(() => {
-      if (!owned() || active || !visible()) return;
+      if (!owned() || active || list.hidden || !visible()) return;
       if (content) content.scrollTop = listScroll;
       if (listFocus?.isConnected) listFocus.focus({ preventScroll: true });
     });
   };
+  const returnFromDetail = () => {
+    const restore = backToMaintenance;
+    returnToList();
+    restore?.();
+  };
   const load = record => {
     if (record.pendingRead) return record.pendingRead;
+    const readScope = mount._memoryOverview?.scope || 'all';
     record.loading = true; record.readError = false; record.error = ''; notify(record);
     record.pendingRead = (async () => {
       try {
         const result = await window.api.memory.read(record.file);
         if (!result || !result.ok) throw Object.assign(new Error(result?.message || result?.error || '记忆读取失败，请重试'), { code: result?.code });
+        if (readScope !== 'all' && (readScope === 'global'
+          ? result.meta?.scope !== 'global'
+          : result.meta?.scope !== 'project' || result.meta.projectId !== readScope)) {
+          throw Object.assign(new Error('这条记忆已不在当前范围，请返回列表后重试'), { code: 'MEMORY_SCOPE_CHANGED' });
+        }
         record.original = record.content = String(result.content || ''); record.revision = result.revision; record.health = result.health;
+        record.displayTitle = result.displayTitle;
+        record.scope = result.meta?.scope; record.projectId = result.meta?.projectId;
+        record.reviewDisposition = result.reviewDisposition;
         record.sources = Array.isArray(result.meta?.sources) ? result.meta.sources : [];
+        record.evidenceCount = Number.isSafeInteger(result.evidenceCount) && result.evidenceCount >= 0 ? result.evidenceCount : record.sources.length;
         record.replaces = Array.isArray(result.meta?.replaces) ? result.meta.replaces : [];
         record.memoryStatus = result.meta?.status; record.loaded = true;
       } catch (error) {
-        if (error.code === 'MEMORY_NOT_FOUND') {
+        if (error.code === 'MEMORY_NOT_FOUND' || error.code === 'MEMORY_SCOPE_CHANGED') {
           record.original = record.content = ''; record.sources = []; record.replaces = [];
           record.loaded = false; record.editing = false; record.revision = null; record.health = null;
+          record.displayTitle = ''; record.scope = null; record.evidenceCount = 0; record.reviewDisposition = null;
         }
         record.readError = true; record.error = error.message || '记忆读取失败，请重试';
       }
@@ -11618,11 +12821,20 @@ function getMemoryPageHost(mount) {
   const save = async record => {
     if (record.saving || !record.loaded || record.isIndex) return;
     const content = record.content;
+    const overview = mount._memoryOverview;
+    const scope = overview?.scope || 'all';
+    const correction = record.health?.state === 'active' || (!record.health?.state && record.memoryStatus === 'active');
+    const writeOptions = { correction };
+    if (scope !== 'all') writeOptions.projectId = scope === 'global' ? null : scope;
     record.saving = true; record.error = ''; record.status = ''; notify(record);
     try {
-      const result = await window.api.memory.write(record.file, content, record.revision);
+      const result = await window.api.memory.write(record.file, content, record.revision, writeOptions);
       if (!result || !result.ok) throw new Error(result?.message || result?.error || '保存失败，请重试');
       record.original = content; record.revision = result.revision; record.editing = false; record.status = '已保存';
+      if (owned() && result.undoId) {
+        overview.showEditUndo(record, result);
+        if (active === record && visible() && scope !== 'all' && scope === overview.scope) returnToList();
+      }
       await load(record);
       if (owned()) void host.refreshList?.().catch(() => {});
     } catch (error) { record.error = error.message || '保存失败，请重试'; }
@@ -11635,8 +12847,8 @@ function getMemoryPageHost(mount) {
   const render = record => {
     detail.innerHTML = `
       <header class="memory-detail-head">
-        <button class="memory-back" type="button" data-memory-back aria-label="返回记忆列表" title="返回记忆列表"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg></button>
-        <div class="memory-detail-title"><h2>${escapeHtml(record.title)}</h2><span>${escapeHtml(record.file)}</span></div>
+        <button class="memory-back" type="button" data-memory-back aria-label="${backToMaintenance ? '返回整理与维护' : '返回记忆列表'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg></button>
+        <div class="memory-detail-title"><h2></h2><span data-memory-detail-scope></span></div>
         <div class="detail-head-actions"><button class="mem-view-toggle" id="memOpenLocal" type="button">在本地打开</button>${record.isIndex ? '' : '<button class="mem-view-toggle" id="memViewToggle" type="button">编辑</button>'}</div>
       </header>
       <div class="memory-detail-health" data-memory-detail-health hidden><span class="memory-health-badge"></span><span class="memory-health-reason"></span></div>
@@ -11654,22 +12866,34 @@ function getMemoryPageHost(mount) {
     const markdown = target => {
       const body = memoryMarkdownBody(record.content);
       target.innerHTML = body.trim() ? renderMarkdown(body) : '<div class="memory-preview-empty">这条记忆暂无正文。</div>';
+      const heading = target.firstElementChild;
+      if (target === preview && heading?.matches('h1,h2') && heading.nextElementSibling && !heading.querySelector('a')
+          && heading.textContent.trim() === record.displayTitle) heading.hidden = true;
     };
     record.paint = () => {
       if (active !== record || !detail.contains(editor)) return;
       detail.dataset.memoryFile = record.file; detail.dataset.memoryEditing = String(record.editing);
-      const health = record.isIndex ? null : memoryHealthPresentation(record.health);
+      q('.memory-detail-title h2').textContent = record.displayTitle || record.title;
+      const scopeLabel = q('[data-memory-detail-scope]');
+      scopeLabel.textContent = record.isIndex ? record.file : record.scope ? host.scopeLabel?.(record) || '' : '';
+      scopeLabel.hidden = !scopeLabel.textContent;
+      const health = memoryHealthPresentation(record, host.historyLabel);
       const healthPanel = q('[data-memory-detail-health]');
       healthPanel.hidden = !health || health.state === 'active' || record.loading || record.readError;
       if (health) {
         healthPanel.dataset.memoryHealth = health.state;
-        healthPanel.querySelector('.memory-health-badge').textContent = health.state === 'active' ? '' : health.label;
-        healthPanel.querySelector('.memory-health-reason').textContent = health.state === 'active' ? '' : health.reason;
+        healthPanel.querySelector('.memory-health-badge').textContent = health.label;
+        healthPanel.querySelector('.memory-health-reason').textContent = health.state === 'active' ? '' : health.reason || '';
       }
       const provenance = q('[data-memory-sources]'), sourceItems = q('[data-memory-source-items]');
-      provenance.hidden = !record.sources?.length || record.editing || record.loading || record.readError;
-      provenance.querySelector('summary').textContent = record.sources?.length ? `来源（${record.sources.length}）` : '';
+      provenance.hidden = !record.evidenceCount || record.editing || record.loading || record.readError;
+      provenance.querySelector('summary').textContent = record.evidenceCount ? `来源（${record.evidenceCount}）` : '';
       sourceItems.replaceChildren();
+      if (record.evidenceCount > (record.sources?.length || 0)) {
+        const sample = document.createElement('p'); sample.className = 'memory-source-label';
+        sample.textContent = record.sources.length ? `显示其中 ${record.sources.length} 条记录` : '尚无可查看的摘录';
+        sourceItems.append(sample);
+      }
       for (const item of record.sources || []) {
         const row = document.createElement('div'); row.className = 'memory-source-item';
         const label = document.createElement('div'); label.className = 'memory-source-label';
@@ -11706,7 +12930,7 @@ function getMemoryPageHost(mount) {
       if (record.loaded) markdown(record.editing ? live : preview);
       else { preview.textContent = record.loading ? '正在读取记忆…' : record.error || '正在读取记忆…'; }
     };
-    q('[data-memory-back]').addEventListener('click', returnToList);
+    q('[data-memory-back]').addEventListener('click', returnFromDetail);
     q('#memOpenLocal').addEventListener('click', async () => {
       try { const result = await window.api.memory.revealFile(record.file); if (!result || !result.ok) throw new Error(result?.message || result?.error || '打开失败'); }
       catch (error) { record.error = error.message || '打开失败'; notify(record); }
@@ -11729,7 +12953,7 @@ function getMemoryPageHost(mount) {
     if (!active || event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') {
       event.preventDefault(); event.stopPropagation();
-      if (active.editing) cancel(active); else returnToList();
+      if (active.editing) cancel(active); else returnFromDetail();
     } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's' && active.editing) {
       event.preventDefault(); event.stopPropagation(); void save(active);
     }
@@ -11743,12 +12967,17 @@ function getMemoryPageHost(mount) {
     },
     async open(file, title, options = {}) {
       if (!owned()) return;
+      if (mount._memoryOverview && !mount._memoryOverview.includesFile(file)) { showToast('这条记忆不在当前范围'); return; }
       if (mount._memoryFileBusy?.(file)) { showToast('正在处理这条记忆，请稍候'); return; }
       mount._memoryCloseMaintenance?.();
       let record = records.get(file) || [...records.values()].find(entry => recordKey(entry.file) === recordKey(file));
       if (!record) { record = { file, title: title || file, isIndex: file.toLowerCase() === 'memory.md', content: '', original: '', loaded: false, loading: false, readError: false, saving: false, editing: false, error: '', status: '', paint: null }; records.set(file, record); }
       else if (title) record.title = title;
-      if (!active) { listScroll = mount.closest('.set-content')?.scrollTop || 0; listFocus = list.contains(document.activeElement) ? document.activeElement : null; }
+      if (!active) {
+        listScroll = mount.closest('.set-content')?.scrollTop || 0;
+        listFocus = list.contains(document.activeElement) ? document.activeElement : null;
+        backToMaintenance = options.backToMaintenance || null;
+      }
       if (active) active.paint = null;
       active = record; list.hidden = true; detail.hidden = false;
       render(record);
@@ -12137,7 +13366,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 // 替换浏览器原生 confirm,用同款 UI 风格的对话框
-function customConfirm({ title = '', message = '', confirmText = '确定', cancelText = '取消', danger = false } = {}) {
+function customConfirm({ title = '', message = '', items, confirmText = '确定', cancelText = '取消', danger = false } = {}) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'confirm-overlay';
@@ -12155,6 +13384,16 @@ function customConfirm({ title = '', message = '', confirmText = '确定', cance
     `;
     if (title) overlay.querySelector('.confirm-title').textContent = title;
     overlay.querySelector('.confirm-message').textContent = message;
+    if (items?.length) {
+      overlay.classList.add('skill-inbox-confirm');
+      overlay.querySelector('[role="alertdialog"]').setAttribute('aria-label', title);
+      const list = document.createElement('ul');
+      for (const [name, summary, id] of items) {
+        const item = document.createElement('li'), label = document.createElement('strong'), text = document.createElement('span');
+        label.textContent = name; label.title = id || name; text.textContent = summary; item.append(label, text); list.append(item);
+      }
+      overlay.querySelector('.confirm-body').append(list);
+    }
     const cancelBtn  = overlay.querySelector('.confirm-btn.cancel');
     const confirmBtn = overlay.querySelector('.confirm-btn.primary, .confirm-btn.danger');
     cancelBtn.textContent  = cancelText;
@@ -12173,6 +13412,9 @@ function customConfirm({ title = '', message = '', confirmText = '确定', cance
     confirmBtn.onclick = () => cleanup(true);
     overlay.onclick = (e) => { if (e.target === overlay) cleanup(false); };
     const keyHandler = (e) => {
+      if (items?.length && e.key === 'Tab' && (e.shiftKey ? document.activeElement === cancelBtn : document.activeElement === confirmBtn)) {
+        e.preventDefault(); (e.shiftKey ? confirmBtn : cancelBtn).focus();
+      }
       if (e.key === 'Escape') { e.preventDefault(); cleanup(false); }
       else if (e.key === 'Enter' && document.activeElement === confirmBtn) {
         e.preventDefault(); cleanup(true);
@@ -13773,7 +15015,16 @@ async function createConversationFork(conversationId, runId, trigger, redo = fal
     await refreshHistoryList();
     if (navigation === pageNavigationVersion) {
       await loadConversation(result.conversationId);
-      if (result.prefill && currentConv?.id === result.conversationId && !inputEl.value.trim()) { inputEl.value = result.prefill; attachedFiles = Array.isArray(result.files) ? result.files : []; renderAttachments(); autoGrowInput(); captureComposerDraft(); inputEl.focus(); }
+      if ((result.prefill || result.files?.length) && currentConv?.id === result.conversationId
+          && !inputEl.value.trim() && !attachedFiles.length && !composerDraftOwner.conversationReferences?.length) {
+        inputEl.value = result.prefill || '';
+        attachedFiles = Array.isArray(result.files) ? result.files : [];
+        renderAttachments();
+        setDraftReferences(result.conversationReferences || []);
+        captureComposerDraft();
+        syncComposerAction();
+        inputEl.focus();
+      }
     }
     else showToast('分支已加入历史对话');
   } catch (error) { showToast(error?.message || '无法创建分支'); }
@@ -13781,15 +15032,9 @@ async function createConversationFork(conversationId, runId, trigger, redo = fal
 }
 window.addEventListener('relay:native-history-updated', () => { void refreshHistoryList(); });
 
-window.relayTurnDeliveryReferences = window.RelayTurnDeliveryReferences?.create({
-  container: messagesEl, getConversation: () => currentConv,
-  getTarget: reference => window.relayTurnDeliverables?.getArtifactTarget(reference),
-});
-window.relayMessageFileLinks = window.RelayLocalFileLinks?.install(messagesEl, {
+const messageFileLinks = window.RelayLocalFileLinks?.install(messagesEl, {
   context: () => window.relayConversationWorkspace(),
   onError: message => showToast(message),
-  resolveTurnArtifact: (link, parsed) => window.relayTurnDeliveryReferences?.resolve(link, parsed),
-  navigateTurnArtifact: reference => window.relayTurnDeliveryReferences?.navigate(reference),
 });
 window.RelayLocalMarkdownImages?.install(messagesEl, {
   context: () => window.relayConversationWorkspace(),
@@ -13798,8 +15043,14 @@ window.RelayLocalMarkdownImages?.install(messagesEl, {
 window.relayTurnDeliverables = window.RelayTurnDeliverables?.createController({
   container: messagesEl, getConversation: () => currentConv, getRun: runForJob,
   isVisible: () => activeView === 'chat', bridge: window.api.deliverables,
-  onPresentationChanged: owner => window.relayTurnDeliveryReferences?.refresh(
-    owner, scope => window.relayMessageFileLinks?.decorate(scope)),
+  onUserExpand: stopFollowingMessages,
+  onAnswerFiles(body, snapshot, focusFile, turn) {
+    if (!snapshot) return messageFileLinks?.clearResultFiles(body);
+    const cwd = turn.sdkSessionContext?.hostCwd || turn.sdkSessionContext?.cwd
+      || currentConv?.workingDir?.path || (typeof currentConv?.workingDir === 'string' && currentConv.workingDir)
+      || currentConv?.sdkSessionContext?.hostCwd || currentConv?.sdkSessionContext?.cwd;
+    messageFileLinks?.setResultFiles(body, snapshot, cwd, focusFile);
+  },
 });
 
 // Subscribe after all view state has initialized; focus acknowledges only the

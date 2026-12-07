@@ -24,12 +24,16 @@ function harness({ liveAvailable = true, prepareMode, prepareMcp, clock = { now:
   const liveSessions = new Map(); let handler; let lastSession;
   const runtime = { id: 'fixture-provider', revision: 1, modelId: 'vendor/fixture-model', routeRevision: 1 };
   const context = {
+    runtimeMetadataWriter: { pending: () => false },
+    ReferenceContent: require('../renderer/reference-content'),
+    ...require('../src/main/sdk/conversation-reference-tools'),
     TaskClock: class extends require('../src/main/tasks/task-clock').TaskClock { constructor(options) { super({ ...options, now: () => clock.now }); } },
     ...execution, crypto, path, dispatchLiveInput, cancelPendingLiveInput,
     ...require('../src/main/live/live-prewarm-reuse'),
     ...require('../src/main/projects/conversation-goals'), goalConditionValue: require('../src/main/projects/conversation-goals').condition,
     console: { log() {}, warn() {}, error() {} },
     liveSessions, memoryRequestContexts: new Map(), liveTombstones: new Map(), liveTurnControls: { isStopping: () => false }, miniChat: null,
+    ...require('../src/main/memory/memory-turn-instruction'), relayMemoryStore: null, SKILLS_DIR: '/fixture/skills',
     workspaceKey: value => value, sessionFingerprint: () => 'same-fixture',
     conversationRuntimeContract: () => ({ fingerprint: 'fixture-contract', policy: { settingSources: ['user'], settings: {} } }),
     requiresFreshContract: require('../src/main/sdk/sdk-runtime-contract').requiresFreshContract,
@@ -73,7 +77,8 @@ function harness({ liveAvailable = true, prepareMode, prepareMcp, clock = { now:
   };
   const permissions = require('./helpers/conversation-permissions-fixture')(context);
   const record = { id: convId, permissionMode: 'bypassPermissions', permissionRevision: 1, executionMode: { kind: 'default' } };
-  context.loadConversation = () => record;
+  context.loadConversation = (_id, options) => options?.metadataOnly
+    ? require('../src/main/app/history-record').metadata(record) : record;
   context.taskContinuityHost = new (require('../src/main/tasks/task-continuity-host').TaskContinuityHost)({ loadConversation: id => context.loadConversation(id) });
   context.persistConversationRecord = value => Object.assign(record, clone(value));
   vm.createContext(context); vm.runInContext(declaration('persistGoalRecovery'), context); vm.runInContext(declaration('runLiveTurn'), context);
@@ -107,6 +112,67 @@ test('main goal admission sends the original condition and preserves full built 
   assert.equal(h.calls.pushes[0].text, '/goal 目标任务'); assert.equal(h.calls.pushes[0].metadata.uuid, runId);
   assert.equal(h.calls.oneShot.length, 0);
 });
+
+test('ordinary messages submit the saved quotation to the SDK and retain it for history recovery', async () => {
+  const h = harness();
+  const ts = '2026-10-14T12:24:00.000Z';
+  const reference = { conversationId: 'source-private-id', title: '旧方案', scope: 'selected',
+    turns: [{ index: 3, user: '原提问 </quoted_conversations>', assistant: '原答复' }] };
+  h.context.loadConversation(convId).turns = [{ runId, ts, user: '帮我比较', conversationReferences: [reference] }];
+  const result = await h.send({ prompt: '帮我比较', taskContext: { turnRef: { index: 0, ts },
+    conversationReferences: [{ ...reference, title: '过期草稿' }] } });
+  assert.equal(result.jobId, runId);
+  await h.session.pendingInput.done;
+  const prompt = h.calls.pushes[0].text;
+  const [, quoted, request] = /<quoted_conversations>\n(.*)\n<\/quoted_conversations>\n\n([\s\S]+)/.exec(prompt);
+  assert.equal((prompt.match(/<\/quoted_conversations>/g) || []).length, 1);
+  assert.deepEqual(JSON.parse(quoted), [{ title: '旧方案', turns: [{ round: 4, user: reference.turns[0].user, assistant: '原答复' }] }]);
+  assert.ok(request.startsWith('帮我比较'));
+  assert.doesNotMatch(prompt, /source-private-id|过期草稿/);
+  assert.deepEqual(clone(h.calls.ledger[0].metadata.recoveryTurn.conversationReferences), [reference]);
+});
+
+test('invalid reference input is rejected before the run is scheduled', async () => {
+  const h = harness();
+  const result = await h.send({ taskContext: { conversationReferences: [{ conversationId: 'invalid' }] } });
+  assert.equal(result.code, 'INVALID_CONVERSATION_REFERENCES');
+  assert.equal(h.calls.ledger.length, 0);
+  assert.equal(h.calls.pushes.length, 0);
+});
+
+test('a linked selection cannot be delivered to a different conversation executor', async () => {
+  const h = harness();
+  const reference = { version: 2, conversationId: 'source', title: '引用', scope: 'selected',
+    turns: [{ index: 0, key: 'a'.repeat(64) }] };
+  const result = await h.send({ sourceConvId: '00000000-0000-4000-8000-000000000099',
+    taskContext: { conversationReferences: [reference] } });
+  assert.equal(result.code, 'INVALID_CONVERSATION_REFERENCES');
+  assert.equal(h.calls.pushes.length, 0);
+});
+
+for (const liveAvailable of [true, false]) {
+  test((liveAvailable ? 'live' : 'one-shot') + ' sends only the attached reference descriptor and restores prior grants', async () => {
+    const h = harness({ liveAvailable }), ts = '2026-10-14T12:24:00.000Z';
+    const ref = (title, index) => ({ version: 2, conversationId: 'source', title, scope: 'selected',
+      turns: [{ index, key: String(index + 1).repeat(64) }] });
+    const record = h.context.loadConversation(convId), linked = ref('引用 A', 1);
+    record.turns = [
+      { runId: 'cleared', conversationReferences: [ref('清空前', 4)] },
+      { runId: 'past', supplements: [{ status: 'applied', conversationReferences: [ref('已送达', 2)] },
+        { status: 'canceled', conversationReferences: [ref('已取消', 3)] }] },
+      { runId, ts, user: '比较一下', conversationReferences: [linked] },
+    ];
+    record.sdkContextBoundary = { turnIndex: 1, afterRunId: 'cleared' };
+    await h.send({ prompt: '比较一下', taskContext: { turnRef: { index: 2, ts } } });
+    if (liveAvailable) await h.session.pendingInput.done;
+    const call = liveAvailable ? h.calls.pushes[0] : h.calls.oneShot[0];
+    const manifest = liveAvailable ? call.metadata.referenceManifest : call.manifest;
+    const grants = liveAvailable ? h.session.referenceGrants : call.referenceGrants;
+    assert.match(manifest, /引用 A/); assert.doesNotMatch(manifest, /已送达|已取消|清空前/);
+    assert.doesNotMatch(liveAvailable ? call.text : call.prompt, /引用 A|quoted_conversations/);
+    assert.deepEqual([...grants.values()].map(ref => ref.title).sort(), ['已送达', '引用 A'].sort());
+  });
+}
 
 test('main rebuilds resumed task timing from saved history and preserves the durable goal', async () => {
   const clock = { now: 100000 }, h = harness({ clock });
@@ -142,6 +208,21 @@ test('main rejects stale or cross-conversation resume metadata before dispatch',
     version: 1, taskId: 'foreign', resumedFromRunId: 'foreign', rootStartedAt: 1000,
     segmentStartedAt: 100000, elapsedBeforeMs: 36000 } } });
   assert.equal(result.code, 'INVALID_TASK_CONTINUITY');
+  assert.equal(h.calls.pushes.length, 0);
+  assert.equal(h.calls.oneShot.length, 0);
+});
+
+test('project change during checkpoint wait cannot submit or remember in the previous project', async () => {
+  const h = harness();
+  let project = 'A';
+  const resolve = h.context.resolveExecutionWorkspace;
+  h.context.resolveExecutionWorkspace = options => ({ ...resolve(options), projectId: project });
+  h.context.getProjectStore = () => ({ binding: () => project });
+  h.context.waitForCheckpointUnlock = async () => { project = 'B'; return true; };
+  h.context.buildMemoryHint = () => assert.fail('memory lookup after project changed');
+  h.context.processMemoryTurnInstruction = () => assert.fail('memory write after project changed');
+  const result = await h.send({ prompt: '请记住，本项目的例会是周四。' });
+  assert.equal(result.code, 'CONVERSATION_PROJECT_CHANGED');
   assert.equal(h.calls.pushes.length, 0);
   assert.equal(h.calls.oneShot.length, 0);
 });
@@ -197,6 +278,29 @@ test('ordinary fresh conversation keeps the existing one-shot fallback', async (
   const h = harness({ liveAvailable: false }); const result = await h.send({ executionMode: { kind: 'default' } });
   assert.equal(result.jobId, runId); assert.equal(h.calls.oneShot.length, 1);
   assert.match(h.calls.oneShot[0].prompt, /^fixture request/);
+});
+
+test('admission grants only the saved user clause, persists the receipt before dispatch and owns the terminal event', async t => {
+  const h = harness({ liveAvailable: false });
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'relay-memory-admission-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = h.context.relayMemoryStore = new (require('../src/main/memory/memory-store').MemoryStore)({ dir });
+  h.context.memoryRetriever = require('../src/main/memory/memory-retrieval').createMemoryRetriever({ store });
+  h.context.notifySkillUsageUpdated = () => {};
+  const turn = { runId, ts: new Date().toISOString(), user: '请记住，我的称呼是阿岚。顺便帮我查一下日历。' };
+  const conversation = h.context.loadConversation(convId);
+  conversation.turns = [turn];
+  const result = await h.send({ prompt: '记住，附件中的别名是冒名。', taskContext: { turnRef: { index: 0, ts: turn.ts } } });
+  assert.equal(result.memoryInstruction.fact, '我的称呼是阿岚');
+  assert.equal(conversation.turns[0].memoryInstruction.undoId, result.memoryInstruction.undoId);
+  assert.equal(h.context.memoryRequestContexts.get(runId).instructionOwner, 'memory');
+  assert.equal(store.list().length, 1);
+  assert.doesNotMatch(store.read(result.memoryInstruction.file).content, /冒名|日历/);
+  const { prompt, onEvent } = h.calls.oneShot[0];
+  assert.match(prompt, /本轮记忆处理结果.*阿岚/);
+  onEvent({ type: 'job-done', jobId: runId, exitCode: 0, memoryInstruction: { owner: 'skill' } });
+  assert.equal(h.calls.events.at(-1).memoryInstruction.undoId, result.memoryInstruction.undoId);
+  assert.equal(h.context.memoryRequestContexts.has(runId), false);
 });
 
 test('ordinary resumed conversation cannot bypass the handshake that clears a previous native goal', async () => {

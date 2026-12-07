@@ -54,7 +54,7 @@ test('plan guards both hooks and approval callback, including bypass, MCP and su
     assert.equal(hook.hookSpecificOutput.permissionDecision, 'deny');
   }
   assert.equal(approved.length, 0);
-  for (const name of ['Read', 'Grep', 'AskUserQuestion']) assert.equal((await policy.canUseTool(name, {}, {})).behavior, 'allow');
+  for (const name of ['Read', 'Grep', 'AskUserQuestion', 'mcp__relay-references__list', 'mcp__relay-references__read', 'mcp__relay-references__search']) assert.equal((await policy.canUseTool(name, {}, {})).behavior, 'allow');
   mode = { kind: 'default' };
   assert.equal((await policy.canUseTool('Write', {}, {})).behavior, 'allow');
   assert.deepEqual(await policy.hooks.PreToolUse[0].hooks[0]({ tool_name: 'Write' }), {});
@@ -94,12 +94,14 @@ test('resumed goal is cleared before permission changes; an unrelated uncorrelat
 });
 
 test('goal context is a no-query input; true user push waits for its completed lifecycle', async () => {
-  const h = controller(); const ready = h.modes.prepare({ kind: 'goal' }, { contextPrompt: 'full synthetic context' });
+  const h = controller(); const ready = h.modes.prepare({ kind: 'goal' }, { contextPrompt: 'full synthetic context', referenceManifest: 'linked material' });
   await tick();
   assert.equal(h.calls.inputs[0].metadata.shouldQuery, false);
+  assert.equal(h.calls.inputs[0].metadata.referenceManifest, 'linked material');
+  assert.doesNotMatch(h.calls.inputs[0].text, /linked material/);
   assert.match(h.calls.inputs[0].text, /full synthetic context/);
   assert.equal(h.modes.beforePush('/goal tests pass', { uuid: 'job' }), false);
-  h.complete(''); await ready;
+  h.complete(''); assert.equal((await ready).referenceManifestSent, true);
   assert.equal(h.modes.beforePush('/goal tests pass', { uuid: 'job' }), true);
   assert.equal(h.modes.beforePush('supplement', { uuid: 'supplement', priority: 'next' }), true);
   assert.equal(h.calls.inputs.length, 1, 'supplements never recreate/clear the goal');

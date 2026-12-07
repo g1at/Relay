@@ -1,0 +1,12 @@
+.skill-use-reminder { box-sizing: border-box; width: 100%; max-width: var(--max-chat-w); margin: 8px auto 20px; padding: 12px 0 0; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 13px; }
+.skill-use-reminder[hidden], .skill-use-reminder [hidden] { display: none; }
+.skill-use-message { display: flex; flex-direction: column; gap: 4px; line-height: 1.55; overflow-wrap: anywhere; }
+.skill-use-message strong { color: var(--text); font-weight: 600; }
+.skill-use-actions, .skill-use-evidence { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; }
+.skill-use-actions { margin-top: 6px; }
+.skill-use-reminder button { background: transparent; border: 0; border-radius: 5px; color: var(--text-muted); font: inherit; cursor: pointer; min-height: 27px; padding: 2px 4px; }
+.skill-use-actions [data-reminder-action="adopt"], .skill-use-actions [data-reminder-action="undo"] { color: var(--accent); font-weight: 600; }
+.skill-use-reminder button:hover:enabled { background: var(--bg-hover); color: var(--text); }
+.skill-use-reminder button:disabled { opacity: .5; cursor: default; }
+.skill-use-evidence { margin: 8px 0; font-size: 12px; }
+.skill-use-evidence [data-reminder-sources] { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }

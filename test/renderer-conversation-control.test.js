@@ -25,7 +25,7 @@ function harness() {
     },
     newClientRunId: () => `input-${++uuid}`, isMountedChatJob: () => false,
     resumeBrowserFeedbackForSubmission: async () => {},
-    setSelectedQuickSkill(value) { context.selectedQuickSkill = value; }, renderAttachments() {}, hideSkillQuickPopup() {}, autoGrowInput() {}, syncRunningUI() {},
+    setSelectedQuickSkill(value) { context.selectedQuickSkill = value; }, renderAttachments() {}, hideSkillQuickPopup() {}, syncComposerAction() {}, syncRunningUI() {},
     syncHistoryDeletionAvailability() {},
     showToast(value) { notices.push(value); },
     async send(options) { prompts.push({ ...options, conv: context.currentConv.id }); return { ok: true }; },
@@ -33,12 +33,14 @@ function harness() {
   };
   vm.createContext(context);
   for (const name of ['readComposerDraft', 'captureComposerDraft', 'renderComposerDraft', 'sameComposerContent',
-    'sameRecoveredSupplementContent', 'composerMatchesSupplement', 'clearSupplementComposer', 'clearDeliveredSupplementComposer',
+    'sameDraftReferences', 'sameRecoveredSupplementContent', 'setDraftReferences', 'renderDraftReferences',
+    'composerMatchesSupplement', 'clearSupplementComposer', 'clearDeliveredSupplementComposer',
     'outputStateForRun', 'pauseRun', 'pauseCurrent', 'submitSupplement', 'applyRunSupplement', 'steerCurrent']) vm.runInContext(declaration(name), context);
   return { context, run, conv, control, saved, calls, prompts, notices, steering, steers };
 }
 function acceptance(request, status = 'queued') {
-  return { ok: true, input: { id: request.messageId, text: request.prompt, files: request.files, skill: request.skill, ts: new Date().toISOString(), status } };
+  return { ok: true, input: { id: request.messageId, text: request.prompt, files: request.files, skill: request.skill,
+    conversationReferences: request.conversationReferences, ts: new Date().toISOString(), status } };
 }
 test('supplement writes to the original run without pausing, waiting for a terminal save, or relaunching', async () => {
   const h = harness(), launch = deferred(); h.run.launchPromise = launch.promise;
@@ -135,7 +137,10 @@ for (const nextRun of [false, true]) {
 
 test('asynchronous delivery failure preserves drafts and authoritative correction withdraws only its own retry', async () => {
   for (const status of ['rejected', 'canceled']) {
-    const h = harness(), operation = h.context.steerCurrent(); await tick();
+    const h = harness();
+    const references = [{ conversationId: 'S', scope: 'selected', title: '资料', turns: [{ index: 1, user: '问', assistant: '答' }] }];
+    h.context.composerDraftOwner.conversationReferences = references;
+    const operation = h.context.steerCurrent(); await tick();
     const request = h.steers[0];
     h.steering.resolve(acceptance(request));
     assert.equal((await operation).ok, true);
@@ -143,6 +148,7 @@ test('asynchronous delivery failure preserves drafts and authoritative correctio
     h.context.applyRunSupplement(h.run, acceptance(request, status).input);
     const restored = h.context.supplementDrafts.get('A');
     assert.equal(restored.prompt, request.prompt);
+    assert.deepEqual(restored.conversationReferences, references);
     assert.equal(restored.jobId, 'run-A');
     assert.equal(restored.sendAsNew, true);
     assert.notEqual(restored.messageId, request.messageId);

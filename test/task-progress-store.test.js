@@ -28,6 +28,38 @@ function fixture(t) {
   return { root, rootDir, store, disk };
 }
 
+test('the main timeline and recovered progress keep background commands scoped to their known agent', async t => {
+  const h = fixture(t), first = h.store();
+  const task = (subtype, task_id, extra) => ({ type: 'system', subtype, task_id, ...extra });
+  const command = { task_type: 'local_bash', description: '检查文档' };
+  first.observe([
+    envelope(1, task('task_started', 'copy-edit', { task_type: 'local_agent', tool_use_id: 'launch' })),
+    envelope(2, task('background_tasks_changed', null, { tasks: [
+      { task_id: 'child-shell', tool_use_id: 'child-command', parent_task_id: 'copy-edit', ...command },
+      { task_id: 'main-shell', tool_use_id: 'main-command', ...command },
+    ] })),
+    envelope(3, task('task_started', 'child-shell', { tool_use_id: 'child-command', ...command })),
+    envelope(4, task('task_updated', 'child-shell', { patch: { description: '追加检查' } })),
+  ]);
+  await first.flush();
+  const next = h.store();
+  next.observe([envelope(5, task('task_notification', 'child-shell', { status: 'failed', summary: '需要复核' }))]);
+  await next.flush();
+  const { activity } = await h.disk();
+  const child = activity.items.find(item => item.taskId === 'child-shell');
+  assert.equal(child.parentTaskId, 'copy-edit');
+  assert.equal(child.status, 'error');
+  assert.equal(child.result, '需要复核');
+  const ids = rows => Activity.projectSubagentItems(rows).map(row => row.item?.taskId || row.taskId);
+  assert.deepEqual(ids(Activity.hydrate(activity).items), ['copy-edit', 'main-shell']);
+  assert.equal(Activity.projectSubagentItems([child], activity.items).length, 0);
+  assert.deepEqual(ids([child]), ['child-shell'], 'a missing owner cannot hide a task');
+  const owner = activity.items.find(item => item.taskId === 'copy-edit');
+  assert.deepEqual(ids([{ ...owner, contextEpoch: 1 }, child]), ['copy-edit', 'child-shell']);
+  const nestedAgent = { ...owner, id: 'nested', taskId: 'nested', parentTaskId: 'copy-edit' };
+  assert.deepEqual(ids([owner, nestedAgent]), ['copy-edit', 'nested']);
+});
+
 test('load includes observed unsaved progress, is detached, and never turns model prose into a final answer', async t => {
   const h = fixture(t), store = h.store();
   assert.equal(await store.load('never_seen'), null);
@@ -140,7 +172,10 @@ test('root job-done persists immediately, evicts completed state, and cannot be 
 
 test('rapid updates use one throttled write instead of one write per event', async t => {
   const h = fixture(t); let writes = 0;
-  const store = h.store({ flushIntervalMs: 30, fs: { ...fs.promises, rename: async (...args) => { writes++; return fs.promises.rename(...args); } } });
+  const store = h.store({ flushIntervalMs: 30, fs: { ...fs.promises, rename: async (...args) => {
+    await fs.promises.rename(...args);
+    writes++;
+  } } });
   for (let seq = 1; seq <= 25; seq++) store.observe([envelope(seq, assistant(`rapid-${seq}`, `Step ${seq}`))]);
   await until(() => writes === 1); await until(async () => (await h.disk()).seq === 25);
   await store.flush(); assert.equal(writes, 1);

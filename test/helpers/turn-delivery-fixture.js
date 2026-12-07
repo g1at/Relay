@@ -7,6 +7,7 @@ const { createTurnDeliveryHooks } = require('../../src/main/app/turn-delivery-ho
 // progress storage is exercised separately by the delivery persistence tests.
 module.exports = function installTurnDelivery(context) {
   context.protectTurnDeliverables = protectTurnDeliverables;
+  context.protectBackgroundTurnHistory = require('../../src/main/app/background-turn-history').protectBackgroundTurnHistory;
   context.createTurnDeliveryHooks = createTurnDeliveryHooks;
   context.turnDeliveryService = null;
   context.getTurnDeliveryService = () => context.turnDeliveryService ||= createTurnDeliveryService({

@@ -174,7 +174,7 @@ function harness() {
     onQuickChatChanged: () => { context.registerMiniShortcut(); context.getMiniWindowHost().syncSettings(); context.refreshTrayMenu(); },
     refreshMiniBrand: context.refreshMiniBrand,
   });
-  vm.runInContext(between("ipcMain.handle('mini:brand'", "ipcMain.handle('brand:setName'"), context);
+  vm.runInContext(between("ipcMain.handle('mini:brand'", 'function claudeJsonPath()'), context);
   loadFactory('src/main/app/history-ipc.js', { fs: context.fs }).registerHistoryIpc({
     ipcMain: context.ipcMain,
     history: { loadConversation: context.loadConversation, convFilePath: context.convFilePath },

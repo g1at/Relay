@@ -13,7 +13,7 @@ const view = value => JSON.parse(JSON.stringify(value));
 const draft = (id, changes = {}) => ({ id, skillName: 'sample', status: 'draft', validation: { ok: true }, readiness: 'ready', canPublish: true, createdAt: '2026-09-08T10:00:00Z', proposed: { treeHash: id }, ...changes });
 
 test('all stale or structurally invalid candidates are visibly blocked before publish', () => {
-  for (const changes of [{ readiness: 'stale' }, { baseMatches: false }, { readiness: 'invalid' }, { validation: { ok: false } }]) {
+  for (const changes of [{ readiness: 'checking', canPublish: true }, { readiness: 'stale' }, { baseMatches: false }, { readiness: 'invalid' }, { validation: { ok: false } }]) {
     assert.equal(context.skillDraftUiState(draft('x', changes)).canPublish, false);
   }
   assert.equal(context.skillDraftUiState(draft('x', { readiness: 'already_applied', validation: { ok: false } })).key, 'invalid');
@@ -41,4 +41,33 @@ test('identical hashes belonging to different skills never coalesce', () => {
 test('legacy records without content hashes stay separate rather than disappearing into one bucket', () => {
   const grouped = view(context.groupSkillDraftUpdates([null, draft('one', { proposed: null }), draft('two', { proposed: null })]));
   assert.equal(grouped.groups[0].candidates.length, 2);
+});
+
+test('the inbox counts distinct verified skills and routes each alternative independently', () => {
+  const grouped = context.groupSkillDraftUpdates([
+    draft('first'), draft('other'), draft('broken', { readiness: 'invalid', baseMatches: false }),
+    draft('conflict', { readiness: 'conflict' }), draft('checking', { skillName: 'unverified', readiness: 'checking' }),
+    draft('applied', { skillName: 'old', readiness: 'already_applied' }), draft('second', { skillName: 'two' }),
+  ]);
+  const inbox = context.skillDraftInbox(grouped.groups);
+  assert.equal(inbox.count, 2);
+  assert.deepEqual([...inbox.eligible.keys()].sort(), ['first', 'other', 'second']);
+  assert.deepEqual(view(inbox.lanes.repair[0].candidates.map(item => item.draft.id)), ['broken']);
+  assert.deepEqual(view(inbox.lanes.conflict[0].candidates.map(item => item.draft.id)), ['conflict']);
+  assert.equal(inbox.lanes.ready.find(group => group.skillName === 'sample').candidates.length, 2);
+  assert.equal(grouped.processed[0].id, 'applied');
+});
+
+test('business choices describe the entire change and never summarize code, metadata or other files', () => {
+  const current = '周报按项目排序。', proposed = '周报按截止日期排序。';
+  const prefix = '---\nname: weekly-notes\n---\n';
+  const candidate = { changes: { modified: ['SKILL.md'] } };
+  const choose = (left, right, item = candidate) => context.skillConflictInstructions(item, {
+    conflicts: [{ path: 'SKILL.md', current: left, proposed: right }],
+  });
+  assert.deepEqual(view(choose(prefix + current, prefix + proposed)), [current, proposed]);
+  assert.equal(choose(prefix + current, prefix + proposed, { changes: { modified: ['SKILL.md'], removed: ['references/old.md'] } }), null);
+  assert.equal(choose(prefix + current, prefix.replace('weekly-notes', 'weekly-tasks') + proposed), null);
+  assert.equal(choose(prefix + '    ' + current, prefix + '    ' + proposed), null);
+  assert.equal(choose(prefix + '~~~\n' + current, prefix + '~~~\n' + proposed), null);
 });

@@ -56,7 +56,7 @@ test('打开旧历史会话的服务商迁移不刷新左侧排序时间', t => 
   assert.match(handler, /const c = loadConversation\(id\)/);
   assert.match(handler, /c\.sessionId = null/);
   assert.match(handler, /c\.carryContextOnNextTurn = 'provider'/);
-  assert.match(handler, /providerStore\.getRoutingView\(\)\.chatRoutes/);
+  assert.match(handler, /activeRelayProviderRuntime\(\{ tier: requestedTier, required: false \}\)/);
   assert.match(handler, /sessionRouteMatchesProvider\(currentRoute, target\)/);
   assert.match(handler, /persistConversationRecord\(c\)/);
   assert.doesNotMatch(handler, /new Date\s*\(/);

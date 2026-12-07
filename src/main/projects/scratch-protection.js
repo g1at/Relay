@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { hydrateHistoryFile } = require('../app/history-record');
 const { localFileLinks, locationKey, isWithinLocation } = require('../tasks/task-file-links');
 
 const MAX_CLEANUP_HISTORY_BYTES = 32 * 1024 * 1024;
@@ -20,7 +21,12 @@ async function readConversationForCleanup(file, { maxBytes = MAX_CLEANUP_HISTORY
       read += result.bytesRead;
     }
     if (read > stat.size) throw Object.assign(new Error('检查时会话历史发生变化，请稍后重试'), { code: 'CLEANUP_HISTORY_CHANGED' });
-    const conversation = JSON.parse(buffer.subarray(0, read).toString('utf8'));
+    const conversation = await hydrateHistoryFile(file, JSON.parse(buffer.subarray(0, read).toString('utf8')), { maxBytes: maxBytes - read });
+    const current = await fs.promises.lstat(file);
+    if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size
+      || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) {
+      throw Object.assign(new Error('检查时会话历史发生变化，请稍后重试'), { code: 'CLEANUP_HISTORY_CHANGED' });
+    }
     if (!conversation || typeof conversation !== 'object' || Array.isArray(conversation)
       || conversation.turns != null && !Array.isArray(conversation.turns)) {
       throw Object.assign(new Error('会话历史格式无效，暂不能检查成果引用'), { code: 'CLEANUP_HISTORY_INVALID' });

@@ -16,16 +16,28 @@ function sessionContext(session, configDir) {
       ...(spec.runtimeFingerprintVersion ? { runtimeFingerprintVersion: spec.runtimeFingerprintVersion } : {}) } } : {}) };
 }
 function observeProvenance(session, event) {
-  const child = event.parent_tool_use_id || event.parentToolUseId || event.agent_id || event.subagent_type;
-  if (!session.sdkProvenance || event.type === 'conversation_reset') session.sdkProvenance = { agentIds: new Set(), toolUseIds: new Set(), lastMessageUuid: null };
+  const parentTool = event.parent_tool_use_id || event.parentToolUseId;
+  const child = parentTool || event.agent_id || event.subagent_type;
+  if (!session.sdkProvenance || event.type === 'conversation_reset') session.sdkProvenance = {
+    agentIds: new Set(), toolUseIds: new Set(), agentToolUseIds: new Set(), lastMessageUuid: null
+  };
   const state = session.sdkProvenance;
   if (!child && ['assistant', 'user'].includes(event.type) && UUID.test(event.uuid || '')) state.lastMessageUuid = event.uuid;
-  if (!child && event.type === 'assistant') for (const block of event.message?.content || []) {
-    if (block.type === 'tool_use' && block.id) state.toolUseIds.add(block.id);
+  if (!child) {
+    const blocks = event.type === 'assistant' ? event.message?.content || []
+      : event.type === 'stream_event' && event.event?.type === 'content_block_start' ? [event.event.content_block] : [];
+    for (const block of blocks) {
+      if (block?.type !== 'tool_use' || !block.id) continue;
+      if (event.type === 'assistant') state.toolUseIds.add(block.id);
+      if (block.name === 'Agent' || block.name === 'Task') state.agentToolUseIds.add(block.id);
+    }
   }
   const toolResult = event.type === 'user' && (event.tool_use_result || event.toolUseResult);
-  const agentId = toolResult?.agentId || (event.subtype === 'task_started' && /agent/i.test(event.task_type || '') ? event.task_id : null);
-  if (agentId && /^[\w-]{1,160}$/.test(agentId)) state.agentIds.add(agentId);
+  const startedAgent = event.subtype === 'task_started' && (/agent/i.test(event.task_type || '')
+    || state.agentToolUseIds.has(event.tool_use_id));
+  const agentId = toolResult?.agentId || (startedAgent && event.task_id)
+    || (state.agentToolUseIds.has(parentTool) && event.agent_id);
+  if (typeof agentId === 'string' && /^[\w-]{1,160}$/.test(agentId)) state.agentIds.add(agentId);
 }
 function applyProvenance(record, session, configDir, { complete = false } = {}) {
   // A fresh live Query can initialize while its user/history input is still
@@ -52,7 +64,8 @@ function applyProvenance(record, session, configDir, { complete = false } = {}) 
     set(record, 'sdkRuntimeFingerprintVersion', scope.routing.runtimeFingerprintVersion);
   }
   if (record.pendingSdkFork && record.pendingSdkFork.targetSessionId === scope.sessionId) remove(record, 'pendingSdkFork');
-  const turn = record.turns?.find(item => item.runId === session.jobId);
+  const matches = session.jobId && record.turns?.filter(item => item?.runId === session.jobId);
+  const turn = matches?.length === 1 && matches[0];
   if (turn) {
     set(turn, 'sdkSessionContext', clone(storedScope));
     set(turn, 'sdkAgentIds', [...(session.sdkProvenance?.agentIds || [])]);

@@ -69,7 +69,7 @@ app.whenReady().then(async () => {
   await check('everyThinkingDeltaRetained', "longPerf.run.activityState.items.find(i=>i.id.includes('live-thinking')&&i.type==='thinking')?.title===Array.from({length:240},(_,i)=>'goal progress '+i+'; ').join('')");
   await check('composerRemainsEditableAndDraftSurvives', "inputEl.value==='Keep this user draft while the goal runs'&&!inputEl.disabled");
   await check('historyAndLiveToolRowsRemainAvailable', "document.querySelectorAll('.process-item').length===2001&&longPerf.run.outputState.messages.length===1001");
-  if (!baseline) await check('highFrequencyEventsUseBoundedPaints', 'longPerf.updates<60&&longPerf.projectionCalls<60');
+  if (!baseline) await check('tokenRefreshesSkipHistoricalRowsAndOutputProjection', 'longPerf.updates===0&&longPerf.projectionCalls===0');
 
   step = 'background and navigation'; save();
   await act("longPerf.updates=0;startNewConv();for(let i=0;i<200;i++)longPerf.emit({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'thinking_delta',thinking:'background; '}}});await new Promise(r=>setTimeout(r,180));");

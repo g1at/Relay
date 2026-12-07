@@ -36,7 +36,7 @@ function harness() {
     newActivityState: () => activity.createState(), scrollToBottom() {}, removeThinking() {},
     runForJob: id => runs.get(id), showToast: message => notices.push(message),
   });
-  for (const name of ['taskSegmentForTurn', 'taskSummaryKeyForTurn', 'outputStateForRun', 'hasSupplementTimeline', 'renderSupplementTimeline', 'syncSubagentHistoryEntry', 'updateRunActivity']) {
+  for (const name of ['turnHasNotices', 'taskSegmentForTurn', 'taskSummaryKeyForTurn', 'outputStateForRun', 'hasSupplementTimeline', 'renderSupplementTimeline', 'syncSubagentHistoryEntry', 'updateRunActivity']) {
     vm.runInContext(declaration(name), context, { filename: `app.js:${name}` });
   }
   const bindingStart = source.indexOf('// Activity actions retain');

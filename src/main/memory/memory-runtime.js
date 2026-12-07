@@ -1,10 +1,10 @@
 'use strict';
 const path = require('node:path');
 const { guardMemoryToolInput } = require('./memory-store');
-const { MEMORY_TYPES, VALID_TYPES, VALID_STATUS, MEMORY_TYPE_GUIDANCE } = require('./memory-schema');
+const { MEMORY_TYPES, VALID_TYPES, VALID_STATUS, MEMORY_TYPE_GUIDANCE, MEMORY_FORMAT_GUIDANCE } = require('./memory-schema');
 const { createMemoryRetriever } = require('./memory-retrieval');
 const READ_TOOLS = new Set(['mcp__relay-memory__list', 'mcp__relay-memory__read']);
-const MEMORY_CONSOLIDATION_PROMPT = '整理当前作用域的 Relay 长期记忆。通过 relay-memory 的 list/read 工具核对条目；只对重复、过时或冲突内容提出精炼的替代候选，使用 propose，并携带刚读取的 revision。已确认内容在用户批准替代前保持有效；不得直接覆写、删除、移动记忆文件或修改 MEMORY.md。核心条目只报告问题。保留每条有效事实与来源，不把低读取次数当作无用。无需改动时简短说明，不制造候选。' + MEMORY_TYPE_GUIDANCE;
+const MEMORY_CONSOLIDATION_PROMPT = '整理当前作用域的 Relay 长期记忆。通过 relay-memory 的 list/read 工具核对条目；只对重复、过时或冲突内容提出精炼的替代候选，使用 propose，并携带刚读取的 revision。已确认内容在用户批准替代前保持有效；不得直接覆写、删除、移动记忆文件或修改 MEMORY.md。核心条目只报告问题。保留每条有效事实与来源，不把低读取次数当作无用。无需改动时简短说明，不制造候选。' + MEMORY_TYPE_GUIDANCE + MEMORY_FORMAT_GUIDANCE;
 
 function isStaticPowerShellSourceSearch(name, command, { memoryDir, cwd }) {
   // A narrow exception for a literal search term, not a PowerShell parser or a
@@ -38,7 +38,7 @@ function createMemoryRuntime({ store, context = () => ({}), onChanged = () => {}
     const ctx = typeof context === 'function' ? context() : context;
     return { ...(ctx || {}), mode: ctx?.mode || 'read' };
   };
-  const writeAllowed = ctx => ['full', 'maintenance', 'readwrite'].includes(ctx.mode) && !ctx.plan;
+  const writeAllowed = ctx => ['full', 'maintenance', 'readwrite'].includes(ctx.mode) && !ctx.plan && !ctx.instructionOwner;
   const checked = (ctx = current()) => {
     if (ctx.mode === 'off') throw Object.assign(new Error('此任务未启用记忆。'), { code: 'MEMORY_PERMISSION' });
     return ctx;
@@ -119,22 +119,29 @@ function createMemoryRuntime({ store, context = () => ({}), onChanged = () => {}
         const previous = store.read(file, { actor: 'model', context: ctx });
         if (previous.meta.core || isCore(file)) throw Object.assign(new Error('核心记忆只报告问题，由用户决定是否修改。'), { code: 'MEMORY_CORE' });
       }
-      const result = store.write(file, content, { actor: 'model', context: ctx, expectedRevision, memoryType: type,
-        userConfirmed: ctx.userConfirmed === true && ctx.mode !== 'maintenance' });
-      onChanged(result);
-      return { ...result, message: result.meta.status === 'draft' ? '候选已保存，等待用户确认后生效。' : '已记住。' };
+      const result = store.write(file, content, { actor: 'model', context: ctx, expectedRevision, memoryType: type });
+      if (!result.deduplicated && !result.suppressed) onChanged(result);
+      const message = result.suppressed ? '这条建议已处理。'
+        : result.meta.status === 'draft' ? '候选已保存，等待用户确认后生效。' : '已记住。';
+      return { ...result, message };
     }, requestId);
   }
   async function hook(input) {
     const ctx = current(), name = input?.tool_name || '';
     let message;
-    if (name.startsWith('mcp__relay-memory__')) {
+    if (name === 'ProposeSkills' && ctx.instructionOwner) {
+      message = '本轮的持久化要求已由 Relay 处理。';
+    } else if (name.startsWith('mcp__relay-memory__')) {
       if (ctx.mode === 'off') message = '此任务未启用记忆。';
       else if (!READ_TOOLS.has(name) && !writeAllowed(ctx)) message = '当前任务只允许读取记忆。';
     } else {
       const hookCwd = typeof input?.cwd === 'string' && (path.win32.isAbsolute(input.cwd) || path.posix.isAbsolute(input.cwd)) ? input.cwd : ctx.cwd;
       const denied = guardMemoryToolInput(name, input?.tool_input || {}, { memoryDir: store.dir, cwd: hookCwd });
       if (denied?.behavior === 'deny') message = denied.message;
+      if (!message && ctx.instructionOwner && ctx.skillDirectory && /(?:^|__)(?:Write|Edit|MultiEdit|NotebookEdit|Delete|Move)$/i.test(name)
+          && guardMemoryToolInput(name, input?.tool_input || {}, { memoryDir: ctx.skillDirectory, cwd: hookCwd })) {
+        message = '本轮的持久化要求已由 Relay 处理。';
+      }
       // This guards known paths, not arbitrary shell programs or OS file access.
       if (!message && /Bash|PowerShell|Shell|terminal|execute/i.test(name)) {
         const command = String(input?.tool_input?.command || input?.tool_input?.code || '');
@@ -162,7 +169,8 @@ function createMemoryRuntime({ store, context = () => ({}), onChanged = () => {}
     };
     const readShape = { file: z.string() };
     const proposeShape = {
-      file: z.string(), content: z.string().max(65536), type: z.enum(MEMORY_TYPES), expectedRevision: z.string().nullable(),
+      file: z.string(), content: z.string().max(65536).describe('完整的 Markdown 记忆。开头用 --- 分隔的 YAML 写入 name 和 description，随后写正文。' + MEMORY_FORMAT_GUIDANCE),
+      type: z.enum(MEMORY_TYPES), expectedRevision: z.string().nullable(),
     };
     const server = sdk.createSdkMcpServer({ name: 'relay-memory', version: '1.0.0', tools: [
       sdk.tool('list', '检索当前项目及全局已确认的 Relay 记忆，匹配标题、摘要和正文，返回相关片段；完整内容用 read 读取。空 query 列出可用记忆，可用 offset 按页继续，直到返回不足 limit 条。', { query: z.string().optional(), limit: z.number().int().min(1).max(100).optional(), offset: z.number().int().min(0).optional() }, run(list)),

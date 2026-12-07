@@ -59,6 +59,15 @@ body:has(> .window-chrome) > :is(.preview-overlay, .agent-picker-overlay, .confi
   top: var(--relay-window-chrome-height);
   overflow: clip;
 }
+/* A modal dialog's top-layer backdrop otherwise shades the HTML title bar
+   while Windows continues painting the caption buttons in the normal theme. */
+body:has(> .window-chrome) > .ref-dialog,
+body:has(> .window-chrome) > .ref-dialog::backdrop {
+  top: var(--relay-window-chrome-height, 36px);
+}
+body:has(> .window-chrome) > .ref-dialog {
+  max-height: calc(100dvh - var(--relay-window-chrome-height) - 24px);
+}
 body:has(> .window-chrome) > .subagent-history-overlay {
   --subagent-history-chrome-offset: var(--relay-window-chrome-height);
 }

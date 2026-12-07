@@ -6,6 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { MemoryLearningService, redactMemoryText, visibleText, evidenceFor } = require('../src/main/memory/memory-learning');
+const { MEMORY_FORMAT_GUIDANCE } = require('../src/main/memory/memory-schema');
 
 const NOW = Date.parse('2026-10-21T12:00:00.000Z');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -184,6 +185,7 @@ test('cross-chat merge validates historical evidence and preserves both original
     return { candidates: [{ ...candidate(supplied.evidence, 'Use concise Alpha summaries and include validation.'), action: 'merge', targets: supplied.records.map(record => record.file) }] };
   } });
   const result = await service.run(); assert.equal(result.ok, true); assert.equal(result.merged, 1);
+  assert.ok(calls.every(call => call.prompt.includes(MEMORY_FORMAT_GUIDANCE)));
   const merged = writes.at(-1); assert.equal(merged.meta.projectId, 'p1'); assert.equal(merged.meta.replaces.length, 2);
   for (const replaced of merged.meta.replaces) assert.ok(records.has(replaced.file));
   assert.ok(merged.meta.sources.some(source => source.kind === 'memory'));
@@ -222,7 +224,7 @@ test('invalid state fails closed and provider error text is never exposed', asyn
   const result = await failed.service.run(); assert.equal(result.ok, false); assert.ok(!JSON.stringify(result).includes('private'));
 });
 
-test('real store retains equal facts from different chats and approves their merge atomically', async t => {
+test('real store attaches equal facts from different chats to one candidate before and after approval', async t => {
   const { MemoryStore } = require('../src/main/memory/memory-store');
   const setupResult = setup(t, { conversations: [conversation('one', 'Use concise project summaries.', 'p1'), conversation('two', 'Use concise project summaries.', 'p1')],
     generate: input => {
@@ -232,14 +234,16 @@ test('real store retains equal facts from different chats and approves their mer
   const store = new MemoryStore({ dir: path.join(setupResult.stateDir, 'library') });
   const service = new MemoryLearningService({ ...setupResult.options, store });
   const result = await service.run(); assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.candidates, 2); assert.equal(result.merged, 1);
-  const records = store.list(), merged = records.find(item => item.meta.replaces.length);
-  assert.equal(records.length, 3); assert.equal(merged.meta.replaces.length, 2);
-  assert.deepEqual([...new Set(merged.meta.sources.filter(item => item.kind === 'conversation').map(item => item.conversationId))].sort(), ['one', 'two']);
-  assert.ok(records.every(item => item.meta.status === 'draft'));
-  store.setStatus(merged.file, 'active', { expectedRevision: merged.revision });
+  assert.equal(result.candidates, 1); assert.equal(result.merged, 0);
+  const [record] = store.list();
+  assert.equal(store.list().length, 1); assert.equal(record.meta.status, 'draft');
+  const sources = store.read(record.file).meta.sources;
+  assert.deepEqual([...new Set(sources.map(source => source.conversationId))].sort(), ['one','two']);
+  store.setStatus(record.file, 'active', { expectedRevision: record.revision });
   assert.equal(store.list().filter(item => item.meta.status === 'active').length, 1);
-  assert.equal(store.list().filter(item => item.meta.status === 'superseded').length, 2);
+  setupResult.conversations.push(conversation('three', 'Use concise project summaries.', 'p1'));
+  assert.equal((await service.run()).candidates, 0);
+  assert.equal(store.list().length, 1);
 });
 
 test('a source conversation edited during merge prevents the proposed replacement', async t => {

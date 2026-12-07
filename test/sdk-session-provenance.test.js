@@ -41,6 +41,25 @@ test('context reset clears old turn boundary and agent ownership without deletin
   assert.equal(record.sessionId, uuid(8)); assert.equal(record.turns[0].sdkForkPoint, undefined); assert.equal(record.turns[0].sdkLastMessageUuid, undefined);
   assert.equal(record.turns[0].answer, 'visible old answer'); assert.deepEqual(record.turns[0].sdkAgentIds, []);
 });
+test('an early child message can open its own native history before the Agent tool result arrives', () => {
+  const { session, record } = fixture();
+  for (const name of ['Read', 'Agent']) {
+    observeProvenance(session, { type: 'stream_event', event: { type: 'content_block_start',
+      content_block: { type: 'tool_use', name, id: 'tool_' + name } } });
+  }
+  for (const parent of ['unknown', 'tool_Read', 'tool_Agent']) {
+    observeProvenance(session, { type: 'assistant', parent_tool_use_id: parent, agent_id: 'agent_' + parent,
+      uuid: uuid(5), message: { content: [] } });
+  }
+  observeProvenance(session, { type: 'system', subtype: 'background_tasks_changed',
+    tasks: [{ task_type: 'local_agent', task_id: 'unrelated_task' }] });
+  applyProvenance(record, session, '/tmp/config');
+  assert.deepEqual(resolveStoredScope(record, session.jobId).agentIds, ['agent_tool_Agent']);
+  assert.equal(record.turns[0].sdkLastMessageUuid, undefined);
+  observeProvenance(session, { type: 'conversation_reset' });
+  observeProvenance(session, { type: 'assistant', parent_tool_use_id: 'tool_Agent', agent_id: 'late_from_old_turn' });
+  assert.equal(session.sdkProvenance.agentIds.size, 0);
+});
 test('prewarming init can clear a prepared native fork before the turn router accepts any frames', () => {
   const { session, record } = fixture(); const source = session.sessionId; session.jobId = null; session.sessionId = uuid(8);
   record.pendingSdkFork = { sourceSessionId: source, targetSessionId: session.sessionId, messageUuid: uuid(4) };

@@ -423,7 +423,7 @@ function createRunControl(runId, taskId, actionType) {
   return control;
 }
 
-async function runCancelablePreparation(runContext, callback) {
+async function runCancelablePreparation(runContext, callback, releaseCanceled) {
   if (typeof callback !== 'function' || runWasCanceled(runContext)) return null;
   let pending;
   try { pending = Promise.resolve(callback()); } catch (_) { return null; }
@@ -433,6 +433,10 @@ async function runCancelablePreparation(runContext, callback) {
   const outcome = control && control.whenCanceled
     ? await Promise.race([guarded, control.whenCanceled.then(() => ({ canceled: true }))])
     : await guarded;
+  if (outcome?.canceled && releaseCanceled) {
+    void guarded.then(({ value }) => value && releaseCanceled(value))
+      .catch(error => console.warn('[scheduler] 清理已取消的工作区失败: %s', error.message));
+  }
   return outcome && !outcome.canceled ? outcome.value : null;
 }
 
@@ -1101,18 +1105,8 @@ async function fireTask(taskId, opts = {}) {
     if (task && task.builtin === 'skill-curator' && typeof deps.onSkillCuratorStart === 'function') {
       skillCuratorContext = await runCancelablePreparation(
         { runId: shadowRunId, control: runControl }, deps.onSkillCuratorStart,
+        context => deps.onSkillCuratorDone?.(canceledResult(), context),
       );
-      if (skillCuratorContext) {
-        task = {
-          ...task,
-          action: {
-            ...(task.action || {}),
-            prompt: skillCuratorContext.prompt || '',
-            workingDir: skillCuratorContext.stagingRoot || null,
-            canUseTool: skillCuratorContext.canUseTool,
-          },
-        };
-      }
     }
     if (task && task.builtin === 'memory-consolidate' && typeof deps.onMemoryMaintenanceStart === 'function') {
       await runCancelablePreparation({ runId: shadowRunId, control: runControl }, deps.onMemoryMaintenanceStart);
@@ -1120,7 +1114,8 @@ async function fireTask(taskId, opts = {}) {
 
     let result;
     try {
-      if (task && task.builtin === 'skill-curator' && !skillCuratorContext) {
+      if (task && task.builtin === 'skill-curator' &&
+          (typeof skillCuratorContext?.stagingRoot !== 'string' || !skillCuratorContext.stagingRoot.trim())) {
         result = runWasCanceled({ control: runControl })
           ? canceledResult()
           : { ok: false, error: '无法创建隔离的技能体检工作区' };
@@ -1129,18 +1124,19 @@ async function fireTask(taskId, opts = {}) {
           runId: shadowRunId,
           control: runControl,
           resourceSignal: resourceLease && resourceLease.signal || null,
+          skillCuratorContext,
         });
+      }
+      // 无论成功、失败还是取消都交回 main 清理隔离目录；只有成功结果会生成待审核草稿。
+      if (skillCuratorContext && typeof deps.onSkillCuratorDone === 'function') {
+        try { await deps.onSkillCuratorDone(result, skillCuratorContext); }
+        finally { skillCuratorFinalized = true; }
       }
       task = refetch(taskId);   // 期间可能被编辑，重新读
       if (task) {
         task.lastStatus = result.canceled ? 'canceled' : (result.ok ? 'ok' : 'error');
         task.lastError = result.ok ? null : (result.error || '执行失败');
         persistTask(task);
-      }
-      // 无论成功、失败还是取消都交回 main 清理隔离目录；只有成功结果会生成待审核草稿。
-      if (skillCuratorContext && typeof deps.onSkillCuratorDone === 'function') {
-        try { await deps.onSkillCuratorDone(result, skillCuratorContext); } catch (_) {}
-        skillCuratorFinalized = true;
       }
     } catch (e) {
       const wasCanceled = !!(runControl && runControl.canceled);
@@ -1269,6 +1265,7 @@ async function fireTask(taskId, opts = {}) {
 function execAction(task, runContext = {}) {
   if (runWasCanceled(runContext)) return Promise.resolve(canceledResult());
   const a = task.action || {};
+  if (runContext.skillCuratorContext) return execChat(task, runContext);
   if (task.builtin === 'memory-consolidate' && a.type === 'chat') return execMemoryMaintenance(task, runContext);
   if (a.type === 'image' || a.type === 'video') return execImage(task, runContext);
   if (a.type === 'command') return execCommand(task, runContext);
@@ -1552,7 +1549,11 @@ function scheduledConversationContext(task, maxChars = 18000) {
 function execChat(task, runContext = {}) {
   return new Promise((resolve) => {
     reportTaskRunPhase(runContext, 'preparing', '正在准备定时对话');
-    const a = task.action || {};
+    const curator = runContext.skillCuratorContext;
+    // Only the executor sees the temporary directory and generated prompt.
+    // The original task describes what belongs in the report history.
+    const a = curator ? { ...task.action, workingDir: curator.stagingRoot, prompt: curator.prompt,
+      sessionMode: 'isolated', mode: 'plain' } : task.action || {};
     const workingDir = resolveScheduledWorkingDir(a, '定时对话', task);
     if (!workingDir.ok) {
       resolve({
@@ -1594,7 +1595,7 @@ function execChat(task, runContext = {}) {
     //   默认只读——读让产出贴合用户偏好（普惠），写有污染记忆库的风险（周期任务跑得多，
     //   偶发把当次产出当长期事实写库）。readwrite（→ full 提示词，含写规则）留给记忆整理任务。
     //   只有启用记忆的任务才授权记忆目录；off 模式既不注入提示，也不追加目录。
-    const memMode = task.builtin === 'skill-curator'
+    const memMode = curator
       ? 'off'
       : (['off', 'read', 'readwrite'].includes(a.memory) ? a.memory : 'read');
     let memHint = '';
@@ -1615,11 +1616,16 @@ function execChat(task, runContext = {}) {
     let settled = false, cancelRequested = false;
     let watchdog = null, cancelGrace = null, removeCancel = () => {};
     let runningChild = null;
-    const finish = (ok, error, extra = null) => {
+    const finish = async (ok, error, extra = null) => {
       if (settled) return; settled = true;
       if (watchdog) { clearTimeout(watchdog); watchdog = null; }
       if (cancelGrace) { clearTimeout(cancelGrace); cancelGrace = null; }
       try { removeCancel(); } catch (_) {}
+      // A curator timeout can beat job-done. Hold its workspace until the
+      // supervised process has stopped writing, including its Windows Job.
+      if (!ok && curator && runningChild?.whenClosed) {
+        await runningChild.whenClosed();
+      }
       // 持久 session：session_id 与创建它的服务商指纹作为一个原子引用保存。
       const routeChanged = !sessionRoutesEqual(launchedSessionRoute, a.sessionRoute);
       if (a.sessionMode === 'session' && realSessionId
@@ -1670,7 +1676,7 @@ function execChat(task, runContext = {}) {
         runId: runContext.runId || undefined,
         prompt: actionPrompt + memHint,
         cwd, validWorkingDir,
-        conversationId: workingDir.conversationId || task.lastConvId || null,
+        conversationId: curator ? null : workingDir.conversationId || task.lastConvId || null,
         agentProjectRoot,
         model: a.model,
         sessionId,
@@ -1680,11 +1686,13 @@ function execChat(task, runContext = {}) {
         memoryMode: memMode === 'readwrite' ? 'full' : memMode,
         memoryContext: { projectId: workingDir.projectId || null, sourceRef: 'scheduled:' + task.id + '/run:' + (runContext.runId || ''),
           mode: task.builtin === 'memory-consolidate' ? 'maintenance' : (memMode === 'readwrite' ? 'full' : memMode) },
-        tools: task.builtin === 'skill-curator' ? ['Read', 'Write', 'Edit', 'Glob', 'Grep'] : undefined,
-        canUseTool: typeof a.canUseTool === 'function' ? a.canUseTool : null,
+        tools: curator ? ['Read', 'Write', 'Edit', 'Glob', 'Grep'] : undefined,
+        canUseTool: curator ? curator.canUseTool : (typeof a.canUseTool === 'function' ? a.canUseTool : null),
+        beforeSkillWrite: curator?.beforeSkillWrite,
+        skillGenerationEnvironment: curator?.skillGenerationEnvironment,
         // 保存并启用普通定时任务就是一次性自动化授权：后续触发不再逐项审批。
         // 受限内置任务仍显式使用 default，并由自己的 canUseTool 守卫收窄权限。
-        permissionMode: task.builtin === 'skill-curator' ? 'default' : 'bypassPermissions',
+        permissionMode: curator ? 'default' : 'bypassPermissions',
         onEvent: (evt) => {
           try {
             if (runContext.runId && deps && typeof deps.taskRunEvent === 'function') {
@@ -1697,7 +1705,7 @@ function execChat(task, runContext = {}) {
               }
             }
             // 抓 session_id（system/init 或 result 事件里带）
-            if (evt.session_id) {
+            if (evt.session_id && !curator) {
               realSessionId = evt.session_id;
               sawSessionId = true;
             }
@@ -1715,6 +1723,9 @@ function execChat(task, runContext = {}) {
             }
           } catch (e) {
             // 关键：流式处理里的任何异常都不能让任务“静默卡死”（参考转圈 bug 教训）。
+            if (curator) {
+              try { runningChild?.kill(); } catch (_) {}
+            }
             finish(false, '事件处理异常: ' + e.message);
           }
         },
@@ -1862,13 +1873,12 @@ function appendOrCreateConv(task, makeTurn, buildBase, mergeOnReuse) {
       conv.turns.push(makeTurn(now));
       conv.updatedAt = now;
       if (mergeOnReuse && typeof mergeOnReuse === 'object') Object.assign(conv, mergeOnReuse);
-      deps.saveConversation(conv);
-      return lastId;
+      if (deps.saveConversation(conv) !== false) return lastId;
     }
   }
   // 新建一条，并把 id 记回任务
-  const id = fresh.workspaceConversationId || crypto.randomUUID();
-  deps.saveConversation(buildBase(id, now));
+  const id = task.builtin === 'skill-curator' ? crypto.randomUUID() : fresh.workspaceConversationId || crypto.randomUUID();
+  if (deps.saveConversation(buildBase(id, now)) === false) return null;
   try {
     const t = refetch(task.id);
     if (t) { t.lastConvId = id; persistTask(t); }
@@ -1997,7 +2007,7 @@ function saveResultToHistory(task, text, sessionId, sessionRoute = null) {
     kind: 'chat',
     mode: a.mode || 'plain',
     agent: a.mode === 'agent' ? (a.agentName || null) : null,
-    workingDir: a.workingDir ? { path: a.workingDir, name: path.basename(a.workingDir) } : null,
+    workingDir: task.builtin !== 'skill-curator' && a.workingDir ? { path: a.workingDir, name: path.basename(a.workingDir) } : null,
     model: a.model || 'haiku',
     createdAt: now,
     updatedAt: now,

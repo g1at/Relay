@@ -26,6 +26,7 @@
     search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
     bookmark: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z"/>',
     history: '<path d="M3 11a9 9 0 1 1 2.6 7M3 4v7h7M12 7v5l3 2"/>',
+    subagent: '<path d="M12 4.5 19.5 12 12 19.5 4.5 12Z"/><path d="m9 12 3-3 3 3-3 3Z"/>',
     download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
     print: '<path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6Z"/>',
     camera: '<rect x="3" y="6" width="18" height="15" rx="2"/><path d="m8 6 2-3h4l2 3"/><circle cx="12" cy="13" r="4"/>',
@@ -57,6 +58,7 @@
   let defaultPreferredWidth = preferredWidth, contextLoading = false;
   let drag = null, layoutFrame = null, lastLayoutWidth = -1, lastLayoutViewportWidth = -1;
   let context = null, contextKey = '', revision = 0, filesRevision = 0, previewRevision = 0;
+  let restoredFileIntent = -1;
   const browserPresentationDismissed = new Set();
   let workspace = null, expanded = new Set(), entries = new Map(), preview = null, sourceMode = false, previewImages = null;
   let directoryLink = null, selectedDirectory = null;
@@ -67,7 +69,7 @@
   function readContext() {
     return typeof window.relayConversationWorkspace === 'function' ? window.relayConversationWorkspace() : null;
   }
-  const keyFor = value => value ? JSON.stringify([value.conversationId, value.workingDir || null]) : '';
+  const keyFor = value => value ? JSON.stringify([value.conversationId, value.workingDir || null, value.projectId || null]) : '';
   const notice = message => { $('workspaceFileNotice').textContent = message || ''; };
   function assertResult(result) { if (!result || result.ok === false) throw new Error(result && result.error || '操作未完成，请重试'); return result; }
   function maxWidth() { return Math.max(MIN_WIDTH, app.clientWidth); }
@@ -162,6 +164,12 @@
       }
     }
     panel.classList.toggle('is-narrow', width < 620);
+    // Dormant tabs contain only file locators. Read just the selected file,
+    // and only once this conversation's panel is actually visible.
+    if (displayed && tab === 'files' && !preview && activeTab()?.file && restoredFileIntent !== navigationRevision) {
+      restoredFileIntent = navigationRevision;
+      void restoreFileTab(activeTab());
+    }
     syncInternalPages();
     reviewView?.setActive(displayed && tab === 'review');
     fitTerminal(); scheduleNative();
@@ -273,15 +281,24 @@
   const lastBrowserTabs = new Map();
   const panelPresentationStates = new Map();
   const browserContextId = () => context?.conversationId || null;
-  const tabInContext = item => item?.kind !== 'browser' || item.browserConversationId === browserContextId();
+  const tabInContext = item => (item?.kind !== 'browser' || item.browserConversationId === browserContextId())
+    && (item?.kind !== 'subagent' || item.record.convId === browserContextId());
   const visibleTabs = () => tabs.filter(tabInContext);
   function rememberPanelPresentation() {
-    panelPresentationStates.set(browserContextId(), { opened, activeId,
+    const files = [];
+    for (const [index, item] of tabs.entries()) {
+      if (item.file) files.push({ index, id: item.id, title: item.title, file: item.file,
+        sourceMode: item.sourceMode, scrollPositions: item.scrollPositions });
+    }
+    panelPresentationStates.set(browserContextId(), { opened, activeId, files, contextKey,
       // Automatic full width follows the viewport, never another conversation.
       maximized: maximized && !automaticMaximized });
   }
   function restorePanelPresentation() {
     const saved = panelPresentationStates.get(browserContextId());
+    if (saved?.contextKey === contextKey) {
+      for (const { index, ...fileTab } of saved.files) tabs.splice(index, 0, { kind: 'files', ...fileTab });
+    }
     opened = !!saved?.opened;
     // Split width is an app preference; visibility and manual full width belong
     // to the conversation being restored.
@@ -325,7 +342,7 @@
       && /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[a-z0-9+/]+={0,2}$/i.test(value) ? value : null;
   }
   function defaultTabIcon(item) {
-    const node = item.preview && window.relayWorkspaceFileTypes ? window.relayWorkspaceFileTypes.createIcon(item.preview.path)
+    const node = item.file && window.relayWorkspaceFileTypes ? window.relayWorkspaceFileTypes.createIcon(item.file.path)
       : icon(item.kind === 'files' ? 'folder' : item.kind);
     node.classList.add('workspace-tab-icon'); return node;
   }
@@ -358,8 +375,8 @@
       wrapper.classList.toggle('is-active', item.id === activeId);
       const button = document.createElement('button'); button.type = 'button'; button.className = 'workspace-tab'; button.dataset.workspaceTab = item.kind;
       button.id = item.id === 'files' ? 'workspaceFilesTab' : 'workspaceTab-' + item.id;
-      button.setAttribute('role', 'tab'); button.setAttribute('aria-selected', String(item.id === activeId)); button.setAttribute('aria-controls', ({ files: 'workspaceFiles', browser: 'workspaceBrowser', terminal: 'workspaceTerminal', review: 'workspaceReview' })[item.kind]);
-      button.tabIndex = item.id === activeId ? 0 : -1; button.title = item.preview?.path || item.terminalRoot || item.title;
+      button.setAttribute('role', 'tab'); button.setAttribute('aria-selected', String(item.id === activeId)); button.setAttribute('aria-controls', ({ files: 'workspaceFiles', browser: 'workspaceBrowser', terminal: 'workspaceTerminal', review: 'workspaceReview', subagent: 'workspaceSubagent' })[item.kind]);
+      button.tabIndex = item.id === activeId ? 0 : -1; button.title = item.file?.path || item.terminalRoot || item.title;
       button.append(tabIcon(item));
       const label = document.createElement('span'); label.className = 'workspace-tab-label'; label.textContent = item.title; button.append(label);
       button.addEventListener('click', () => activate(item.id));
@@ -382,14 +399,50 @@
   }
   function previewScrollElement() { return $('workspacePreviewBody').querySelector('pre.workspace-source') || $('workspacePreviewBody'); }
   function savePreviewScroll() {
-    const item = activeTab(); if (!item?.preview) return;
+    const item = activeTab(); if (!preview || !item?.file || !opened || contextLoading) return;
     const scroll = previewScrollElement(), mode = $('workspacePreviewBody').classList.contains('is-source') ? 'source' : 'preview';
+    if (!scroll.clientHeight || $('workspacePreviewBody').classList.contains('is-html-preview')) return;
     item.scrollPositions ||= {}; item.scrollPositions[mode] = { top: scroll.scrollTop, left: scroll.scrollLeft };
   }
   function restorePreviewScroll() {
     const mode = $('workspacePreviewBody').classList.contains('is-source') ? 'source' : 'preview';
     const position = activeTab()?.scrollPositions?.[mode], scroll = previewScrollElement();
     scroll.scrollTop = position?.top || 0; scroll.scrollLeft = position?.left || 0;
+  }
+  window.addEventListener('message', event => {
+    if (event.data?.type !== 'relay-html-scroll' || !preview || sourceMode) return;
+    const frame = $('workspacePreviewBody').querySelector('.workspace-html-frame'), item = activeTab();
+    if (!item?.file || !frame || event.source !== frame.contentWindow) return;
+    const { left, top } = event.data;
+    if (!Number.isFinite(left) || !Number.isFinite(top)) return;
+    item.scrollPositions ||= {}; item.scrollPositions.preview = { left, top };
+  });
+  let subagentView = null;
+  function openSubagent(record) {
+    if (contextLoading || !record?.convId || (!record.runId && !record.item)) return;
+    syncContext();
+    if (browserContextId() !== record.convId) return;
+    let item = visibleTabs().find(value => value.kind === 'subagent');
+    if (!item) {
+      item = { id: 'subagent-' + ++tabNumber, kind: 'subagent', title: '工作记录', record };
+      tabs.push(item);
+    } else item.record = record;
+    activate(item.id);
+  }
+  function subagentSelection() {
+    return !contextLoading && opened && tab === 'subagent' && (!app.dataset.view || app.dataset.view === 'chat')
+      ? subagentView?.selection?.() || activeTab()?.record : null;
+  }
+  function updateSubagent(record) {
+    const selected = subagentSelection();
+    if (!selected || selected.convId !== record?.convId || selected.runId !== record.runId) return;
+    if (selected.agentId && record.agentId && selected.agentId !== record.agentId) return;
+    if (!(selected.agentId && selected.agentId === record.agentId)
+        && !(selected.toolUseId && selected.toolUseId === record.toolUseId)
+        && !(selected.taskId && selected.taskId === record.taskId)
+        && !(selected.itemId && selected.itemId === record.itemId)) return;
+    activeTab().record = record;
+    subagentView?.update(record);
   }
   function activate(id, { refresh = true, reveal = true } = {}) {
     if (contextLoading) return;
@@ -402,11 +455,21 @@
     panel.querySelectorAll('[data-workspace-content]').forEach(content => { content.hidden = content.dataset.workspaceContent !== tab; });
     $('workspaceNoTabs').hidden = true; $('workspaceTreeToggle').hidden = tab !== 'files';
     renderTabs(); syncFileLayout();
-    if (tab === 'files') { if (preview) { renderPreview(); } else { showTree(); } if (refresh) void refreshFiles(); }
+    if (tab === 'files') { if (preview) { renderPreview(); } else if (item.file) { fileStatus(item); } else { showTree(); } if (refresh) void refreshFiles(); }
     if (tab === 'terminal') { renderTerminals(); requestAnimationFrame(() => { if (reveal && opened && activeId === id && (!app.dataset.view || app.dataset.view === 'chat')) currentTerminal()?.terminal.focus(); }); }
     if (tab === 'browser') renderBrowser();
     if (tab === 'review') ensureReview();
-    layout(); dispatchTab(); syncNative();
+    layout();
+    if (tab === 'subagent') {
+      subagentView ||= window.RelaySubagentHistory.create({ mount: $('workspaceSubagent'), onBack: () => {
+        const current = activeTab();
+        if (!current || current.kind !== 'subagent') return;
+        if (visibleTabs().length === 1) close();
+        void closeTab(current.id);
+      } });
+      if (opened) void subagentView.open(item.record, { focus: reveal });
+    } else subagentView?.close();
+    dispatchTab(); syncNative();
     requestAnimationFrame(() => { if (activeId === id) $('workspaceTabs').querySelector('[aria-selected="true"]')?.closest('.workspace-tab-item')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); });
   }
   function dispatchTab() { window.dispatchEvent(new CustomEvent('relay:workspace-tab', { detail: { tab, open: opened, id: activeId } })); }
@@ -427,9 +490,11 @@
   }
   function close() {
     if (contextLoading || !opened) return;
+    savePreviewScroll();
     browserPresentationDismissed.add(browserContextId());
     navigationRevision++; disposeHtmlPreview(); endDrag(false); closeMenus(false); opened = false; setMaximized(false, { preservePreference: true });
     if (panel.contains(document.activeElement)) toggle.focus();
+    subagentView?.close();
     layout(); dispatchTab(); syncNative();
   }
   async function closeTab(id) {
@@ -445,6 +510,7 @@
       for (const browserId of ids) releaseNativeBrowser(browserId);
     }
     if (item.id === activeId) savePreviewScroll();
+    if (item.kind === 'subagent' && item.id === activeId) subagentView?.close();
     if (item.kind === 'browser' && !item.browser?.isPreview && item.browser?.url && item.browser.url !== 'about:blank') { const pages = closedBrowserPages(item.browserConversationId); pages.push(item.browser.url); if (pages.length > 20) pages.shift(); }
     item.managerView?.destroy(); item.managerMount?.remove();
     if (item.kind === 'review') { reviewView?.destroy(); reviewView = null; }
@@ -465,7 +531,7 @@
     layout(); syncNative();
   }
   function syncFileLayout() {
-    const isPreview = !!activeTab()?.preview;
+    const isPreview = !!activeTab()?.file;
     fileLayout.sync({ preview: isPreview, key: activeTab()?.id || null });
     $('workspaceFileEmpty').hidden = isPreview;
     $('workspaceFileTree').hidden = false;
@@ -608,9 +674,9 @@
     event.preventDefault(); event.stopPropagation(); buttons[next].focus();
   });
   window.relayWorkspacePanel = {
-    open, close, create: createTool, newTerminal, createTerminal: newTerminal, isActive: name => opened && tab === name,
+    open, close, openSubagent, subagentSelection, updateSubagent, create: createTool, newTerminal, createTerminal: newTerminal, isActive: name => opened && tab === name,
     openFileLink,
-    getState: () => ({ open: opened, tab, activeId, tabs: visibleTabs().map(item => ({ id: item.id, kind: item.kind, title: item.title, path: item.preview?.path, browserId: item.browserId, ownerConversationId: item.browserConversationId, sessionId: item.sessionId, root: item.terminalRoot })), width, preferredWidth, min: MIN_WIDTH, max: maxWidth(), maximized }),
+    getState: () => ({ open: opened, tab, activeId, tabs: visibleTabs().map(item => ({ id: item.id, kind: item.kind, title: item.title, path: item.file?.path, browserId: item.browserId, ownerConversationId: item.browserConversationId, sessionId: item.sessionId, root: item.terminalRoot })), width, preferredWidth, min: MIN_WIDTH, max: maxWidth(), maximized }),
     setObscured(reason, value) {
       // File-link menus already have role=menu; measure their actual overlap.
       // Invalidate candidates immediately rather than waiting for the observer.
@@ -631,12 +697,13 @@
     }
     const conversationChanged = browserContextId() !== (next?.conversationId || null);
     if (conversationChanged) {
+      subagentView?.close();
       endDrag(false); clearSnapAnimation(); savePreviewScroll(); rememberPanelPresentation();
       navigationRevision++; closeMenus(false);
     }
     context = next; browserFeedback?.contextChanged(); reviewView?.setContext(next); contextKey = key; revision++; filesRevision++; previewRevision++;
-    const removedActivePreview = !!activeTab()?.preview;
-    for (let i = tabs.length - 1; i >= 0; i--) if (tabs[i].preview) tabs.splice(i, 1);
+    const removedActivePreview = !!activeTab()?.file;
+    for (let i = tabs.length - 1; i >= 0; i--) if (tabs[i].file) tabs.splice(i, 1);
     // A file preview does not implicitly own a file-tree tab. Switching
     // conversations restores an existing tool or the launcher, never a new tab.
     if (removedActivePreview) {
@@ -649,6 +716,9 @@
     $('workspaceFileFilter').value = '';
     $('workspaceRootTitle').textContent = next?.title || '当前对话';
     $('workspaceRootPath').textContent = '正在准备工作目录…'; notice(''); showTree();
+    $('workspacePreviewBody').replaceChildren();
+    $('workspacePreviewTitle').textContent = $('workspacePreviewTitle').title = '';
+    $('workspacePreviewMeta').textContent = '';
     $('workspaceTerminalError').textContent = '';
     $('workspaceFileTree').replaceChildren();
     renderTerminals();
@@ -667,7 +737,7 @@
       // History loading still exposes the previous conversation through
       // readContext(). Hide its presentation and invalidate pending reveals,
       // while keeping its remembered open state and background executor intact.
-      endDrag(false); clearSnapAnimation(); closeMenus(false);
+      endDrag(false); clearSnapAnimation(); closeMenus(false); savePreviewScroll();
       contextLoading = true; navigationRevision++; revision++; filesRevision++; previewRevision++; loadingFiles = false;
       layout(); syncNative(); return;
     }
@@ -763,6 +833,48 @@
     // feeding them back to the Markdown link parser (including #, % and :line).
     return String(path).replace(/[^/\\]+/g, (part, index) => index === 0 && /^[a-z]:$/i.test(part) ? part : encodeURIComponent(part));
   }
+  function setFilePreview(item, file, result, source) {
+    item.file = file;
+    item.preview = { ...result, path: file.path, absolutePath: file.absolutePath, sourceContext: source,
+      ...(file.absolutePath ? { linkInput: { href: localPathHref(file.absolutePath), context: source } } : {}) };
+  }
+  function fileStatus(item, error = '') {
+    const body = $('workspacePreviewBody');
+    body.classList.remove('relay-readonly-markdown', 'is-source', 'is-plain-text', 'is-html-preview');
+    $('workspacePreview').hidden = false;
+    $('workspacePreviewTitle').textContent = $('workspacePreviewTitle').title = item.file.path;
+    $('workspacePreviewCopy').disabled = $('workspacePreviewOpen').disabled = true;
+    $('workspacePreviewMode').hidden = true;
+    $('workspacePreviewMeta').textContent = error ? '文件暂不可用' : '正在读取…';
+    body.replaceChildren();
+    body.setAttribute('aria-busy', String(!error));
+    if (error) {
+      const empty = emptyState(body, '无法打开此文件', error, 'file');
+      const retry = document.createElement('button'); retry.className = 'workspace-text-button';
+      retry.type = 'button'; retry.textContent = '重新读取';
+      retry.addEventListener('click', () => { if (activeTab() === item) void restoreFileTab(item); });
+      empty.append(retry);
+    }
+  }
+  async function restoreFileTab(item) {
+    const epoch = revision, intent = navigationRevision, source = context, file = item.file;
+    const request = item.restoreRequest = {};
+    const current = () => !disposed && epoch === revision && intent === navigationRevision
+      && item.restoreRequest === request && activeTab() === item;
+    fileStatus(item);
+    try {
+      // A tree entry can belong to a remote runtime. Reuse its original
+      // read channel; saved Markdown links must pass the host's link guard again.
+      const result = assertResult(file.viaLink
+        ? await bridge.readLink({ href: localPathHref(file.absolutePath), context: source })
+        : await bridge.read({ path: file.path, context: source }));
+      if (!current()) return;
+      if (result.kind === 'directory') throw new Error('此路径现在是一个文件夹。');
+      setFilePreview(item, file, result, source);
+      preview = item.preview;
+      renderPreview();
+    } catch (error) { if (current()) fileStatus(item, error.message); }
+  }
   async function revealDirectory(result, source, current) {
     // Resolve against the host's conversation root. Browsing an authorized
     // scratch folder is temporary and never changes the project's working dir.
@@ -833,10 +945,10 @@
         return await revealDirectory(result, source, current);
       }
       const path = result.absolutePath || result.path;
-      let item = tabs.find(value => value.preview && sameDirectory(value.preview.absolutePath || value.preview.path, path));
+      let item = tabs.find(value => value.file && sameDirectory(value.file.absolutePath || value.file.path, path));
       if (!item) { item = { id: 'file-' + (++tabNumber), kind: 'files', title: path.replace(/\\/g, '/').split('/').pop(), sourceMode: !!result.line }; tabs.push(item); }
       else if (result.line) item.sourceMode = true;
-      item.preview = { ...result, path, linkInput: { href: localPathHref(path), context: source }, sourceContext: source };
+      setFilePreview(item, { path, absolutePath: path, viaLink: true }, result, source);
       activate(item.id);
       return { ok: true };
     } catch (error) {
@@ -857,10 +969,9 @@
       const result = assertResult(await bridge.read({ context: ctx, path }));
       if (stamp !== previewRevision) return;
       const absolutePath = sourceRoot ? sourceRoot.replace(/[\\/]$/, '') + '/' + path : result.absolutePath;
-      let item = tabs.find(value => value.preview?.path === path || absolutePath && value.preview && sameDirectory(value.preview.absolutePath || value.preview.path, absolutePath));
+      let item = tabs.find(value => value.file?.path === path || absolutePath && value.file && sameDirectory(value.file.absolutePath || value.file.path, absolutePath));
       if (!item) { item = { id: 'file-' + (++tabNumber), kind: 'files', title: path.replace(/\\/g, '/').split('/').pop(), sourceMode: false }; tabs.push(item); }
-      item.preview = { ...result, path, absolutePath, sourceContext: ctx,
-        ...(absolutePath ? { linkInput: { href: localPathHref(absolutePath), context: ctx } } : {}) };
+      setFilePreview(item, { path, absolutePath, viaLink: false }, result, ctx);
       if (opened && intent === navigationRevision && (!app.dataset.view || app.dataset.view === 'chat')) activate(item.id); else renderTabs();
     } catch (error) { if (stamp === previewRevision) notice(error.message); }
   }
@@ -877,16 +988,20 @@
     $('workspacePreviewMode').textContent = sourceMode ? '预览' : '源码';
     $('workspacePreviewMode').title = sourceMode ? '查看渲染结果' : '查看源代码';
     $('workspacePreviewCopy').title = '复制文件内容';
+    $('workspacePreviewOpen').disabled = false;
     $('workspacePreviewCopy').disabled = preview.binary || typeof preview.content !== 'string';
     $('workspacePreviewMode').setAttribute('aria-pressed', String(sourceMode));
     if (preview.dataUrl && /^data:image\/(png|jpeg|gif|webp);base64,/.test(preview.dataUrl)) {
-      const img = document.createElement('img'); img.className = 'workspace-image'; img.src = preview.dataUrl; img.alt = preview.path; body.append(img);
+      const current = preview, img = document.createElement('img'); img.className = 'workspace-image';
+      img.addEventListener('load', () => { if (preview === current && img.isConnected) restorePreviewScroll(); }, { once: true });
+      img.src = preview.dataUrl; img.alt = preview.path; body.append(img);
     } else if (preview.binary) {
       emptyState(body, '此文件可在系统应用中查看', '使用右上角的打开按钮。', 'file');
     } else if (html && !sourceMode && window.RelayWorkspaceHtml) {
       const current = preview;
       void window.RelayWorkspaceHtml.mount(body, preview, {
         context: preview.sourceContext || context, readLink: bridge.readLink,
+        scrollPosition: activeTab()?.scrollPositions?.preview || {},
         onReady: message => { if (preview === current && !sourceMode) $('workspacePreviewMeta').textContent = message; },
       }).catch(() => { if (preview === current && !sourceMode) $('workspacePreviewMeta').textContent = '预览未能加载，可切换源码或在本地打开'; });
     } else if (markdown && !sourceMode && window.relayRenderReadOnlyMarkdown) {

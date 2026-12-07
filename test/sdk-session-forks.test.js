@@ -37,6 +37,19 @@ test('whole native branch preserves source and copies readonly history with inde
   assert.equal(new Set(branch.turns.map(turn => turn.runId)).size, 2);
   assert.equal(f.calls.filter(call => call.operation === 'forkSession').length, 1);
 });
+test('a fork copies visible document preview text while the source keeps the live Monitor', async () => {
+  const f = fixture(), source = f.store.get(f.source.id);
+  const text = [{ id: 'preview-page', text: '预览已生成一页。' }];
+  Object.assign(source.turns[0], { backgroundOutput: text, backgroundActivity: { status: 'running' },
+    activity: { backgroundActivity: { status: 'running' } }, pendingBackgroundUpdate: { runId: source.turns[0].runId } });
+  await f.service().create({ conversationId: source.id });
+  const turn = f.persisted[0].turns[0];
+  assert.deepEqual(turn.backgroundOutput, text);
+  assert.equal(turn.backgroundActivity, undefined);
+  assert.equal(turn.activity.backgroundActivity, undefined);
+  assert.equal(turn.pendingBackgroundUpdate, undefined);
+  assert.equal(source.turns[0].backgroundActivity.status, 'running');
+});
 test('selected-turn branch defers a single native fork and excludes later Relay turns', async () => {
   const f = fixture(), result = await f.service().create({ conversationId: f.source.id, runId: f.source.turns[0].runId });
   const branch = f.persisted[0]; assert.equal(result.pendingNativeFork, true); assert.equal(branch.turns.length, 1);
@@ -125,9 +138,13 @@ test('older native session without provider lineage cannot borrow the current ro
 test('redo forks before the last human turn and passes its consumed UUID without altering source files or history', async () => {
   const f = fixture(), original = f.store.get(f.source.id);
   original.turns[1].user = 'corrected requirement'; original.turns[1].userMessageId = uuid(90); original.turns[1].files = [{ path: '/tmp/fixture.png' }];
+  original.turns[1].conversationReferences = [{ conversationId: 'source', title: '原说明', scope: 'selected',
+    turns: [{ index: 1, user: '问题', assistant: '答复' }] }];
   const before = JSON.stringify(original), result = await f.service().create({ conversationId: f.source.id, runId: original.turns[1].runId, redo: true });
   const branch = f.persisted[0]; assert.equal(branch.turns.length, 1); assert.equal(branch.pendingSdkFork.messageUuid, original.turns[0].sdkForkPoint);
   assert.equal(branch.pendingSdkFork.resumeDropsTurn, uuid(90)); assert.equal(result.prefill, 'corrected requirement'); assert.deepEqual(result.files, original.turns[1].files);
+  assert.deepEqual(result.conversationReferences, original.turns[1].conversationReferences);
+  result.conversationReferences[0].turns[0].user = 'modified branch draft';
   assert.equal(JSON.stringify(f.store.get(f.source.id)), before);
 });
 test('redo refuses the first turn and a turn whose preceding runtime context was reset', async () => {

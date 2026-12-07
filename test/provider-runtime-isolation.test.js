@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
+const { buildRuntimePolicy } = require('../src/main/sdk/sdk-runtime-policy');
 
 const sdkPath = path.join(__dirname, '../src/main/sdk/claude-sdk.js');
 const sdkSource = fs.readFileSync(sdkPath, 'utf8');
@@ -14,13 +15,17 @@ const clone = value => JSON.parse(JSON.stringify(value));
 // Run the actual adapter against an in-memory Query and isolated environment.
 // Real child routing, resource loading and reload are covered by the native SDK
 // regression; these tests never read a user config or launch a model process.
-function harness(inheritedEnv = {}) {
-  const calls = [];
+function harness(inheritedEnv = {}, effectiveSettings = {}, controls = {}) {
+  const calls = [], flagUpdates = [];
   const fixtureSdk = {
+    async resolveSettings() { return { effective: effectiveSettings, sources: [] }; },
     query({ prompt, options }) {
       calls.push(options);
       return {
         async initializationResult() { return {}; },
+        async setModel() {},
+        async applyFlagSettings(flags) { flagUpdates.push(clone(flags)); },
+        ...controls,
         close() {},
         async *[Symbol.asyncIterator]() {
           if (typeof prompt === 'string') {
@@ -46,7 +51,7 @@ function harness(inheritedEnv = {}) {
   const factory = new vm.Script(`(function(require,module,exports,__dirname){\n${source}\n})`, { filename: sdkPath }).runInContext(context);
   const loaded = { exports: {} };
   factory(createRequire(sdkPath), loaded, loaded.exports, path.dirname(sdkPath));
-  return { sdk: loaded.exports, calls, inherited };
+  return { sdk: loaded.exports, calls, inherited, flagUpdates };
 }
 
 const relayRoute = {
@@ -57,6 +62,105 @@ const relayRoute = {
   ANTHROPIC_DEFAULT_SONNET_MODEL: 'vendor/model',
   ANTHROPIC_DEFAULT_OPUS_MODEL: 'vendor/model',
 };
+
+const longContextModels = ['xiaomi/mimo-v2.6-pro[1m]', 'moonshot/kimi-k3.1-pro[1m]'];
+async function sessionSettings(h, model, runtimePolicy) {
+  const run = h.sdk.runOneShot({ model, runtimePolicy, cwd: '/fixture/project', prompt: 'fixture',
+    runtimeEnv: { ...relayRoute, ANTHROPIC_MODEL: model, ANTHROPIC_DEFAULT_HAIKU_MODEL: longContextModels[0] }, onEvent() {} });
+  assert.equal((await run.handle.whenClosed()).exitCode, 0);
+  return h.calls.at(-1).settings;
+}
+
+test('MiMo and Kimi 1m sessions use proactive compaction and preserve explicit Relay preferences', async () => {
+  const h = harness();
+  for (const [preferences, enabled, window] of [
+    [{}, undefined, 900000],
+    [{ autoCompact: 'enabled' }, true, 900000],
+    [{ autoCompact: 'disabled' }, false, undefined],
+    [{ autoCompactWindow: 450000 }, undefined, 450000],
+  ]) {
+    const runtimePolicy = buildRuntimePolicy({ settings: { sdkRuntimePreferences: preferences } });
+    const originalSettings = clone(runtimePolicy.settings);
+    for (const model of longContextModels) {
+      const settings = await sessionSettings(h, model, runtimePolicy);
+      assert.equal(settings.autoCompactEnabled, enabled, model);
+      assert.equal(settings.autoCompactWindow, window, model);
+    }
+    assert.deepEqual(runtimePolicy.settings, originalSettings);
+  }
+});
+
+test('the selected model alone opts in to the 1m compaction default', async () => {
+  const h = harness();
+  for (const model of ['xiaomi/mimo-v2.6-pro', 'moonshot/kimi-k3.1-pro', 'claude-sonnet-4-6[1m]',
+    'gateway/not-kimi-k3.1-pro[1m]', 'mimo-v2.6-pro/other-model[1m]']) {
+    const settings = await sessionSettings(h, model);
+    assert.equal(Object.hasOwn(settings, 'autoCompactWindow'), false, model);
+  }
+});
+
+test('SDK settings sources and an explicit environment window retain their compaction policy', async () => {
+  const model = longContextModels[0];
+  for (const effective of [
+    { autoCompactEnabled: false },
+    { autoCompactWindow: 600000 },
+    { modelSettings: { 'xiaomi/mimo-v2.6-pro': { autoCompactWindow: 500000 } } },
+  ]) {
+    const settings = await sessionSettings(harness({}, effective), model);
+    assert.equal(Object.hasOwn(settings, 'autoCompactWindow'), false);
+  }
+  const settings = await sessionSettings(harness({ CLAUDE_CODE_AUTO_COMPACT_WINDOW: '650000' }), model);
+  assert.equal(Object.hasOwn(settings, 'autoCompactWindow'), false);
+});
+
+test('live model changes apply and clear the route default within the same Query', async t => {
+  const h = harness();
+  const session = h.sdk.createLiveSession({ cwd: '/fixture/project', model: 'ordinary-model', runtimeEnv: relayRoute,
+    onMessage() {}, onExit() {} });
+  t.after(() => session.kill());
+  await session.whenReady();
+  assert.equal(h.calls[0].settings.autoCompactWindow, undefined);
+  await session.setModel(longContextModels[0]);
+  assert.equal(h.flagUpdates.at(-1).autoCompactWindow, 900000);
+  await session.setModel('ordinary-model');
+  assert.equal(h.flagUpdates.at(-1).autoCompactWindow, null);
+  await session.setModel(longContextModels[1]);
+  assert.equal(h.flagUpdates.at(-1).autoCompactWindow, 900000);
+  assert.equal(h.calls.length, 1);
+});
+
+test('turning automatic compaction off and on updates the current 1m session', async t => {
+  const h = harness();
+  const session = h.sdk.createLiveSession({ model: longContextModels[1], cwd: '/fixture/project',
+    runtimeEnv: relayRoute, onMessage() {}, onExit() {} });
+  t.after(() => session.kill());
+  await session.whenReady();
+  assert.equal(h.calls[0].settings.autoCompactWindow, 900000);
+  await session.applyFlagSettings({ autoCompactEnabled: false });
+  await session.applyFlagSettings({ autoCompactEnabled: true });
+  assert.deepEqual(h.flagUpdates, [
+    { autoCompactEnabled: false, autoCompactWindow: null },
+    { autoCompactEnabled: true, autoCompactWindow: 900000 },
+  ]);
+  assert.equal(h.calls.length, 1);
+});
+
+test('a rejected live model switch restores the active model’s compaction policy and can be retried', async t => {
+  let failSwitch = true;
+  const h = harness({}, {}, { async setModel() {
+    if (failSwitch) throw new Error('model switch rejected');
+  } });
+  const session = h.sdk.createLiveSession({ model: longContextModels[0], cwd: '/fixture/project',
+    runtimeEnv: relayRoute, onMessage() {}, onExit() {} });
+  t.after(() => session.kill());
+  await session.whenReady();
+  await assert.rejects(session.setModel('ordinary-model'), /model switch rejected/);
+  assert.deepEqual(h.flagUpdates, [{ autoCompactWindow: null }, { autoCompactWindow: 900000 }]);
+  failSwitch = false;
+  await session.setModel('ordinary-model');
+  assert.deepEqual(h.flagUpdates.at(-1), { autoCompactWindow: null });
+  assert.equal(h.calls.length, 1);
+});
 
 test('host ownership cannot be disabled by inherited or caller environment settings', () => {
   const h = harness({ CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '0', ANTHROPIC_AUTH_TOKEN: 'fixture-other-token' });
@@ -246,9 +350,11 @@ test('model settings preserve all route IDs, namespaces and context suffixes wit
     ANTHROPIC_API_KEY: 'fixture-secret', ANTHROPIC_AUTH_TOKEN: 'fixture-bearer',
     ANTHROPIC_BASE_URL: 'https://fixture.example', ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES: 'fixture-metadata',
   };
-  const settings = clone(h.sdk.buildRelayModelSettings(' primary/model ', route));
-  assert.deepEqual(settings.availableModels, ['primary/model', 'vendor/model[1m]', 'claude-opus-4-6[1m]', 'fast/model', 'special/model', 'small/model']);
+  const selectable = ['vendor/model[1m]', 'other/chat-model[1m]'];
+  const settings = clone(h.sdk.buildRelayModelSettings(' primary/model ', route, selectable));
+  assert.deepEqual(settings.availableModels, ['primary/model', 'vendor/model[1m]', 'claude-opus-4-6[1m]', 'fast/model', 'special/model', 'small/model', 'other/chat-model[1m]']);
   for (const id of settings.availableModels) assert.equal(settings.modelOverrides[id], id);
+  assert.equal(settings.modelOverrides['other/chat-model'], 'other/chat-model');
   assert.equal(settings.modelOverrides['vendor/model'], 'vendor/model');
   assert.equal(settings.modelOverrides['claude-opus-4-6'], 'claude-opus-4-6');
   assert.equal(settings.enforceAvailableModels, false);

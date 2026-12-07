@@ -64,6 +64,20 @@ test('protected prompt keeps slash-like text as a user requirement and includes 
   assert.match(supplementPrompt(input({ prompt: '', files: [{ path: '/fixture/a' }] })), /请查看补充附件/);
 });
 
+test('supplement receipts freeze their quotation and only dispatch visible text with the follow-up', () => {
+  const source = { conversationId: 'local-id', title: '参考资料', scope: 'selected',
+    turns: [{ index: 2, user: '旧提问', assistant: '原答复', thinking: '内部状态' }] };
+  const h = harness();
+  const value = input({ conversationReferences: [source] });
+  source.turns[0].assistant = '后来的答复';
+  assert.equal(h.submit(value).ok, true);
+  assert.equal(h.saved[0].conversationReferences[0].turns[0].assistant, '原答复');
+  assert.match(h.pushes[0].prompt, /原答复/);
+  assert.doesNotMatch(h.pushes[0].prompt, /local-id|内部状态|后来的答复/);
+  assert.equal(h.submit(input({ conversationReferences: [source] })).code, 'INPUT_CONFLICT');
+  assert.equal(h.submit(value).duplicate, true);
+});
+
 test('a live supplement remains on the same run/query and uses next without interrupting the current reply', () => {
   const h = harness();
   h.router.accept({ type: 'stream_event', user_message_uuid: JOB, event: { type: 'message_start' } });

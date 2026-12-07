@@ -331,6 +331,8 @@
     const answer = element('div', 'mini-answer');
     const error = element('div', 'mini-turn-error');
     const status = element('div', 'mini-turn-status');
+    const memory = element('div');
+    memory.hidden = true;
     const actions = element('div', 'mini-answer-actions');
     const copy = element('button', 'mini-icon-button mini-copy');
     copy.type = 'button'; copy.title = '复制回复'; copy.setAttribute('aria-label', '复制回复');
@@ -338,7 +340,7 @@
     const timestamp = element('time', 'mini-message-time');
     timestamp.hidden = true;
     actions.append(copy, timestamp);
-    const view = { root, user, supplements, process, label, time, processContent, answer, error, status, actions, copy, timestamp, finalText: '', processSignature: '', supplementSignature: '' };
+    const view = { root, user, supplements, process, label, time, processContent, answer, error, status, memory, actions, copy, timestamp, finalText: '', processSignature: '', supplementSignature: '' };
     copy.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(view.finalText);
@@ -347,7 +349,7 @@
         setTimeout(() => { copy.title = '复制回复'; copy.setAttribute('aria-label', '复制回复'); }, 1400);
       } catch (_) { setError('暂时无法复制，请选中回复后复制。'); }
     });
-    root.append(user, process, supplements, answer, error, status, actions);
+    root.append(user, process, supplements, answer, error, status, memory, actions);
     return view;
   }
   function activityLabelFor(turn) {
@@ -361,6 +363,15 @@
   function renderTurn(view, turn, running) {
     view.user.textContent = String(turn.user || '');
     view.user.hidden = !view.user.textContent;
+    const memorySignature = turn.memoryInstruction ? JSON.stringify(turn.memoryInstruction) : '';
+    if (view.memorySignature !== memorySignature) {
+      view.memorySignature = memorySignature;
+      const receipt = window.RelayMemoryReceipts?.render(turn.memoryInstruction, {
+        conversationId: state.conversation?.id, runId: turn.runId, turnTs: turn.ts,
+      });
+      view.memory.hidden = !receipt;
+      view.memory.replaceChildren(...(receipt ? [receipt] : []));
+    }
     const inputs = Array.isArray(turn.supplements) ? turn.supplements : [];
     const timelineMode = !!window.RelaySupplementTimeline && inputs.some(input => window.RelaySupplementTimeline.normalize(input.presentation));
     const supplementSignature = JSON.stringify(inputs);
@@ -383,11 +394,15 @@
       const text = typeof turn.preview === 'string' ? turn.preview : String(turn.preview.text || '');
       if (text) processItems.push({ id: 'legacy-preview', type: 'narration', title: '执行过程', result: text, status: 'running' });
     }
-    if (Array.isArray(turn.activities)) processItems = processItems.concat(turn.activities);
-    const finalText = !running && (!output || output.status === 'complete') ? String(turn.assistant || output?.final || '') : '';
-    const visible = finalText;
-    if (!timelineMode) markdown(view.answer, visible);
-    view.answer.hidden = timelineMode || !visible;
+    if (Array.isArray(turn.activities)) processItems = processItems.concat(output
+      ? turn.activities.filter(item => !item.outputOwned) : turn.activities);
+    let finalText = '';
+    if (!running) {
+      if (output?.status === 'interrupted') finalText = window.RelayAssistantOutput.displayText(output);
+      else if (!output || output.status === 'complete') finalText = String(turn.assistant || output?.final || '');
+    }
+    if (!timelineMode) markdown(view.answer, finalText);
+    view.answer.hidden = timelineMode || !finalText;
     view.answer.classList.toggle('is-streaming', running && !finalText);
     view.finalText = finalText;
     view.actions.hidden = running || !finalText;
@@ -398,7 +413,8 @@
     view.timestamp.title = window.RelayMessageTime.full(turn.assistantTs);
     view.error.textContent = [turn.error, turn.saveError].filter(Boolean).map(String).join('\n');
     view.error.hidden = !view.error.textContent;
-    view.status.textContent = view.priorTask ? '' : turn.status === 'paused' || turn.status === 'canceled' ? '已暂停' : turn.status === 'queued' ? '已补充，等待继续处理' : String(turn.outputNotice || '');
+    const turnStatus = view.priorTask ? '' : turn.status === 'paused' || turn.status === 'canceled' ? '已暂停' : turn.status === 'queued' ? '已补充，等待继续处理' : String(turn.outputNotice || '');
+    view.status.textContent = [turnStatus, window.RelayConversationErrors.sessionWritesLost(turn)].filter(Boolean).join('\n');
     view.status.hidden = !view.status.textContent;
     view.process.hidden = !view.isTaskHead && (timelineMode || !processItems.length);
     if (!view.process.dataset.userToggled) view.process.open = view.taskRunning;

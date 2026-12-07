@@ -28,7 +28,7 @@ function bindEventForwarder(ledger, runId) {
   const forwarded = [], journaled = [], observed = [], continuity = [];
   const clone = value => JSON.parse(JSON.stringify(value));
   const variables = {
-    taskLedger: ledger, runId, RUN_STATES, TaskClock,
+    taskLedger: ledger, runId, RUN_STATES, TaskClock, memoryInstruction: null, memoryRequestContexts: new Map(),
     taskClock: new TaskClock({ startedAt: 1000, now: () => 2000 }),
     turnDeliveryService: null, taskContinuityHost: { observe: (_id, evt) => continuity.push(clone(evt)) },
     getConversationWorkspaces: () => ({ markContextCarried() {} }), resolvedWorkspace: { conversationId: 'synthetic' },

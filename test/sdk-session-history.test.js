@@ -45,6 +45,21 @@ test('late result after deletion or session reset is discarded', async () => {
   current.sessionId = '44444444-4444-4444-8444-444444444444'; release();
   assert.equal((await pending).code, 'SESSION_HISTORY_STALE');
 });
+test('a detail read survives sibling changes and drops records if its own agent loses ownership', async () => {
+  let current, finish;
+  const service = createSessionHistoryService({ resolveScope: async () => current,
+    execute: () => new Promise(resolve => { finish = resolve; }) });
+  for (const retain of [true, false]) {
+    current = { ...scope, agentIds: ['agent_one'] };
+    const response = service.getSubagentMessages({ ...input, agentId: 'agent_one' });
+    await new Promise(resolve => setImmediate(resolve));
+    current.agentIds = retain ? ['agent_one', 'sibling'] : ['sibling'];
+    finish([{ uuid: 'record' }]);
+    const result = await response;
+    if (retain) assert.deepEqual(result.items, [{ uuid: 'record' }]);
+    else assert.equal(result.code, 'SESSION_HISTORY_STALE');
+  }
+});
 test('pagination is bounded and no lineage means no reads', async () => {
   let argumentsSeen, reads = 0;
   const service = createSessionHistoryService({ resolveScope: async () => scope,

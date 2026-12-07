@@ -183,11 +183,12 @@ function contractFingerprints(policy, nativeAgent, instructions) {
     },
   };
 }
-function migrateLegacyRuntimeContract(record, contract) {
+// Only the session metadata is needed to decide whether its history needs migration.
+function matchesLegacyRuntimeContract(record, contract) {
   const previous = record?.sdkRuntimeFingerprint;
   if (!record?.sessionId || !previous || previous === contract?.fingerprint
       || record.sdkRuntimeFingerprintVersion === RUNTIME_FINGERPRINT_VERSION
-      || typeof contract?.legacyFingerprint !== 'function') return null;
+      || typeof contract?.legacyFingerprint !== 'function') return false;
   const key = previous + ':' + contract.fingerprint;
   let matches = legacyComparisons.get(key);
   if (matches === undefined) {
@@ -195,7 +196,11 @@ function migrateLegacyRuntimeContract(record, contract) {
     legacyComparisons.set(key, matches);
     if (legacyComparisons.size > 256) legacyComparisons.delete(legacyComparisons.keys().next().value);
   }
-  if (!matches) return null;
+  return matches;
+}
+function migrateLegacyRuntimeContract(record, contract) {
+  if (!matchesLegacyRuntimeContract(record, contract)) return null;
+  const previous = record.sdkRuntimeFingerprint;
   const migrated = JSON.parse(JSON.stringify(record));
   migrated.sdkRuntimeFingerprint = contract.fingerprint;
   migrated.sdkRuntimeFingerprintVersion = RUNTIME_FINGERPRINT_VERSION;
@@ -211,4 +216,4 @@ function requiresFreshContract(saved, fingerprint) {
   return !!saved?.sessionId && saved.sdkRuntimeFingerprint !== fingerprint;
 }
 module.exports = { instructionFingerprint, runtimeContractFingerprint, requiresFreshContract,
-  contractFingerprints, migrateLegacyRuntimeContract, RUNTIME_FINGERPRINT_VERSION };
+  contractFingerprints, matchesLegacyRuntimeContract, migrateLegacyRuntimeContract, RUNTIME_FINGERPRINT_VERSION };

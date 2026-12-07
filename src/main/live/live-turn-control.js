@@ -111,6 +111,27 @@ class LiveTurnControls {
         return { aborted: true, settled: true, preservedSession: true, preparingMcp: true };
       }
       session.turnRouter.interrupt();
+      if (session.turnRouter.ownedCommands?.size) {
+        // A Unix background shell may outlive its CLI. Stop the native tasks
+        // while their control channel exists, then close the Query to discard
+        // any queued continuation. A second click may retry an unconfirmed stop.
+        session.stoppingCommandTurn = jobId;
+        return this._requestClose(operation, release, async () => {
+          if (superseded()) throw new Error('原执行已被替换，不能停止新的任务');
+          if (!session.dead) {
+            const commands = session.turnRouter.ownedCommands;
+            const ids = commands.activeTaskIds();
+            void Promise.resolve().then(() => session.child.interrupt()).catch(() => {});
+            const stops = await Promise.allSettled(ids.map(id => session.child.stopTask(id)));
+            const active = new Set(commands.activeTaskIds());
+            if (stops.some((stop, index) => stop.status === 'rejected' && active.has(ids[index]))) {
+              throw new Error('后台任务尚未确认停止，请重试');
+            }
+          }
+          if (superseded()) throw new Error('原执行已被替换，不能停止新的任务');
+          return this.killSession(session, '用户停止后台任务');
+        });
+      }
       try {
         const receipt = await this.withTimeout(session.child.interrupt(), '中止当前轮', 3000);
         if (superseded()) return finished();

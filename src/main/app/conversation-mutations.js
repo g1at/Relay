@@ -3,7 +3,7 @@
 const clone = value => JSON.parse(JSON.stringify(value));
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const tailKey = record => JSON.stringify((record?.turns || []).map(turn => [turn?.runId || null, turn?.ts || null]));
-const outcomeKeys = ['assistant', 'output', 'error', 'status', 'taskRun', 'inputKind', 'outputNotice', 'assistantTs', 'thinking', 'activity', 'chat', 'supplements'];
+const outcomeKeys = ['assistant', 'output', 'error', 'status', 'taskRun', 'inputKind', 'outputNotice', 'assistantTs', 'thinking', 'activity', 'chat', 'supplements', 'memoryInstruction'];
 const sessionKeys = ['sessionId', 'sessionProviderId', 'sessionProviderRevision', 'sessionRouteTier', 'sessionAgentEnvironment'];
 const recoverySessionContextKeys = [...sessionKeys, 'sessionModel', 'projectId', 'workingDir', 'carryContextOnNextTurn', 'model'];
 
@@ -26,14 +26,17 @@ function createRuntimeMetadataWriter({ load, persist }) {
   function finish(token, result, { tier, effort, agentEnvironment = 'native' }) {
     if (!result?.ok || !current(token)) return result?.ok ? { ...result, stale: true } : result;
     const record = load(token.id);
+    const nativeRoute = record.sdkSessionContext?.sessionId === record.sessionId ? record.sdkSessionContext?.routing : null;
+    const previousRevision = record.sessionProviderRevision ?? nativeRoute?.providerRevision ?? 0;
     const changedProvider = !!(record.sessionProviderId && result.providerId
       && (record.sessionProviderId !== result.providerId
-        || Number(record.sessionProviderRevision || 0) !== Number(result.providerRevision || 0)));
+        || Number(previousRevision) !== Number(result.providerRevision || 0)));
     const reset = result.restartRequired || changedProvider;
     const patch = { model: tier, effort: reset ? null : (Object.hasOwn(result, 'effort') ? result.effort || null : effort || null) };
     if (reset) Object.assign(patch, { sessionId: null, sessionModel: null, carryContextOnNextTurn: 'provider',
       sessionProviderId: null, sessionProviderRevision: null, sessionRouteTier: null, sessionAgentEnvironment: null });
-    else if (result.applied) Object.assign(patch, { sessionModel: tier,
+    else if (result.applied || result.resumeOnNextTurn) Object.assign(patch, { sessionModel: tier,
+      ...(result.resumeOnNextTurn && result.resumeSessionId ? { sessionId: result.resumeSessionId } : {}),
       sessionProviderId: result.providerId || record.sessionProviderId || null,
       sessionProviderRevision: result.providerRevision ?? record.sessionProviderRevision ?? 0,
       sessionRouteTier: result.routeTier || tier, sessionAgentEnvironment: result.agentEnvironment || agentEnvironment });
@@ -53,7 +56,7 @@ function createRuntimeMetadataWriter({ load, persist }) {
     pending.then(cleanup, cleanup);
     return pending;
   }
-  return { begin, current, finish, run };
+  return { begin, current, finish, run, pending: id => controls.has(id) };
 }
 
 // A final answer is a mutation of one identified turn, never a renderer snapshot
@@ -80,7 +83,11 @@ function completeConversationTurn({ load, persist }, id, runId, turnTs, payload 
     record.sessionId = null;
   } else {
     if (!payload.turn || typeof payload.turn !== 'object') throw fail('TURN_OUTCOME_REQUIRED', '没有可保存的回复。');
-    for (const key of outcomeKeys) if (Object.hasOwn(payload.turn, key) && payload.turn[key] !== undefined) turn[key] = clone(payload.turn[key]);
+    for (const key of outcomeKeys) {
+      if (!Object.hasOwn(payload.turn, key) || payload.turn[key] === undefined) continue;
+      if (key === 'memoryInstruction' && turn[key]) continue;
+      turn[key] = clone(payload.turn[key]);
+    }
     // A recovered old result must not restore an old session over a newer turn.
     if (index === record.turns.length - 1) {
       // Switching project/provider can invalidate a session without changing any
@@ -103,4 +110,4 @@ function completeConversationTurn({ load, persist }, id, runId, turnTs, payload 
   return { ok: true, id: record.id, updatedAt: record.updatedAt, conversation: record };
 }
 
-module.exports = { createRuntimeMetadataWriter, completeConversationTurn };
+module.exports = { createRuntimeMetadataWriter, completeConversationTurn, outcomeKeys };

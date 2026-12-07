@@ -149,7 +149,7 @@ function recoverConversationTurn({ conversation, run, recoveryTurn, rawMessage, 
   }
   try {
     const turn = { user: source.user, assistant: '', files: structuredClone(source.files || []), ts, runId: run.runId };
-    for (const key of ['skill', 'inputKind', 'executionMode']) if (own(source, key)) turn[key] = structuredClone(source[key]);
+    for (const key of ['skill', 'inputKind', 'executionMode', 'conversationReferences']) if (own(source, key)) turn[key] = structuredClone(source[key]);
     if (taskRun !== undefined) turn.taskRun = structuredClone(taskRun);
     const recovered = turns.slice(); recovered.splice(index, 0, turn);
     return { ok: true, conversation: { ...conversation, turns: recovered }, recovered: true, turnIndex: index };

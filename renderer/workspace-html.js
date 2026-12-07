@@ -53,6 +53,19 @@
     if (!current()) return;
     const policy = doc.createElement('meta'); policy.httpEquiv = 'Content-Security-Policy'; policy.content = POLICY;
     const style = doc.createElement('style'); style.textContent = SCROLLBARS; doc.head.prepend(policy); doc.head.append(style);
+    if (options.scrollPosition) {
+      // The iframe has an opaque origin. Exchange only its own viewport
+      // coordinates; never grant access to the parent or the workspace.
+      const position = options.scrollPosition;
+      const left = Number.isFinite(position.left) ? position.left : 0;
+      const top = Number.isFinite(position.top) ? position.top : 0;
+      const tracker = doc.createElement('script');
+      tracker.textContent = `addEventListener('load', () => {
+        if (${left} || ${top}) scrollTo({ left: ${left}, top: ${top}, behavior: 'instant' });
+        addEventListener('scroll', () => parent.postMessage({ type: 'relay-html-scroll', left: scrollX, top: scrollY }, '*'), { passive: true });
+      }, { once: true });`;
+      doc.head.append(tracker);
+    }
     frame.addEventListener('load', () => { if (current()) body.removeAttribute('aria-busy'); }, { once: true });
     frame.srcdoc = '<!doctype html>' + doc.documentElement.outerHTML;
     options.onReady?.(omitted ? '交互预览 · 部分依赖未加载，可在本地浏览器查看完整页面' : '交互预览');

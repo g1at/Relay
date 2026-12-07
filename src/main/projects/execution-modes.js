@@ -4,6 +4,7 @@ const { randomUUID } = require('crypto');
 
 const PLAN_INSTRUCTIONS = '当前会话处于只读计划模式。只调查、澄清并在最终回复中给出计划；不要修改文件、执行命令、调用会产生副作用的工具或创建子代理。不要调用 ExitPlanMode 或写入计划文件。用户需要在 Relay 中明确切回普通模式后才能执行计划。';
 const PLAN_READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebSearch', 'WebFetch', 'ToolSearch', 'AskUserQuestion', 'TaskGet', 'TaskList', 'mcp__relay-memory__list', 'mcp__relay-memory__read',
+  'mcp__relay-references__list', 'mcp__relay-references__search', 'mcp__relay-references__read',
   'mcp__relay-browser__tabs', 'mcp__relay-browser__observe', 'mcp__relay-browser__verify', 'mcp__relay-browser__screenshot', 'mcp__relay-browser__wait', 'mcp__relay-browser__diagnostics', 'mcp__relay-browser__downloads', 'mcp__relay-browser__frames', 'mcp__relay-browser__locate', 'mcp__relay-browser__evidence']);
 const PLAN_DENIAL = '当前对话是只读计划模式，此操作不会执行。请先完成文字计划，由用户在 Relay 中明确切回普通模式。';
 
@@ -70,7 +71,7 @@ class LiveExecutionModes {
     this.contextEpoch = 0; this.contextResetUuids = new Set();
   }
 
-  prepare(value, { permissionMode = this.permissionMode, contextPrompt, contextFiles,
+  prepare(value, { permissionMode = this.permissionMode, contextPrompt, contextFiles, referenceManifest,
     goalCondition, goalExplicit = false, previousGoal, signal, timeoutMs = 10000, startupTimeoutMs = 60000 } = {}) {
     const mode = normalizeExecutionMode(value);
     const contextEpoch = this.contextEpoch;
@@ -91,7 +92,7 @@ class LiveExecutionModes {
       if (this.closed || signal && signal.aborted) throw modeError('MODE_PREPARE_CANCELED', '模式准备已取消');
       if (this.contextEpoch !== contextEpoch) throw modeError('MODE_CONTEXT_RESET', '运行上下文已重置，请重新发送本次要求');
     };
-    const localInput = (...args) => {
+    const localInput = (text, shouldQuery, files, kind) => {
       check();
       // initialize acknowledges the control channel before the native command
       // engine has finished loading MCP/transcript state. Its first queued
@@ -99,11 +100,11 @@ class LiveExecutionModes {
       // clock only starts when that exact command begins executing.
       if (!this.inputStarted) armTimer(Math.max(1, startupDeadline - Date.now()),
         'MODE_INPUT_START_TIMEOUT', '智能体运行环境准备超时，请重新发送');
-      return this.localInput(...args, () => {
+      return this.localInput(text, shouldQuery, files, kind, () => {
         if (!this.closed && this.contextEpoch === contextEpoch && !(signal && signal.aborted)) {
           armTimer(acknowledgeTimeout, 'MODE_PREPARE_TIMEOUT', '模式准备超时，请重新发送');
         }
-      });
+      }, shouldQuery ? referenceManifest : undefined);
     };
     const work = this.tail.then(async () => {
       check();
@@ -154,6 +155,7 @@ class LiveExecutionModes {
         await localInput(`以下是本次目标的任务上下文，稍后的 /goal 命令会明确目标完成条件。\n\n${contextPrompt}`, true, contextFiles, 'clear'); check();
       }
       return { ok: true, executionMode: { ...mode }, permissionMode: permission,
+        ...(mode.kind === 'goal' && contextPrompt && referenceManifest ? { referenceManifestSent: true } : {}),
         ...(mode.kind === 'goal' && nextCondition ? { prompt: `/goal ${nextCondition}`, files: [], goalCondition: nextCondition } : {}) };
     });
     const result = Promise.race([work, canceled]).catch(error => {
@@ -183,12 +185,13 @@ class LiveExecutionModes {
     return update;
   }
 
-  localInput(text, shouldQuery = false, files, kind = 'clear', onStarted) {
+  localInput(text, shouldQuery = false, files, kind = 'clear', onStarted, referenceManifest) {
     if (this.closed) return Promise.reject(modeError('MODE_PREPARE_CANCELED', '模式准备已取消'));
     return new Promise((resolve, reject) => {
       const id = randomUUID(); this.internalIds.add(id);
       this.pending = { id, started: false, result: null, shouldQuery, kind, resolve, reject, onStarted };
-      if (!this.enqueue(text, { uuid: id, ...(shouldQuery ? { shouldQuery: false } : {}), ...(files && files.length ? { files } : {}) })) {
+      if (!this.enqueue(text, { uuid: id, ...(shouldQuery ? { shouldQuery: false } : {}),
+        ...(files && files.length ? { files } : {}), ...(referenceManifest ? { referenceManifest } : {}) })) {
         this.pending = null; reject(modeError('MODE_INPUT_FAILED', '模式准备命令未能发送'));
       }
     });

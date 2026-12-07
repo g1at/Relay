@@ -23,12 +23,15 @@
   <link rel="stylesheet" href="keyboard-shortcuts.css" />
   <link rel="stylesheet" href="plugins-page.css" />
   <link rel="stylesheet" href="skill-maintenance.css" />
+  <link rel="stylesheet" href="skill-use-reminder.css" />
+  <link rel="stylesheet" href="memory-instruction-receipt.css" />
   <link rel="stylesheet" href="usage-page.css" />
   <link rel="stylesheet" href="general-preferences-page.css" />
   <link rel="stylesheet" href="sdk-runtime-controls.css" />
   <link rel="stylesheet" href="profile-page.css" />
   <link rel="stylesheet" href="memory-page.css" />
   <link rel="stylesheet" href="browser-settings-page.css" />
+  <link rel="stylesheet" href="storage-settings-page.css" />
   <link rel="stylesheet" href="browser-form-manager.css" />
   <link rel="stylesheet" href="agent-picker.css" />
   <link rel="stylesheet" href="vendor/xterm.css" />
@@ -46,6 +49,7 @@
   <link rel="stylesheet" href="code-blocks.css" />
   <link rel="stylesheet" href="workspace-source.css" />
   <link rel="stylesheet" href="projects-composer.css" />
+  <link rel="stylesheet" href="conversation-references.css" />
   <link rel="stylesheet" href="scrollbars.css" />
   <!-- markdown 渲染 + 代码高亮:本地打包(内网离线可用,不依赖 CDN) -->
   <script src="vendor/marked.umd.js"></script>
@@ -191,8 +195,22 @@
       <div class="input-area">
         <div class="composer-context-row"><button id="btnProjectContext" type="button" aria-haspopup="menu" aria-expanded="false"></button><button id="btnExecutionMode" type="button" hidden></button></div>
         <div id="interactionSurfaceMount" hidden></div>
+        <aside class="skill-use-reminder" id="skillUseReminder" aria-label="技能改进" hidden>
+          <div class="skill-use-message" role="status"><strong data-reminder-title></strong><span data-reminder-text></span></div>
+          <div class="skill-use-actions">
+            <button type="button" data-reminder-action="adopt">以后这样做</button>
+            <button type="button" data-reminder-action="skip">跳过</button>
+            <button type="button" data-reminder-action="evidence" aria-expanded="false" aria-controls="skillReminderEvidence">查看依据</button>
+            <button type="button" data-reminder-action="undo" hidden>撤销</button>
+            <button type="button" data-reminder-action="dismiss" hidden>关闭</button>
+          </div>
+          <div class="skill-use-evidence" id="skillReminderEvidence" data-reminder-evidence hidden>
+            <div data-reminder-sources></div><button type="button" data-reminder-action="diff">查看文件差异</button>
+          </div>
+        </aside>
         <div class="input-card" id="inputCard">
           <div class="attachments hidden" id="attachments"></div>
+          <div id="composerConversationRefs" class="ref-chips ref-draft" aria-label="本条消息引用的对话" hidden></div>
           <div class="composer-skill-chip hidden" id="composerSkillChip">
             <svg class="csc-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="m12 3 8 4.5-8 4.5-8-4.5z"></path>
@@ -209,7 +227,7 @@
           ></textarea>
           <div class="input-bottom">
             <div class="ib-left">
-              <button class="btn-attach" id="btnAttach" type="button" title="添加文件、项目、任务模式或技能" aria-label="添加" aria-haspopup="menu" aria-expanded="false">
+              <button class="btn-attach" id="btnAttach" type="button" title="添加文件、引用对话、项目、任务模式或技能" aria-label="添加" aria-haspopup="menu" aria-expanded="false">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <line x1="12" y1="5" x2="12" y2="19"/>
                   <line x1="5" y1="12" x2="19" y2="12"/>
@@ -463,6 +481,7 @@
         <div id="workspaceTerminalStatus" class="workspace-terminal-status">在当前项目或工作区中手工调试</div>
       </section>
       <section id="workspaceReview" class="workspace-content" data-workspace-content="review" role="tabpanel" aria-label="审查" hidden><div id="workspaceReviewMount"></div></section>
+      <section id="workspaceSubagent" class="workspace-content" data-workspace-content="subagent" role="tabpanel" aria-label="子 Agent 工作记录" hidden></section>
       <div id="workspaceNoTabs" class="workspace-empty workspace-launcher"><div id="workspaceLauncherActions" class="workspace-launcher-actions" role="group" aria-label="打开侧栏工具"></div></div>
       <div id="workspaceAddMenu" class="workspace-menu" role="menu" aria-label="添加标签页" hidden></div>
       <div id="workspaceBrowserMenu" class="workspace-menu" role="menu" aria-label="浏览器操作" hidden></div>
@@ -484,8 +503,10 @@
   <script src="conversation-errors.js"></script>
   <script src="supplement-timeline.js"></script>
   <script src="history-search-text.js"></script>
+  <script src="history-reading.js"></script>
   <script src="browser-activity.js"></script>
   <script src="browser-feedback.js"></script>
+  <script src="subagent-identity.js"></script>
   <script src="activity-stream.js"></script>
   <script src="model-display.js"></script>
   <script src="sidebar-update.js"></script>
@@ -499,11 +520,14 @@
   <script src="keyboard-shortcuts-page.js"></script>
   <script src="agent-picker.js"></script>
   <script src="projects-composer.js"></script>
+  <script src="reference-content.js"></script>
+  <script src="conversation-references.js"></script>
   <script src="usage-page.js"></script>
   <script src="sdk-runtime-controls.js"></script>
   <script src="sdk-plugin-manager.js"></script>
 <script src="general-preferences-page.js"></script>
   <script src="browser-settings-page.js"></script>
+  <script src="storage-settings-page.js"></script>
   <script src="browser-internal-pages.js"></script>
   <script src="browser-connection.js"></script>
   <script src="browser-form-manager.js"></script>
@@ -511,9 +535,9 @@
   <script src="mcp-permission-controls.js"></script>
   <script src="stream-markdown.js"></script>
   <script src="workspace-file-types.js"></script>
+  <script src="delivery-link-rows.js"></script>
   <script src="local-file-links.js"></script>
   <script src="turn-deliverables.js"></script>
-  <script src="turn-delivery-references.js"></script>
   <script src="local-markdown-images.js"></script>
   <script src="code-blocks.js"></script>
   <script src="personalization-guidance.js"></script>
@@ -522,6 +546,9 @@
   <script src="media-parameters.js"></script>
   <script src="media-template-matching.js"></script>
   <script src="media-ui.js"></script>
+  <script src="history-writes.js"></script>
+  <script src="skill-use-reminder.js"></script>
+  <script src="memory-instruction-receipt.js"></script>
   <script src="app.js"></script>
   <script src="read-only-markdown.js"></script>
   <script src="subagent-history.js"></script>

@@ -10,11 +10,12 @@
   function normalizeSnapshot(value) {
     if (!value || value.version !== 1 || !text(value.conversationId, 256)
         || !text(value.runId, 256) || !text(value.turnTs, 128) || !Array.isArray(value.items)) return null;
-    const ids = new Set(), items = [];
+    const ids = new Set(), paths = new Set(), items = [];
     for (const item of value.items) {
       const id = text(item?.id, 256), path = text(item?.path, 16384);
       if (!id || ids.has(id) || !path || !/^(?:[a-z]:[\\/]|\/(?!\/)|\\\\)/i.test(path)) continue;
-      ids.add(id);
+      if (paths.has(path)) continue;
+      ids.add(id); paths.add(path);
       items.push({ id, path, name: text(item.name, 512) || path.replace(/\\/g, '/').split('/').pop() || '文件',
         ...(Number.isFinite(item.size) && item.size >= 0 ? { size: item.size } : {}),
         ...(Number.isFinite(item.mtimeMs) && item.mtimeMs >= 0 ? { mtimeMs: item.mtimeMs } : {}),
@@ -23,6 +24,13 @@
     return { version: 1, conversationId: value.conversationId, runId: value.runId, turnTs: value.turnTs,
       status: text(value.status, 64), items, complete: value.complete === true,
       warnings: Array.isArray(value.warnings) ? value.warnings.slice(0, 32).map(item => typeof item === 'string' ? item : item?.message).filter(item => text(item, 2048)) : [] };
+  }
+  function stampOwner(element, conversationId, turn, turnIndex) {
+    if (!element?.dataset) return;
+    if (Number.isSafeInteger(turnIndex) && turnIndex >= 0) element.dataset.turn = String(turnIndex);
+    for (const [key, value] of Object.entries({ conversationId, runId: turn?.runId, turnTs: turn?.ts })) {
+      if (text(value, 16384)) element.dataset[key] = value; else delete element.dataset[key];
+    }
   }
   function matchesTurn(turn, snapshot) {
     return !!turn && turn.runId === snapshot.runId && turn.ts === snapshot.turnTs;
@@ -52,17 +60,32 @@
     const status = run.outputState?.status || run.turn?.output?.status || run.turn?.status;
     return terminalTurns.has(status);
   }
+  function distinguishLocations(items) {
+    const groups = new Map(), labels = new Map();
+    for (const item of items) {
+      const parts = item.path.split(/[\\/]/);
+      const name = parts.pop().toLowerCase();
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push({ id: item.id, parts });
+    }
+    for (const files of groups.values()) {
+      if (files.length < 2) continue;
+      let shared = 0;
+      while (files.every(({ parts }) => shared < parts.length - 1 && parts[shared] === files[0].parts[shared])) shared++;
+      for (const { id, parts } of files) labels.set(id, parts.slice(shared).join('/') || '/');
+    }
+    return labels;
+  }
   function createController({ container, getConversation = () => null, getRun = () => null,
-    isVisible = () => true, bridge = null, onPresentationChanged = () => {} } = {}) {
-    const views = new Map(), pending = new Map(), observed = new Map();
+    isVisible = () => true, bridge = null, onAnswerFiles = () => {}, onUserExpand = () => {} } = {}) {
+    const views = new Map(), pending = new Map();
     const document = container?.ownerDocument;
     let destroyed = false;
-    function presentationChanged(identity) {
-      try { onPresentationChanged({ conversationId: identity.conversationId, runId: identity.runId, turnTs: identity.turnTs }); } catch (_) {}
-    }
+    let listSequence = 0;
     function removeView(key, view) {
-      if (!view) return;
-      view.element.remove(); views.delete(key); presentationChanged(view.snapshot);
+      if (view.body) onAnswerFiles(view.body, null);
+      view.element.remove();
+      views.delete(key);
     }
     function nextTurnAnchor(turnIndex) {
       return Array.from(container?.children || []).find(node => node.classList.contains('conversation-turn-anchor')
@@ -77,72 +100,133 @@
       const answers = Array.from(container.querySelectorAll(selector)).filter(node => node.parentNode === container);
       return answers.at(-1)?.querySelector(':scope > .bubble > .body') || null;
     }
+    function updateFiles(view) {
+      const items = view.snapshot.items;
+      // With four files the last row costs the same space as a disclosure.
+      const grouped = items.length > 4;
+      const firstCount = grouped ? 3 : items.length;
+      const count = grouped && !view.expanded ? firstCount : items.length;
+      const focusedId = document.activeElement?.closest('[data-deliverable-id]')?.dataset.deliverableId;
+      const hadFileFocus = !!focusedId && view.element.contains(document.activeElement);
+      const restoreToggleFocus = !grouped && document.activeElement === view.toggle;
+      view.header.hidden = items.length === 1;
+      const total = String(items.length);
+      if (view.total.textContent !== total) view.total.textContent = total;
+      view.toggle.hidden = !grouped;
+      if (grouped) {
+        const label = view.expanded ? '收起' : '展开其余 ' + (items.length - firstCount) + ' 个';
+        if (view.toggle.textContent !== label) view.toggle.textContent = label;
+        view.toggle.setAttribute('aria-label', label + '，共 ' + total + ' 个交付文件');
+        view.toggle.setAttribute('aria-expanded', String(view.expanded));
+      }
+      view.extra.hidden = !grouped || !view.expanded;
+      const wanted = new Set(items.slice(0, count).map(item => item.id));
+      const locations = distinguishLocations(items);
+      for (const [id, entry] of view.entries) {
+        if (!wanted.has(id)) { entry.node.remove(); view.entries.delete(id); }
+      }
+      let next = null;
+      for (let i = count - 1; i >= 0; i--) {
+        const item = items[i];
+        let entry = view.entries.get(item.id);
+        if (!entry) {
+          const node = document.createElement('p');
+          node.dataset.deliverableId = item.id;
+          node.setAttribute('role', 'listitem');
+          entry = { node }; view.entries.set(item.id, entry);
+        }
+        const location = locations.get(item.id);
+        if (entry.path !== item.path || entry.name !== item.name || entry.location !== location) {
+          const link = document.createElement('a');
+          // Preserve literal filename #/? instead of interpreting them as URL suffixes.
+          link.setAttribute('href', encodeURI(item.path).replace(/#/g, '%23').replace(/\?/g, '%3F'));
+          link.textContent = item.name;
+          if (location) link.dataset.deliverableLocation = location;
+          entry.node.replaceChildren(link);
+          entry.path = item.path; entry.name = item.name; entry.location = location;
+        }
+        const list = i < firstCount ? view.list : view.extra;
+        if (i === firstCount - 1) next = null;
+        if (entry.node.parentNode !== list || entry.node.nextSibling !== next) list.insertBefore(entry.node, next);
+        next = entry.node;
+      }
+      if (restoreToggleFocus) view.list.lastElementChild?.firstElementChild?.focus({ preventScroll: true });
+      else if (hadFileFocus && !view.element.contains(document.activeElement)) {
+        const target = view.entries.get(focusedId)?.node.firstElementChild || (grouped ? view.toggle : view.list.querySelector('a'));
+        target?.focus({ preventScroll: true });
+      }
+    }
+
+    function createView() {
+      const element = document.createElement('section');
+      const header = document.createElement('div'); header.className = 'turn-deliverables-header';
+      const title = document.createElement('span'); title.textContent = '交付文件';
+      const total = document.createElement('span'); total.className = 'turn-deliverables-count';
+      total.setAttribute('aria-hidden', 'true');
+      const toggle = document.createElement('button');
+      toggle.type = 'button'; toggle.className = 'turn-deliverables-toggle';
+      header.append(title, total, toggle);
+      const files = document.createElement('div'); files.setAttribute('role', 'list');
+      const list = document.createElement('div'); list.className = 'turn-deliverables-list';
+      const extra = document.createElement('div'); extra.className = 'turn-deliverables-list';
+      extra.id = 'turn-deliverables-extra-' + ++listSequence;
+      toggle.setAttribute('aria-controls', extra.id);
+      files.append(list, extra);
+      const note = document.createElement('div'); note.className = 'turn-deliverables-note';
+      note.textContent = '部分文件未能登记，已保留可确认的成果。'; note.hidden = true;
+      element.append(header, files, note);
+      const view = { element, header, total, toggle, list, extra, note, entries: new Map(), before: null, expanded: false };
+      view.focusFile = id => {
+        const target = view.entries.get(id)?.node.firstElementChild || (!toggle.hidden && toggle);
+        if (target && container.contains(target)) target.focus({ preventScroll: true });
+      };
+      toggle.addEventListener('click', event => {
+        if (!view.expanded) onUserExpand();
+        view.expanded = !view.expanded;
+        updateFiles(view);
+        if (view.expanded && event.detail === 0) {
+          const firstNewFile = extra.querySelector('a');
+          firstNewFile?.focus({ preventScroll: true });
+          // File decoration runs in a mutation observer and sets the final row height.
+          queueMicrotask(() => {
+            if (firstNewFile && document.activeElement === firstNewFile) firstNewFile.scrollIntoView({ block: 'nearest' });
+          });
+        }
+      });
+      return view;
+    }
+
     function render(turn, { conversationId, turnIndex, before = null } = {}) {
-      if (destroyed || !document || !container || !isVisible() || getConversation()?.id !== conversationId) return null;
+      const conversation = getConversation();
+      if (destroyed || !document || !container || !isVisible() || conversation?.id !== conversationId) return null;
       const key = keyOf(conversationId, turn?.runId, turn?.ts), snapshot = normalizeSnapshot(turn?.deliverables);
       let view = views.get(key);
-      const owned = !!snapshot && snapshot.conversationId === conversationId && matchesTurn(turn, snapshot);
-      const ownership = owned ? JSON.stringify([snapshot.status, snapshot.items, snapshot.warnings]) : null;
-      const ownerChanged = observed.get(key) !== ownership;
-      if (owned) observed.set(key, ownership); else observed.delete(key);
       if (!snapshot || snapshot.conversationId !== conversationId || !canRenderSnapshot(turn, snapshot, getRun(turn?.runId)) || !snapshot.items.length) {
         if (view) removeView(key, view);
-        else if (owned && ownerChanged) presentationChanged(snapshot);
         return null;
       }
       if (!Number.isSafeInteger(turnIndex) || turnIndex < 0) return null;
-      let changed = !view || ownerChanged;
-      if (!view) {
-        const element = document.createElement('section');
-        element.className = 'message assistant turn-deliverables';
-        element.setAttribute('aria-label', '本轮成果');
-        const heading = document.createElement('div'); heading.className = 'turn-deliverables-heading';
-        const title = document.createElement('span'); title.textContent = '本轮成果';
-        const count = document.createElement('span'); count.className = 'turn-deliverables-count';
-        heading.append(title, count);
-        const list = document.createElement('div'); list.className = 'turn-deliverables-list';
-        const note = document.createElement('div'); note.className = 'turn-deliverables-note'; note.hidden = true;
-        element.append(heading, list, note); view = { element, count, list, note, entries: new Map(), before: null };
-        views.set(key, view);
+      if (conversation.turns?.some((other, index) => index !== turnIndex && matchesTurn(other, snapshot))) {
+        if (view) removeView(key, view);
+        return null;
       }
-      const signature = JSON.stringify([snapshot.items, snapshot.warnings]);
-      changed ||= view.signature !== signature;
-      view.signature = signature; view.snapshot = snapshot; view.turn = turn;
-      view.element.dataset.turn = String(turnIndex); view.element.dataset.runId = snapshot.runId;
-      view.element.dataset.conversationId = conversationId; view.element.dataset.turnTs = snapshot.turnTs;
-      view.count.textContent = String(snapshot.items.length);
-      const wanted = new Set(snapshot.items.map(item => item.id));
-      for (const [id, entry] of view.entries) if (!wanted.has(id)) { entry.node.remove(); view.entries.delete(id); }
-      for (const item of snapshot.items) {
-        const signature = JSON.stringify([item.path, item.name, item.size, item.mtimeMs]);
-        let entry = view.entries.get(item.id);
-        if (!entry) {
-          const node = document.createElement('p'); node.dataset.deliverableId = item.id;
-          entry = { node, signature: null }; view.entries.set(item.id, entry);
-        }
-        if (entry.signature !== signature) {
-          const link = document.createElement('a');
-          // Preserve literal filename #/? instead of interpreting them as URL
-          // fragments or line numbers; activation uses existing file-link IPC.
-          link.setAttribute('href', encodeURI(item.path).replace(/#/g, '%23').replace(/\?/g, '%3F'));
-          link.textContent = item.name; entry.node.replaceChildren(link); entry.signature = signature;
-        }
+      if (!view) { view = createView(); views.set(key, view); }
+      stampOwner(view.element, conversationId, turn, turnIndex);
+      if (!view.expanded && snapshot.items.length > 4 && view.element.contains(document.activeElement)) {
+        const id = document.activeElement.closest('[data-deliverable-id]')?.dataset.deliverableId;
+        if (id && snapshot.items.findIndex(item => item.id === id) >= 3) view.expanded = true;
       }
-      let next = null;
-      for (const item of [...snapshot.items].reverse()) {
-        const node = view.entries.get(item.id).node;
-        if (node.parentNode !== view.list || node.nextSibling !== next) view.list.insertBefore(node, next);
-        next = node;
-      }
+      view.snapshot = snapshot;
+      view.element.setAttribute('aria-label', '本轮成果，共 ' + snapshot.items.length + ' 个文件');
       view.note.hidden = !snapshot.warnings.length;
-      view.note.textContent = snapshot.warnings.length ? '部分文件未能登记，已保留可确认的成果。' : '';
+      updateFiles(view);
       const body = answerBody(snapshot);
       if (body) {
         view.element.className = 'turn-deliverables';
         // The result belongs to this answer. Keep the existing answer actions
         // and time below the entire bubble; never relocate them into another row.
         if (view.element.parentNode !== body.parentNode || body.nextSibling !== view.element) {
-          body.parentNode.insertBefore(view.element, body.nextSibling); changed = true;
+          body.parentNode.insertBefore(view.element, body.nextSibling);
         }
       } else {
         view.element.className = 'message assistant turn-deliverables';
@@ -152,9 +236,11 @@
         // A retained timeline marker may outlive a history repaint. Never let its
         // stale position move an earlier result underneath a later turn.
         if (nextTurn && boundary && nextTurn !== boundary && (nextTurn.compareDocumentPosition(boundary) & 4)) boundary = nextTurn;
-        if (view.element.parentNode !== container || view.element.nextSibling !== boundary) { container.insertBefore(view.element, boundary); changed = true; }
+        if (view.element.parentNode !== container || view.element.nextSibling !== boundary) { container.insertBefore(view.element, boundary); }
       }
-      if (changed) presentationChanged(snapshot);
+      if (view.body && view.body !== body) onAnswerFiles(view.body, null);
+      view.body = body;
+      if (body) onAnswerFiles(body, snapshot, view.focusFile, turn);
       return view.element;
     }
     function receive(event) {
@@ -184,18 +270,11 @@
       } catch (_) { return false; } // Delivery presentation cannot break terminal cleanup.
       finally { if (pending.get(key) === request) pending.delete(key); }
     }
-    function getArtifactTarget({ conversationId, runId, turnTs, itemId } = {}) {
-      if (destroyed || !isVisible() || getConversation()?.id !== conversationId) return null;
-      const view = views.get(keyOf(conversationId, runId, turnTs));
-      if (!view || !container.contains(view.element) || !canRenderSnapshot(view.turn, view.snapshot, getRun(runId))) return null;
-      const entry = view.entries.get(itemId), link = entry?.node.querySelector('a');
-      return entry?.node.parentNode === view.list && link?.isConnected ? link : null;
-    }
-    function clear() { for (const [key, view] of views) removeView(key, view); observed.clear(); }
+    function clear() { for (const [key, view] of views) removeView(key, view); }
     const unsubscribe = typeof bridge?.onChanged === 'function' ? bridge.onChanged(receive) : null;
-    return { render, receive, refresh, clear, getArtifactTarget, destroy() {
+    return { render, receive, refresh, clear, destroy() {
       destroyed = true; clear(); pending.clear(); if (typeof unsubscribe === 'function') unsubscribe();
     } };
   }
-  return Object.freeze({ normalizeSnapshot, matchesTurn, applySnapshot, canRenderSnapshot, createController });
+  return Object.freeze({ normalizeSnapshot, stampOwner, matchesTurn, applySnapshot, canRenderSnapshot, createController });
 });

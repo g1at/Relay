@@ -65,8 +65,16 @@ function createSessionForkService({ loadConversation, persistConversation, execu
       workingDir: { path: scope.hostCwd || scope.cwd, name: '原对话工作目录' },
       sdkSessionContext: { ...scope, sessionId: point ? scope.sessionId : nativeId },
       forkedFrom: { conversationId, runId: runId || null, sessionId: scope.sessionId, messageUuid: point, sharesFiles: true },
-      turns: latest.turns.slice(0, index + 1).map(turn => ({ ...clone(turn), runId: newId(), forkedFromRunId: turn.runId,
-        status: turn.status === 'running' ? 'completed' : turn.status })),
+      turns: latest.turns.slice(0, index + 1).map(turn => {
+        const copy = { ...clone(turn), runId: newId(), forkedFromRunId: turn.runId,
+          status: turn.status === 'running' ? 'completed' : turn.status };
+        // The fork copies visible history. The source keeps ownership of any
+        // pending output and of its live Monitor.
+        delete copy.pendingBackgroundUpdate;
+        if (copy.backgroundActivity?.status === 'running') delete copy.backgroundActivity;
+        if (copy.activity?.backgroundActivity?.status === 'running') delete copy.activity.backgroundActivity;
+        return copy;
+      }),
     });
     for (const field of ['goalRecovery', 'contextUsage', 'sdkTaskResources', 'carryContextOnNextTurn', 'pendingSdkFork', 'paused']) delete result[field];
     // A branch shares the source files without silently turning its managed
@@ -96,7 +104,8 @@ function createSessionForkService({ loadConversation, persistConversation, execu
       throw error;
     }
     return { ok: true, conversationId: id, pendingNativeFork: !!point, sharesFiles: true,
-      ...(redo ? { prefill: String(turns[selectedIndex]?.user || ''), files: clone(turns[selectedIndex]?.files || []) } : {}) };
+      ...(redo ? { prefill: String(turns[selectedIndex]?.user || ''), files: clone(turns[selectedIndex]?.files || []),
+        ...(turns[selectedIndex]?.conversationReferences?.length ? { conversationReferences: clone(turns[selectedIndex].conversationReferences) } : {}) } : {}) };
   }
   return { create };
 }

@@ -35,6 +35,7 @@ function fixture(t) {
   vm.runInContext(declaration('sdkProjectContext'),context);
   const start=source.indexOf('let projectStore = null;'),end=source.indexOf('const workspaceTools =',start);assert.ok(start>0&&end>start);
   vm.runInContext(source.slice(start,end),context);
+  vm.runInContext(declaration('preparePresentation'), context);
   vm.runInContext(declaration('saveConversation'),context);
   require('../src/main/app/history-ipc').registerHistoryIpc({
     ipcMain: context.ipcMain,
@@ -134,4 +135,24 @@ test('scheduled explicit directories bypass project selection without mutating p
   const scheduled=h.context.resolveExecutionWorkspace({conversationId:ids[0],workingDir:h.folders[1],ignoreProjects:true});
   assert.equal(scheduled.cwd,h.folders[1]);assert.equal(h.store.binding(ids[0]),projectId);
   const tools=h.context.resolveWorkspaceForTools({conversationId:ids[0],workingDir:h.folders[1]});assert.equal(tools.cwd,h.folders[0]);
+});
+
+test('moving a live conversation keeps ordinary and global context while dropping prior-project memory from the next SDK prompt', t => {
+  const h = fixture(t), original = h.context.projectConversation(h.conversation());
+  const projectA = original.projectId;
+  original.turns.push(
+    { user: '记住 A 的发布日', assistant: 'A 于周四发布', memoryInstruction: { owner: 'memory', projectId: projectA } },
+    { user: '记住我的称呼', assistant: '称呼为林先生', memoryInstruction: { owner: 'memory', projectId: null } },
+  );
+  h.persist(original);
+  const same = h.context.resolveExecutionWorkspace({ conversationId: original.id });
+  assert.match(workspaces.conversationContext(same.conversation), /A 于周四发布/);
+  const projectB = h.store.add(h.folders[1]);
+  h.context.updateConversationProject(original.id, projectB.id);
+  const moved = h.context.resolveExecutionWorkspace({ conversationId: original.id });
+  assert.equal(moved.needsContext, true);
+  const next = workspaces.conversationContext(moved.conversation);
+  assert.doesNotMatch(next, /A 的发布日|A 于周四发布/);
+  assert.match(next, /称呼为林先生/);
+  assert.match(next, /Original answer/);
 });

@@ -1,6 +1,7 @@
 (function(root) {
   'use strict';
   const paths = {
+    reference:'<path d="m10 13.5 4-4M8.5 15l-1 1a3 3 0 0 0 4.2 4.2l3-3a3 3 0 0 0 0-4.2M15.5 9l1-1a3 3 0 0 0-4.2-4.2l-3 3a3 3 0 0 0 0 4.2"/>',
     folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     folderOpen:'<path d="M3 10V6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v1"/><path d="M3 10h17a1 1 0 0 1 .94 1.34l-2.5 7A1 1 0 0 1 17.5 19H4a2 2 0 0 1-2-2V10Z"/>',
     file:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6"/>',
@@ -9,6 +10,7 @@
     plus:'<path d="M12 5v14M5 12h14"/>', chevron:'<path d="m9 6 6 6-6 6"/>',
     check:'<path d="m5 12 4 4L19 6"/>', more:'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     edit:'<path d="m15 5 4 4M4 20l4-1 12-12a2.8 2.8 0 0 0-4-4L4 15z"/>', close:'<path d="m6 6 12 12M6 18 18 6"/>',
+    memory:'<path d="M5 3h13a1 1 0 0 1 1 1v16H7a3 3 0 0 1-3-3V5a2 2 0 0 1 1-2Zm-1 14a2 2 0 0 1 2-2h13M8 7h7"/>',
     skill:'<path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/>', back:'<path d="m14 6-6 6 6 6"/>', search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>'
   };
   const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.folder}</svg>`;
@@ -18,6 +20,11 @@
     const inputCard=document.getElementById('inputCard'), input=document.getElementById('input');
     let projects=[], menu=null, anchor=null, revision=0, menuRevision=0, menuBack=null;
     const historyContainer=document.getElementById('historyList');
+    const selectedProject = options.selectedProject || (()=>context().projectId);
+    function syncSelection() {
+      const selected=selectedProject();
+      for (const section of historyContainer.querySelectorAll('.history-project')) section.classList.toggle('is-selected',section.dataset.projectId===selected);
+    }
     const measureProjectName=name=>name.classList.toggle('is-overflowing',name.clientWidth>0&&name.scrollWidth>name.clientWidth+1);
     const measureProjectNames=()=>historyContainer.querySelectorAll('.project-name span').forEach(measureProjectName);
     // Observe the container rather than individual rows, so removed projects are
@@ -64,6 +71,7 @@
       const rect=(full?inputCard:anchor).getBoundingClientRect(),gap=full?8:10;
       const width=full?rect.width:Math.min(variant==='project-actions'?220:variant==='project-picker'?240:320,innerWidth-24);
       const availableAbove=Math.max(0,rect.top-gap-42),availableBelow=Math.max(0,innerHeight-rect.bottom-gap-12);
+      menu.dataset.tightActions=String(full&&menu.dataset.page==='home'&&availableAbove<400);
       menu.dataset.compact=String(full&&menu.dataset.page==='projects'&&availableAbove<240);
       const above=full||availableAbove>=Math.min(variant==='project-picker'?268:230,availableBelow);
       menu.style.width=width+'px';
@@ -172,6 +180,7 @@
       };
       const filesButton=row('添加文件','file',()=>chooseAttachments('files'),{host:home,detail:'选择任务需要的参考文件'});
       filesButton.dataset.attachmentKind='files';
+      if(options.citeConversation)row('引用对话','reference',()=>options.citeConversation(),{host:home,detail:'选择本地对话和轮次'});
       const projectsButton=row('在项目中工作','folder',()=>{
         ownMenu.style.height=ownMenu.getBoundingClientRect().height+'px';
         home.hidden=true;ownMenu.dataset.page='projects';ownMenu.setAttribute('aria-label','在项目中工作');
@@ -229,6 +238,7 @@
       open(button,item.name,'project-actions');
       row('新建对话','plus',()=>newConversation(item.id));
       row('打开文件夹','folder',async()=>{const result=await api.projects.open(item.id);if(!result.ok)throw Error(result.error);});
+      row('项目记忆','memory',()=>options.openProjectMemory(item.id));
       row('重命名','edit',async()=>{const name=await prompt({title:'重命名项目',value:item.name,maxLength:80});if(name==null)return;const r=await api.projects.rename({id:item.id,name});if(!r.ok)throw Error(r.error);await refresh();await refreshHistory();});
       row('移除项目','close',async()=>{if(!await confirm({title:'移除项目',message:'文件和对话会保留，对话将回到 Relay 工作区。',confirmText:'移除'}))return;const r=await api.projects.remove(item.id);if(!r.ok)throw Error(r.error);await refresh();if(context().projectId===item.id)await selectProject(null);await refreshHistory();});
       finishOpen();
@@ -248,7 +258,7 @@
       }
       const name=heading.querySelector('.project-name span');name.textContent=item.name;name.title=item.name;
       heading.querySelector('.project-name').title=item.path;
-      const opened=!collapsed.has(item.id);section.classList.toggle('is-collapsed',!opened);section.classList.toggle('is-selected',context().projectId===item.id);
+      const opened=!collapsed.has(item.id);section.classList.toggle('is-collapsed',!opened);section.classList.toggle('is-selected',selectedProject()===item.id);
       const folder=heading.querySelector('.project-name > svg'), folderState=opened?'open':'closed';
       if(folder.dataset.folderState!==folderState){folder.innerHTML=paths[opened?'folderOpen':'folder'];folder.dataset.folderState=folderState;}
       const toggle=heading.querySelector('.project-chevron');toggle.setAttribute('aria-expanded',String(opened));toggle.setAttribute('aria-label',(opened?'收起':'展开')+'项目 '+item.name);
@@ -275,7 +285,7 @@
     window.addEventListener('resize',()=>{position();measureProjectNames();});
     window.addEventListener('relay:sidebar-changed',position);
     window.addEventListener('relay:workspace-layout',position);
-    return {refresh,sync,header,projectPicker,close,projects:()=>projects,project};
+    return {refresh,sync,syncSelection,header,projectPicker,close,projects:()=>projects,project};
   }
   root.RelayProjectsComposer={create};
 })(window);

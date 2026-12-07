@@ -139,27 +139,41 @@ class SdkSessionObserver {
 
 // A stop click is scoped to an extant task of this exact running turn. A delayed
 // response cannot acknowledge or mutate a replacement session/turn.
-async function stopOwnedTask({ session, convId, jobId, taskId, isCurrent, timeoutMs = 10000 }) {
-  if (!session || session.dead || !session.busy || session.convId !== convId || session.jobId !== jobId
-      || typeof taskId !== 'string' || !session.backgroundTaskTracker?.tasks?.has(taskId)) {
+async function stopOwnedTask({ session, convId, jobId, taskId, isCurrent, onConfirmed, timeoutMs = 10000 }) {
+  if (!session || session.dead || !session.busy || session.convId !== convId || session.jobId !== jobId || typeof taskId !== 'string') {
     return { ok: false, code: 'TASK_NOT_ACTIVE', message: '这个子任务已结束或不属于当前轮次' };
   }
-  if (session.stoppingTasks?.has(taskId)) return session.stoppingTasks.get(taskId);
-  if (!session.stoppingTasks) session.stoppingTasks = new Map();
   const contextEpoch = session.observer?.epoch;
-  const operation = (async () => {
-    let timer;
-    try {
-      await Promise.race([session.child.stopTask(taskId), new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('停止请求尚未确认，请查看任务状态')), timeoutMs);
-      })]);
-      if (!isCurrent(session) || session.jobId !== jobId || session.observer?.epoch !== contextEpoch) return { ok: false, stale: true };
-      return { ok: true, requested: true }; // task_notification remains authoritative
-    } catch (error) { return { ok: false, message: error.message }; }
-    finally { clearTimeout(timer); session.stoppingTasks.delete(taskId); }
-  })();
-  session.stoppingTasks.set(taskId, operation);
-  return operation;
+  const commands = session.turnRouter?.ownedCommands;
+  const target = commands?.hostStopTarget?.(taskId);
+  const generation = session.turnRouter?.taskRuns?.get(taskId)?.runId || target?.runId;
+  const requestKey = JSON.stringify([jobId, contextEpoch, taskId, generation]);
+  if (session.stoppingTasks?.has(requestKey)) return session.stoppingTasks.get(requestKey);
+  if (!session.backgroundTaskTracker?.tasks?.has(taskId) && !commands?.activeTaskIds().includes(taskId)) {
+    return { ok: false, code: 'TASK_NOT_ACTIVE', message: '这个子任务已结束或不属于当前轮次' };
+  }
+  const requests = session.stoppingTasks ||= new Map();
+  if (target) target.hostStopRequested = true;
+  const control = (async () => {
+    await session.child.stopTask(taskId);
+    const latest = session.turnRouter?.taskRuns?.get(taskId)?.runId;
+    if (!isCurrent(session) || session.dead || !session.busy || session.jobId !== jobId || session.observer?.epoch !== contextEpoch
+        || generation && latest && latest !== generation) return { ok: false, stale: true };
+    if (target) {
+      commands.confirmHostStop(taskId, target);
+      onConfirmed?.(session);
+    }
+    return { ok: true, requested: true };
+  })().catch(error => ({ ok: false, message: error.message }));
+  // Bound the UI response, not the SDK acknowledgement. A late success is
+  // still paired with its original generation and the separate stopped edge.
+  let timer;
+  const operation = Promise.race([control, new Promise(resolve => {
+    timer = setTimeout(() => resolve({ ok: false, message: '停止请求尚未确认，请查看任务状态' }), timeoutMs);
+  })]);
+  requests.set(requestKey, operation);
+  try { return await operation; }
+  finally { clearTimeout(timer); requests.delete(requestKey); }
 }
 
 // This targets one active SDK tool call, never every task or another Relay
@@ -229,6 +243,7 @@ function observeOwnedBackgroundTasks(session, event) {
         && event.message.content.some(block => block.type === 'tool_result' && block.tool_use_id === toolUseId)) {
       request.taskId = taskId; request.backgrounded = true;
     }
+    if (session.turnRouter?.ownedCommands?.manualRequestSettled(request.taskId, toolUseId)) request.settled = true;
   }
   return [...requests.entries()].filter(([toolUseId, request]) => !request.settled && (request.backgrounded
     || session.backgroundTaskTracker?.toolToTask?.has(toolUseId))).length;

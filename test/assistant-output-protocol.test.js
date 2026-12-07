@@ -87,6 +87,37 @@ test('ordinary JSON, code, XML and colon-introduced examples remain unchanged', 
   for (const source of sources) assert.deepEqual(output.splitProtocol(source), { text: source, diagnostics: [] });
 });
 
+test('child record keeps adjacent literal calls in one read-only part at their place in the prose', () => {
+  const raw = variants[1] + '\r\n \t' + tool + tool;
+  const source = '先看现有结果。' + raw + '接下来继续。' + variants[2] + '\n\n结论。';
+  assert.deepEqual(output.recordProtocolParts(source), [
+    { kind: 'text', text: '先看现有结果。' }, { kind: 'protocol', text: raw },
+    { kind: 'text', text: '接下来继续。' }, { kind: 'protocol', text: variants[2] },
+    { kind: 'text', text: '\n\n结论。' },
+  ]);
+  for (let end = 0; end <= source.length; end++) {
+    const prefix = source.slice(0, end);
+    assert.equal(output.recordProtocolParts(prefix).map(part => part.text).join(''), prefix);
+  }
+  const partial = '<tool_call><function=Read>unfinished';
+  assert.deepEqual(output.recordProtocolParts('Generating. ' + partial), [
+    { kind: 'text', text: 'Generating. ' }, { kind: 'protocol', text: partial },
+  ]);
+});
+
+test('child records keep written examples, code, quoted markup and ordinary XML in Markdown', () => {
+  const sources = ['Example: ' + tool, '示例：\r\n\r\n' + tool,
+    '示例 `x.' + tool + '`。', '示例 ``x.\n' + tool + '``。',
+    '```xml\n' + tool + '\n```', '~~~~\nembedded.' + tool + '\n~~~~',
+    '> 示例。' + tool, '    ' + tool, '\t' + tool,
+    'Explanation ' + tool, '正常。<tool_call>ordinary XML</tool_call>'];
+  for (const source of sources) assert.deepEqual(output.recordProtocolParts(source), [{ kind: 'text', text: source }]);
+  const source = '```xml\n' + tool + '\n```\n' + tool;
+  assert.deepEqual(output.recordProtocolParts(source), [
+    { kind: 'text', text: '```xml\n' + tool + '\n```\n' }, { kind: 'protocol', text: tool },
+  ]);
+});
+
 test('live preview withholds partial standalone openers and never promotes diagnostics', () => {
   for (const opener of ['<tool_call>', '<tool_calls>', '<function_calls>']) {
     for (let length = 1; length <= opener.length; length++) {

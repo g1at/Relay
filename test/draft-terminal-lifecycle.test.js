@@ -49,6 +49,7 @@ function fixture(t) {
   const start = source.indexOf('let projectStore = null;'), end = source.indexOf('const workspaceTools =', start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(source.slice(start, end), context);
+  vm.runInContext(declaration('preparePresentation'), context);
   vm.runInContext(declaration('saveConversation'), context);
   const sender = new EventEmitter(); sender.isDestroyed = () => false; sender.send = () => {};
   sender.mainFrame = { url: pathToFileURL(path.join(__dirname, '../renderer/index.html')).href };

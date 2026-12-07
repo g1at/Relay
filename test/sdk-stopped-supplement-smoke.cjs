@@ -98,7 +98,7 @@ function harness(name, cwd, config) {
   require('./helpers/conversation-permissions-fixture')(context);
   context.withSessionDiagnostics = require('../src/main/sdk/sdk-session-diagnostic-event').withSessionDiagnostics;
   vm.createContext(context);
-  for (const name of ['compactContextUsage', 'contextRuntimeKey', 'persistGoalRecovery', 'saveConversation', 'persistLiveSupplementRecord',
+  for (const name of ['compactContextUsage', 'contextRuntimeKey', 'persistGoalRecovery', 'preparePresentation', 'saveConversation', 'persistLiveSupplementRecord',
     'publishLiveSupplement', 'settleLiveSupplements', 'steerLiveTurn', 'finishTurn', 'settleUnsentLiveTurn']) {
     vm.runInContext(declaration(name), context);
   }

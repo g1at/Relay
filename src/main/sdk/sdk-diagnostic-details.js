@@ -3,6 +3,9 @@
 // This is the only conversion from open SDK diagnostic fields to a host DTO.
 // Never copy producer text, paths, environment, credentials or stderr into it.
 const STARTUP = Object.freeze({
+  config_file_invalid: ['配置文件格式无效', '执行器读取到格式无效的 JSON 配置。', '请检查最近更改的 Claude 配置文件后重试。'],
+  sandbox_required_unavailable: ['沙箱无法启动', '当前策略要求使用沙箱，但执行环境未能启动沙箱。', '请检查当前执行环境的沙箱支持后重试。'],
+  initialize_not_first: ['执行器初始化顺序异常', '执行器在初始化之前收到了其他消息。', '请重新启动本次会话；若持续失败，请保留诊断记录。'],
   org_pin_api_key_conflict: ['组织登录方式不匹配', '组织要求指定登录方式，当前配置与之冲突。', '请检查组织要求的登录方式和当前服务商认证设置。'],
   org_verify_failed: ['组织身份暂时无法验证', 'SDK 未能验证当前登录所属的组织。', '请检查网络和登录状态，再重试。'],
   org_pin_mismatch: ['当前账号不符合组织要求', '当前登录所属的组织不在允许范围内。', '请使用组织允许的账号登录，或联系管理员。'],

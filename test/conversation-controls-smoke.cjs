@@ -92,7 +92,8 @@ app.whenReady().then(async () => {
   await act('controlReview.explicitFollowup=send({explicit:true,prompt:controlReview.pendingPrompt,files:[],skill:null});');
   await waitFor('controlReview.launches.length===3');
   await check('ExplicitFollowupResumesSameSessionAndKeepsNewDraft','controlReview.launches[2][0]===controlReview.pendingPrompt&&controlReview.launches[2][1]==="synthetic-session"&&controlReview.launches[2][9]===controlReview.launches[1][9]&&$("input").value==="这是后续草稿"');
-  await act(`controlReview.holdPause=false;$('input').value='';$('input').dispatchEvent(new Event('input',{bubbles:true}));$('btnSend').click();`); await waitFor('runs.size===0&&!conversationControls.size');
+  await act(`controlReview.holdPause=false;controlReview.clickedRunId=runs.get(currentConv.id).jobId;$('input').value='';$('input').dispatchEvent(new Event('input',{bubbles:true}));$('btnSend').click();`); await waitFor('runs.size===0&&!conversationControls.size');
+  await check('ComposerStopPassesVisibleRunId', '!!controlReview.clickedRunId&&controlReview.pauses.at(-1)===controlReview.clickedRunId&&currentConv.paused?.runId===controlReview.clickedRunId');
   await check('PausePersistsAndExposesContinue','!!currentConv.paused&&$("btnSend").classList.contains("is-resume")&&(!$("conversationControlNote")||($("conversationControlNote").hidden&&!$("conversationControlNote").textContent.trim()))');
   await capture('paused-light');
   await ev('loadConversation(currentConv.id,null,{forceReload:true})');

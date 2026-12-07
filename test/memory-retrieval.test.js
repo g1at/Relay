@@ -191,3 +191,37 @@ test('cache limits and explicit invalidation force fresh reads without changing 
   assert.deepEqual(retriever.search('cachequery'), first);
   assert.equal(reads, before + 2);
 });
+
+test('warm sends reuse a body-free catalog and index; external same-length edits and deletions are visible', t => {
+  const { store, retriever } = setup(t);
+  const file = 'format.md', location = path.join(store.dir, file);
+  const source = { kind: 'conversation', conversationId: 'chat', turnIndex: 0, quote: 'source quotation', at: new Date().toISOString() };
+  store.write(file, doc({ name: 'format', sources: [source] }, 'oldneedle'));
+  let bodyReads = 0, indexWrites = 0;
+  const read = store._read.bind(store), atomic = store._atomic.bind(store);
+  store._read = (...args) => { bodyReads++; return read(...args); };
+  store._atomic = (target, ...args) => { if (path.basename(target) === 'MEMORY.md') indexWrites++; return atomic(target, ...args); };
+  const catalog = store.catalog();
+  const count = bodyReads;
+  assert.ok(!JSON.stringify(catalog).includes('source quotation'));
+  assert.ok(!JSON.stringify(catalog).includes('oldneedle'));
+  assert.deepEqual(store.catalog(), catalog);
+  assert.equal(bodyReads, count);
+  store.writeIndex('index A');
+  store.writeIndex('index A');
+  assert.equal(indexWrites, 1);
+  const entry = fs.readFileSync(location, 'utf8');
+  fs.writeFileSync(location, entry.replace('oldneedle', 'newneedle'));
+  fs.utimesSync(location, new Date(0), new Date(0));
+  assert.equal(retriever.search('oldneedle').length, 0);
+  assert.equal(retriever.search('newneedle').length, 1);
+  assert.notEqual(store.catalog()[0].revision, catalog[0].revision);
+  const index = path.join(store.dir, 'MEMORY.md');
+  fs.writeFileSync(index, 'index B');
+  fs.utimesSync(index, new Date(0), new Date(0));
+  store.writeIndex('index A');
+  assert.equal(indexWrites, 2);
+  assert.equal(fs.readFileSync(index, 'utf8'), 'index A');
+  fs.unlinkSync(location);
+  assert.deepEqual(store.catalog(), []);
+});

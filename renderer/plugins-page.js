@@ -41,18 +41,29 @@
       const query = state.query.trim().toLocaleLowerCase();
       if (state.id === 'skill') syncSkillView(state);
       const selector = state.id === 'skill' && state.skillView === 'updates'
-        ? '[data-skill-group]'
+        ? '[data-skill-group], [data-draft-processed-list] > [data-draft-id]'
         : state.id === 'skill' && state.skillFilter === 'archived'
           ? '[data-arch-list] > .dp-item' : '[data-list] > .dp-item:not(.skill-list-skeleton)';
       const rows = [...state.mount.querySelectorAll(selector)];
       let matches = 0;
       for (const row of rows) {
-        const text = [...row.querySelectorAll('.dp-item-name, .dp-item-desc, .skill-update-group-head h3')].map(el => el.textContent).join(' ').toLocaleLowerCase();
+        const text = query && (row.skillDraftSearchText
+          ? row.skillDraftSearchText + ' ' + (row.querySelector('[data-draft-skill-name]')?.textContent || '').toLocaleLowerCase()
+          : [...row.querySelectorAll('.dp-item-name, .dp-item-desc, .skill-update-group-head h3')].map(el => el.textContent).join(' ').toLocaleLowerCase());
         const scopeMatches = state.id !== 'skill' || state.skillView !== 'library'
           || !['stale', 'protected'].includes(state.skillFilter)
           || (state.skillFilter === 'stale' ? row.classList.contains('skill-stale') : !!row.querySelector('.skill-badge.pin'));
-        row.hidden = !scopeMatches || (!!query && !text.includes(query));
+        const hidden = !scopeMatches || (!!query && !text.includes(query));
+        if (row.hidden !== hidden) row.hidden = hidden;
         if (!row.hidden) matches++;
+      }
+      if (state.id === 'skill' && state.skillView === 'updates') {
+        for (const section of state.mount.querySelectorAll('details[data-inbox-category]')) {
+          const text = section.skillDraftSearchText || '';
+          const match = !!text && (!query || text.includes(query));
+          section.hidden = !match;
+          if (match && !section.open) matches++;
+        }
       }
       const scoped = state.id === 'skill' && state.skillView === 'library' && state.skillFilter !== 'all';
       const empty = state.section.querySelector('.plugins-search-empty');
@@ -66,7 +77,6 @@
       const nav = document.createElement('div'); nav.className = 'plugins-skill-navigation';
       nav.innerHTML = `<div class="plugins-skill-views" role="tablist" aria-label="技能视图">
         <button type="button" role="tab" data-skill-view="library" aria-selected="true">我的技能</button>
-        <button type="button" role="tab" data-skill-view="updates" aria-selected="false" tabindex="-1">待确认改进<span data-skill-update-badge hidden></span></button>
         <button type="button" role="tab" data-skill-view="maintenance" aria-selected="false" tabindex="-1">维护</button>
       </div><div class="plugins-skill-filter"><span class="sr-only" id="pluginsSkillFilterLabel">筛选技能</span>${root.buildCustomSelect('pluginsSkillFilter', [
         { value: 'all', label: '全部技能' }, { value: 'stale', label: '闲置' },
@@ -75,7 +85,26 @@
       state.section.querySelector('.plugins-search').before(nav);
       state.skillNavigation = nav;
       const buttons = [...nav.querySelectorAll('[data-skill-view]')];
-      const choose = value => { state.skillView = value; filter(state); };
+      const choose = value => {
+        if (state.skillView === 'updates' && value !== 'updates') {
+          state.query = state.libraryQuery || '';
+          state.section.querySelector('[data-plugin-search]').value = state.query;
+        }
+        state.skillView = value; filter(state);
+      };
+      state.section.addEventListener('click', event => {
+        if (event.target.closest('[data-open-skill-records]')) {
+          const search = state.section.querySelector('[data-plugin-search]');
+          state.libraryQuery = state.query;
+          state.query = search.value = '';
+          choose('updates');
+          body.scrollTop = 0;
+          search.focus({ preventScroll: true });
+        } else if (event.target.closest('[data-back-skill-maintenance]')) {
+          choose('maintenance');
+          state.mount.querySelector('[data-open-skill-records]')?.focus({ preventScroll: true });
+        }
+      });
       buttons.forEach((button, index) => {
         button.addEventListener('click', () => choose(button.dataset.skillView));
         button.addEventListener('keydown', event => {
@@ -142,13 +171,18 @@
       ensureSkillNavigation(state);
       const library = state.skillView === 'library', archived = library && state.skillFilter === 'archived';
       for (const button of state.skillNavigation.querySelectorAll('[data-skill-view]')) {
-        const active = button.dataset.skillView === state.skillView;
+        const active = button.dataset.skillView === (library ? 'library' : 'maintenance');
         button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1;
       }
       const skillFilter = state.skillNavigation.querySelector('.plugins-skill-filter');
       if (!library && !skillFilter.querySelector('.cs-popup').hidden) root.closeCustomSelect();
       skillFilter.hidden = !library;
-      state.section.querySelector('.plugins-search').hidden = state.skillView === 'maintenance';
+      const records = state.skillView === 'updates';
+      const search = state.section.querySelector('.plugins-search');
+      search.hidden = state.skillView === 'maintenance';
+      const field = search.querySelector('input');
+      const label = records ? '搜索改进记录' : '搜索技能';
+      field.placeholder = label; field.setAttribute('aria-label', label);
       state.section.querySelector('.plugins-intro-actions').hidden = !library;
       const installed = state.mount.querySelector('[data-list]');
       const count = state.mount.querySelector('.set-toolbar');
@@ -157,18 +191,20 @@
       const archive = state.mount.querySelector('[data-arch-wrap]');
       if (installed) installed.hidden = !library || archived;
       if (count) count.hidden = !library || archived;
-      if (updates) updates.hidden = state.skillView !== 'updates';
+      if (updates) {
+        updates.hidden = !records;
+        if (records && state.mount.dataset.recordsVisible !== 'true') {
+          state.mount.dataset.recordsVisible = 'true';
+          updates.dispatchEvent(new Event('skill-records-open'));
+        } else if (!records) delete state.mount.dataset.recordsVisible;
+      }
       if (maintenance) maintenance.hidden = state.skillView !== 'maintenance';
       if (archive) {
         archive.hidden = !archived;
         const list = archive.querySelector('[data-arch-list]');
         if (list) list.hidden = !archived;
       }
-      const pending = state.mount.querySelectorAll('[data-skill-group]').length;
-      const badge = state.skillNavigation.querySelector('[data-skill-update-badge]');
-      const label = String(pending);
-      if (badge.textContent !== label) badge.textContent = label;
-      badge.hidden = !pending;
+
     }
     function decorate(state) {
       // Move the existing controls, preserving their listeners and async updates.
@@ -233,7 +269,9 @@
         tab.setAttribute('aria-selected', String(active)); tab.tabIndex = active ? 0 : -1;
       }
       for (const [key, state] of states) state.section.hidden = key !== id;
-      body.scrollTop = states.get(id).scroll;
+      const state = states.get(id);
+      if (id === 'skill' && state.skillView === 'updates') state.mount.querySelector('[data-draft-review]')?.dispatchEvent(new Event('skill-records-open'));
+      body.scrollTop = state.scroll;
       syncRefresh(); void ensure(id, id === 'mcp' && states.get(id).status === 'ready');
     }
     tabs.forEach((tab, index) => {
@@ -296,6 +334,33 @@
     }
     const controller = {
       open(id) { navigate(); select(id); },
+      async openSkillUpdates(skillName) {
+        navigate(); select('skill');
+        const state = states.get('skill'), search = state.section.querySelector('[data-plugin-search]');
+        if (state.detail) {
+          state.section.querySelector('[data-detail-back]').click();
+          if (state.detail) return;
+        }
+        if (state.skillView !== 'updates') state.libraryQuery = state.query;
+        state.skillView = 'updates'; search.value = skillName || ''; state.query = search.value; filter(state);
+        await ensure('skill');
+        try { await state.manager?.whenDraftsReady?.(); }
+        catch (_) { return; }
+        const active = () => selected === 'skill' && state.skillView === 'updates' && state.query === (skillName || '');
+        if (!active()) return;
+        const sections = state.mount.querySelectorAll('details[data-inbox-category]:not([hidden]):not([open]):not([data-draft-processed])');
+        await Promise.all([...sections].map(section => new Promise(resolve => {
+          section.addEventListener('toggle', resolve, { once: true }); section.open = true;
+        })));
+        if (!active()) return;
+        const group = [...state.mount.querySelectorAll('[data-skill-group]')].find(node => node.dataset.skillGroup === skillName);
+        if (group) {
+          const more = group.querySelector('.skill-update-alternatives');
+          if (more) more.open = true;
+          group.scrollIntoView({ block: 'nearest' });
+          (more?.querySelector('summary') || group.querySelector('input, button'))?.focus({ preventScroll: true });
+        }
+      },
       beginDetail,
       getSelected: () => selected,
       refresh: () => ensure(selected, true),

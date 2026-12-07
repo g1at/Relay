@@ -11,7 +11,7 @@ const moduleFile = path.join(__dirname, '../src/main/app/history-ipc.js');
 const source = fs.readFileSync(moduleFile, 'utf8');
 const clone = value => value == null ? value : JSON.parse(JSON.stringify(value));
 const originalTime = '2020-02-01T00:00:00.000Z';
-function fixture(initial = []) {
+function fixture(initial = [], { rename } = {}) {
   const records = new Map(initial.map(record => [record.id, clone(record)]));
   const handlers = new Map(), writes = [], indexOverrides = new Map();
   const context = {
@@ -36,13 +36,19 @@ function fixture(initial = []) {
     history: {
       readHistoryIndex: context.readHistoryIndex, loadConversation: context.loadConversation,
       convFilePath: context.convFilePath, persistConversationRecord: context.saveConversation,
+      withTurnChanges(id, select, edit) {
+        const previous = context.loadConversation(id);
+        if (!previous) throw Object.assign(new Error('missing'), { code: 'CONVERSATION_NOT_FOUND' });
+        assert.ok(previous.turns.every((turn, index) => !select(turn, index)));
+        return edit(clone(previous), previous, context.saveConversation);
+      },
       forEachConversation: visitor => [...records.values()].forEach(visitor),
     },
     projects: {
       initialize: context.initializeProjectHistory, getStore: context.getProjectStore,
       projectConversation: context.projectConversation,
     },
-    nativeHistory: {}, isMiniChatActive: () => false,
+    nativeHistory: { getManagement: () => ({ rename }) }, isMiniChatActive: () => false,
     saveConversation: context.saveConversation, deleteConversation: id => records.delete(id),
     genId: context.genId, protectSdkMetadata: context.protectSdkMetadata,
   });
@@ -53,6 +59,27 @@ function conversation(pinned) {
     pinned, sessionId: 'same-session', sessionProviderId: 'same-provider', sessionProviderRevision: 7,
     turns: [{ user: 'Original request', assistant: 'Original answer' }] };
 }
+
+test('a delayed native rename cannot overwrite a newer title or its synchronization status', async () => {
+  const original = { ...conversation(false), sdkSessionContext: { sessionId: 'session' } };
+  const pending = [];
+  const h = fixture([original], { rename: (id, title) => new Promise((resolve, reject) => {
+    pending.push({ id, title, resolve, reject });
+  }) });
+  assert.equal(h.call('rename', { id: original.id, title: 'First' }).title, 'First');
+  assert.equal(h.call('rename', { id: original.id, title: ' Second ' }).title, 'Second');
+  assert.deepEqual(pending.map(item => item.title), ['First', 'Second']);
+  pending[1].resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  pending[0].reject(new Error('stale sync failed'));
+  await new Promise(resolve => setImmediate(resolve));
+  const saved = h.records.get(original.id);
+  assert.equal(saved.sdkTitleSync, 'synced');
+  assert.equal(saved.title, 'Second');
+  assert.equal(saved.titleManual, true);
+  assert.equal(saved.updatedAt, original.updatedAt);
+  assert.deepEqual(saved.turns, original.turns);
+});
 
 for (const before of [true, false]) {
   test(`a stale ${before ? 'pinned' : 'unpinned'} renderer save cannot reverse the latest dedicated pin change`, () => {

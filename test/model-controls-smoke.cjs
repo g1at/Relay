@@ -101,7 +101,24 @@ app.whenReady().then(async () => {
   await act('modelPopup.querySelector(".model-advanced-back").click();');
   await check('MenuNavigationAnimatesHeightAndIncomingPage', 'modelPopupMorph&&modelPopupMorph.playState==="running"&&modelPopup.querySelector(".model-menu-page").getAnimations().length>0');
   await settle();
-  await act('modelPopup.querySelector(".model-menu-row").click();'); await settle();
+  const modelPageFrames = await evaluate(`(() => {
+    modelPopup.querySelector('.model-menu-row').click();
+    const animation = modelPopupMorph;
+    animation.pause();
+    const frames = [0, .25, .5, .75, 1].map(fraction => {
+      animation.currentTime = animation.effect.getTiming().duration * fraction;
+      const style = getComputedStyle(modelPopup);
+      return { height: modelPopup.clientHeight, content: modelPopup.scrollHeight, overflowY: style.overflowY,
+        gutter: modelPopup.offsetWidth - modelPopup.clientWidth - parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth) };
+    });
+    animation.finish();
+    return frames;
+  })()`);
+  console.log('Model page transition frames:', JSON.stringify(modelPageFrames));
+  checks.FittingModelListNeverFlashesScrollbar = modelPageFrames.every(frame =>
+    frame.gutter === 0 && (frame.content <= frame.height || ['hidden', 'clip'].includes(frame.overflowY)));
+  if (!checks.FittingModelListNeverFlashesScrollbar) throw Error('FittingModelListNeverFlashesScrollbar');
+  await settle();
   await check('AllConfiguredRoutesRemainAvailableInCompactRows', 'modelPopup.querySelectorAll(".mp-row:not(:disabled)").length===3&&[...modelPopup.querySelectorAll(".mp-desc")].map(x=>x.textContent).join("|")==="mimo-v2.5-pro[1m]|mimo-x-flash-preview|mimo-x-pro-preview"&&[...modelPopup.querySelectorAll(".mp-row")].every(row=>row.getBoundingClientRect().height<=50)');
   await capture('compact-model-list-light');
   await act('modelPopup.querySelector(".mp-row").click();');
@@ -135,6 +152,14 @@ app.whenReady().then(async () => {
   await capture('compact-reasoning-300');
   await key('Tab');
   await check('TabFromLastControlClosesWithoutTrappingFocus', '!modelPopup.classList.contains("show")&&btnModelSwitch.getAttribute("aria-expanded")==="false"');
+  win.setContentSize(520, 150); await settle();
+  await act('modelPopupHomePage="root";showModelPopup({focus:true});modelPopup.querySelector(".model-menu-row").click();'); await settle();
+  await check('HeightLimitedMenuScrollsToLastModel', `(() => {
+    const last = modelPopup.querySelector('.mp-row:last-child');
+    modelPopup.scrollTop = modelPopup.scrollHeight;
+    return getComputedStyle(modelPopup).overflowY === 'auto' && modelPopup.scrollTop > 0
+      && last.getBoundingClientRect().bottom <= modelPopup.getBoundingClientRect().bottom;
+  })()`);
   await check('NoModelTasksOrRendererErrors', 'uiFixture.errors.length===0&&!uiFixture.calls.includes("runClaude")&&typeof window.require==="undefined"');
   step='completed';save();clearTimeout(deadline);win.destroy();app.exit(0);
 }).catch(async error=>{errors.push(String(error.stack||error));save();console.error(error);if(win&&!win.isDestroyed()){try{console.error(await evaluate('JSON.stringify({errors:uiFixture.errors,model:currentModel,effort:currentEffort,range:modelPopup&&modelPopup.innerText})'));await capture('failure');}catch(_){}}clearTimeout(deadline);app.exit(1);});

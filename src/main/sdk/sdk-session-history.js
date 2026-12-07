@@ -153,7 +153,13 @@ function executeSessionOperation(scope, operation, input = {}, options = {}) {
   });
 }
 
-function scopeKey(scope) { return JSON.stringify([scope.conversationId, scope.runId, scope.sessionId, scope.cwd, scope.configDir, scope.agentEnvironment, scope.wslDistribution || null, [...(scope.agentIds || [])].sort()]); }
+function scopeKey(scope, agentId) {
+  // A detail read follows its selected agent while siblings can join or leave the run.
+  const ids = scope.agentIds || [];
+  const ownership = agentId ? ids.includes(agentId) : [...ids].sort();
+  return JSON.stringify([scope.conversationId, scope.runId, scope.sessionId, scope.cwd,
+    scope.configDir, scope.agentEnvironment, scope.wslDistribution || null, ownership]);
+}
 function createSessionHistoryService({ resolveScope, execute = executeSessionOperation } = {}) {
   if (typeof resolveScope !== 'function') throw new TypeError('resolveScope is required');
   const pending = new Map();
@@ -178,12 +184,14 @@ function createSessionHistoryService({ resolveScope, execute = executeSessionOpe
       if (operation === 'getSubagentMessages' && !allowed.has(input.agentId)) throw fail('SUBAGENT_SCOPE_MISMATCH', '这个子 Agent 不属于当前轮次。');
       const limit = Number.isSafeInteger(input.limit) ? Math.max(1, Math.min(input.limit, 50)) : PAGE_SIZE;
       const args = operationArgs(operation, { ...input, limit: limit + 1 });
-      const key = JSON.stringify([scopeKey(scope), operation, args]);
+      const selectedAgent = operation === 'getSubagentMessages' ? args.agentId : null;
+      const originalScope = scopeKey(scope, selectedAgent);
+      const key = JSON.stringify([originalScope, operation, args]);
       if (!pending.has(key)) {
         if (pending.size >= 16) throw fail('SESSION_HISTORY_BUSY', '历史读取请求较多，请稍后再试。');
         const work = schedule(async () => {
           const current = await resolveScope({ convId: input.convId, runId: input.runId });
-          if (!current || scopeKey(current) !== scopeKey(scope)) throw fail('SESSION_HISTORY_STALE', '会话记录已变化，请重新打开详情。');
+          if (!current || scopeKey(current, selectedAgent) !== originalScope) throw fail('SESSION_HISTORY_STALE', '会话记录已变化，请重新打开详情。');
           return execute(scope, operation, args);
         });
         pending.set(key, work);
@@ -191,7 +199,7 @@ function createSessionHistoryService({ resolveScope, execute = executeSessionOpe
       }
       const raw = await pending.get(key);
       const current = await resolveScope({ convId: input.convId, runId: input.runId });
-      if (!current || scopeKey(current) !== scopeKey(scope)) throw fail('SESSION_HISTORY_STALE', '会话记录已变化，请重新打开详情。');
+      if (!current || scopeKey(current, selectedAgent) !== originalScope) throw fail('SESSION_HISTORY_STALE', '会话记录已变化，请重新打开详情。');
       if (operation === 'listSubagents') return { ok: true, items: raw.filter(id => allowed.has(id)).map(id => ({ agentId: id })) };
       const hasMore = raw.length > limit;
       return { ok: true, items: raw.slice(0, limit), offset: args.offset,

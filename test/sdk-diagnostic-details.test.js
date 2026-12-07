@@ -6,7 +6,8 @@ const { annotateError } = require('../src/main/sdk/sdk-error-categories');
 const { SdkSessionObserver } = require('../src/main/sdk/sdk-session-observer');
 const { normalizeClaudeTaskEvent } = require('../src/main/tasks/task-event-normalizer');
 
-const startupReasons = ['org_pin_api_key_conflict', 'org_verify_failed', 'org_pin_mismatch', 'managed_settings_invalid',
+const startupReasons = ['config_file_invalid', 'sandbox_required_unavailable', 'initialize_not_first',
+  'org_pin_api_key_conflict', 'org_verify_failed', 'org_pin_mismatch', 'managed_settings_invalid',
   'remote_settings_required_unavailable', 'gateway_signin_required', 'gateway_access_denied', 'proxy_invalid', 'temp_dir_unusable',
   'cwd_unavailable', 'shell_tool_missing', 'session_held_by_background', 'worktree_resume_refused', 'worktree_unverified', 'cli_version_too_old', 'bypass_root'];
 const secret = 'PRIVATE_FIXTURE_CREDENTIAL';

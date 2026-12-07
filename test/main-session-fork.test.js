@@ -33,6 +33,7 @@ function fixture(t, { inProject = false, liveAvailable = true } = {}) {
   const workspaces = workspace.createConversationWorkspaces({ homeDir: root, getBaseDir: () => base, loadConversation, persistConversationRecord });
   let handler, saveHandler;
   const context = { TaskClock: require('../src/main/tasks/task-clock').TaskClock,
+    runtimeMetadataWriter: { pending: () => false },
     taskContinuityHost: new (require('../src/main/tasks/task-continuity-host').TaskContinuityHost)({ loadConversation }),
     ...execution, ...workspace, ...provenance, ...require('../src/main/sdk/sdk-runtime-contract'), ...require('../src/main/sdk/sdk-runtime-policy'),
     ...require('../src/main/live/live-async-agent-tracker'), ...require('../src/main/sdk/sdk-session-observer'), ...require('../src/main/sdk/sdk-task-resources'),
@@ -41,8 +42,10 @@ function fixture(t, { inProject = false, liveAvailable = true } = {}) {
     ...require('../src/main/live/live-prewarm-reuse'),
     ...require('../src/main/memory/memory-runtime'), relayMemoryStore: new (require('../src/main/memory/memory-store').MemoryStore)({ dir: memory }),
     ...require('../src/main/browser/browser-tools'), AbortController,
+    ...require('../src/main/sdk/conversation-reference-tools'), ReferenceContent: require('../renderer/reference-content'),
     browserPanelTools: { automationPauseConversation() {}, automationInvoke: async () => ({ ok: true }) },
     memoryRequestContexts: new Map(), rebuildMemoryIndex() {}, notifySkillUsageUpdated() {},
+    ...require('../src/main/memory/memory-turn-instruction'),
     readMemoryUsage: () => ({}), flushMemoryUsage() {},
     getSdkPluginStore: () => ({ runtime: () => ({ plugins: [], settings: { enabledPlugins: {}, pluginConfigs: {} }, fingerprint: 'fixture' }) }),
     LiveTurnRouter: require('../src/main/live/live-turn-router').LiveTurnRouter, createSessionForkService,
@@ -109,7 +112,7 @@ function fixture(t, { inProject = false, liveAvailable = true } = {}) {
   for (const name of ['providerSessionRoute', 'sessionRouteMatchesProvider', 'relayModelTier', 'sdkProjectContext', 'conversationRuntimeContract',
     'migrateConversationRuntimeContract', 'createBrowserRunScope', 'liveBrowserContext',
     'projectConversation', 'updateConversationProject', 'resolveExecutionWorkspace', 'resolveRegisteredWorkspaceForTools', 'savedWorkspaceLinkDistribution', 'resolveLinkWorkspace', 'isMemoryPinned', 'buildSdkParams', 'spawnLiveSession', 'prespawnSession',
-    'runLiveTurn', 'runClaudeJob', 'saveConversation', 'getNativeForkService']) vm.runInContext(declaration(name), context);
+    'runLiveTurn', 'runClaudeJob', 'preparePresentation', 'saveConversation', 'getNativeForkService']) vm.runInContext(declaration(name), context);
   const start = source.indexOf("ipcMain.handle('claude:run',"), end = source.indexOf('// IPC: 丢弃某对话', start);
   vm.runInContext(source.slice(start, end), context);
   const { registerHistoryIpc } = require('./helpers/load-commonjs.cjs')('src/main/app/history-ipc.js', {

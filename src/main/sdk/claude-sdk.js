@@ -28,7 +28,7 @@ const { randomUUID } = require('crypto');
 const { version: RELAY_VERSION } = require('../../../package.json');
 const { snapshotAttachments, prepareAttachmentContent, stripAttachmentImageData } = require('./attachment-input');
 const { createUsageObserver } = require('../usage/usage-capture');
-const { LiveAsyncAgentTracker, liveResultDisposition } = require('../live/live-async-agent-tracker');
+const { LiveAsyncAgentTracker, LiveBackgroundTaskTracker, liveResultDisposition } = require('../live/live-async-agent-tracker');
 const { LiveTurnRouter } = require('../live/live-turn-router');
 const { TaskClock } = require('../tasks/task-clock');
 const { collectStructuredOutput } = require('./sdk-structured-output');
@@ -38,18 +38,25 @@ const { normalizeExecutionMode, executionToolPolicy, LiveExecutionModes, PLAN_IN
 const { LiveInputResponse } = require('../live/live-input-response');
 const { McpPermissionOverrides, requiresMcpApproval, mcpApprovalHook } = require('./sdk-mcp-permissions');
 const { validateFlagSettings, customPrompt } = require('./sdk-runtime-preferences');
+const { routeAutoCompactWindow } = require('./sdk-compaction-window');
+const { applyToolDefinitionCompatibility } = require('./sdk-tool-compatibility');
 const { sanitizeNativeEvent } = require('./sdk-native-events');
 const { configureSdkErrorCategories, annotateError } = require('./sdk-error-categories');
 const { createDiagnosticLog } = require('./sdk-diagnostics-log');
-const { relayInstructionsPrompt } = require('./relay-instructions');
+const { relayInstructionsPrompt, placeholderEchoFeedback, windowsLongTaskInstructions } = require('./relay-instructions');
 const { taskFileInstructions, createTaskFilePolicy } = require('../tasks/task-file-policy');
+const { createSdkModelRouter } = require('./sdk-model-router');
 
 let sdkPromise = null;
 let runtimeEnvironmentAdapter = null;
 const runtimeMcpMappers = new WeakMap();
 const runtimeTaskFilePolicies = new WeakMap();
+const runtimeAuxiliaryRoutes = new WeakMap();
+const runtimeModelRouters = new WeakMap();
+async function closeModelRouter(options) { await runtimeModelRouters.get(options)?.close(); }
 const { withDrainedExit } = require('./sdk-process-adapter');
 const { SdkProcessSupervisor } = require('./sdk-process-supervisor');
+const { resourceTarget } = require('./sdk-task-resources');
 const { spawnManagedSdkProcess } = require('./sdk-process-tree');
 const { createRuntimeClosure } = require('./sdk-runtime-closure');
 const { bundledClaudeVersion } = require('./sdk-runtime-version');
@@ -62,35 +69,65 @@ function configureRuntimeEnvironment(adapter = null) {
   if (adapter !== null && typeof adapter.prepareOptions !== 'function') throw new TypeError('Runtime environment must provide prepareOptions');
   runtimeEnvironmentAdapter = adapter;
 }
-async function prepareRuntimeOptions(options, onSpawn, onPrepared) {
+async function prepareRuntimeOptions(options, sdk, onSpawn, onPrepared) {
   const adapter = runtimeEnvironmentAdapter;
   // Retain the host path before an adapter translates it for the subprocess.
   const resourceDir = options.env && options.env.CLAUDE_CONFIG_DIR;
   const canceled = () => options.abortController && options.abortController.signal.aborted;
   if (canceled()) throw new Error('Claude launch canceled');
-  const prepared = adapter ? await adapter.prepareOptions(options, { onSpawn, onPrepared }) : options;
-  if (canceled()) throw new Error('Claude launch canceled');
-  if (!prepared || typeof prepared !== 'object') throw new Error('Claude runtime preparation failed');
-  runtimeTaskFilePolicies.get(options)?.prepare({ cwd: prepared.cwd,
-    scratchDir: prepared.env?.RELAY_SCRATCH_DIR, outputDir: prepared.env?.RELAY_OUTPUT_DIR });
-  if (adapter && typeof adapter.prepareMcpServers === 'function') {
-    const environment = prepared.env && prepared.env.RELAY_AGENT_ENVIRONMENT || 'native';
-    runtimeMcpMappers.set(prepared, createRuntimeMcpMapper(prepared.mcpServers,
-      servers => adapter.prepareMcpServers(servers, { environment, resourceDir, prepared })));
-  }
-  const mapper = runtimeMcpMappers.get(prepared);
-  if (mapper || Object.keys(prepared.mcpServers || {}).length) {
-    const discovery = createMcpDiscoveryHook(() => mapper?.discoveryTools
-      ? mapper.discoveryTools() : getMcpDiscoveryTools(prepared.mcpServers));
-    prepared.hooks = { ...prepared.hooks, UserPromptSubmit: [
-      ...(prepared.hooks?.UserPromptSubmit || []), { hooks: [discovery] },
-    ] };
-  }
-  if (typeof prepared.spawnClaudeCodeProcess === 'function') {
-    const spawnProcess = prepared.spawnClaudeCodeProcess;
-    prepared.spawnClaudeCodeProcess = opts => withDrainedExit(spawnProcess(opts), { onStderr: prepared.stderr });
-  }
-  return prepared;
+  let modelRouter;
+  try {
+    const window = await routeAutoCompactWindow(options, sdk);
+    if (window !== null) options.settings = { ...options.settings, autoCompactWindow: window };
+    const routing = runtimeAuxiliaryRoutes.get(options);
+    if (routing) {
+      const { auxiliaryRuntime, auxiliaryFollowsPrimary, selectableModelIds = [] } = routing;
+      modelRouter = await createSdkModelRouter({ model: options.model, env: options.env,
+        auxiliaryRuntime, auxiliaryFollowsPrimary, canSwitchPrimaryModel: selectableModelIds.some(id => id !== options.model),
+        signal: options.abortController?.signal });
+      if (modelRouter) {
+        let endpoint;
+        try { endpoint = adapter?.prepareModelRouter ? await adapter.prepareModelRouter(modelRouter, options) : modelRouter.url; }
+        catch (error) {
+          if (canceled() || error.code !== 'WSL_MODEL_ROUTER_UNREACHABLE') throw error;
+          await modelRouter.close(); modelRouter = null;
+          // WSL networking must not prevent an otherwise usable main route
+          // from starting. Keep its original endpoint, key and model aliases.
+          console.warn('[sdk:model-route] fallback reason=WSL_MODEL_ROUTER_UNREACHABLE');
+        }
+        if (modelRouter) {
+          options.env = modelRouter.environment(endpoint);
+          // The auxiliary alias changes here. Keep the foreground routes admitted at launch.
+          options.settings = { ...options.settings, ...buildRelayModelSettings(options.model, options.env, selectableModelIds) };
+          runtimeModelRouters.set(options, modelRouter);
+        }
+      }
+    }
+    const prepared = adapter ? await adapter.prepareOptions(options, { onSpawn, onPrepared }) : options;
+    if (canceled()) throw new Error('Claude launch canceled');
+    if (!prepared || typeof prepared !== 'object') throw new Error('Claude runtime preparation failed');
+    if (modelRouter) runtimeModelRouters.set(prepared, modelRouter);
+    runtimeTaskFilePolicies.get(options)?.prepare({ cwd: prepared.cwd,
+      scratchDir: prepared.env?.RELAY_SCRATCH_DIR, outputDir: prepared.env?.RELAY_OUTPUT_DIR });
+    if (adapter && typeof adapter.prepareMcpServers === 'function') {
+      const environment = prepared.env && prepared.env.RELAY_AGENT_ENVIRONMENT || 'native';
+      runtimeMcpMappers.set(prepared, createRuntimeMcpMapper(prepared.mcpServers,
+        servers => adapter.prepareMcpServers(servers, { environment, resourceDir, prepared })));
+    }
+    const mapper = runtimeMcpMappers.get(prepared);
+    if (mapper || Object.keys(prepared.mcpServers || {}).length) {
+      const discovery = createMcpDiscoveryHook(() => mapper?.discoveryTools
+        ? mapper.discoveryTools() : getMcpDiscoveryTools(prepared.mcpServers));
+      prepared.hooks = { ...prepared.hooks, UserPromptSubmit: [
+        ...(prepared.hooks?.UserPromptSubmit || []), { hooks: [discovery] },
+      ] };
+    }
+    if (typeof prepared.spawnClaudeCodeProcess === 'function') {
+      const spawnProcess = prepared.spawnClaudeCodeProcess;
+      prepared.spawnClaudeCodeProcess = opts => withDrainedExit(spawnProcess(opts), { onStderr: prepared.stderr });
+    }
+    return prepared;
+  } catch (error) { await modelRouter?.close(); throw error; }
 }
 
 // 连接、认证和模型由 Relay 的服务商快照决定。启动环境里的其它 Claude
@@ -186,7 +223,7 @@ function buildRelayRuntimeEnv(runtimeEnv = {}) {
   return env;
 }
 
-function buildRelayModelSettings(model, runtimeEnv = {}) {
+function buildRelayModelSettings(model, runtimeEnv = {}, selectableModelIds = []) {
   const ids = new Set();
   const add = value => { if (typeof value === 'string' && value.trim()) ids.add(value.trim()); };
   add(model);
@@ -195,6 +232,7 @@ function buildRelayModelSettings(model, runtimeEnv = {}) {
     if (normalized === 'ANTHROPIC_MODEL' || normalized === 'ANTHROPIC_SMALL_FAST_MODEL'
       || /^ANTHROPIC_DEFAULT_[A-Z0-9_]+_MODEL$/.test(normalized)) add(value);
   }
+  for (const id of selectableModelIds) add(id);
   // Host-managed auth does not suppress direct user model settings. The flag
   // layer keeps Relay's routes selectable and disables user fallback chains;
   // explicit identity mappings override inherited canonical-model remaps.
@@ -215,8 +253,8 @@ function buildRelayModelSettings(model, runtimeEnv = {}) {
   return settings;
 }
 
-function buildRelayRuntimeSettings(runtimePolicy, model, runtimeEnv) {
-  const settings = { ...(runtimePolicy?.settings || {}), ...buildRelayModelSettings(model, runtimeEnv),
+function buildRelayRuntimeSettings(runtimePolicy, model, runtimeEnv, selectableModelIds) {
+  const settings = { ...(runtimePolicy?.settings || {}), ...buildRelayModelSettings(model, runtimeEnv, selectableModelIds),
     autoMemoryEnabled: false, autoDreamEnabled: false };
   // Old callers may still supply an SDK directory. Do not pass it to the SDK,
   // create it, migrate it, or remove any historical files from it.
@@ -270,12 +308,47 @@ function bundledExecutable() {
   return cachedExecutable;
 }
 
+function hostSkillPath(file, environment, cwd) {
+  if (environment !== 'wsl') return file;
+  // The Linux CLI opens the original spelling. Reject ambiguous spellings
+  // before converting the permission check's copy to the Windows host path.
+  if (typeof file !== 'string' || !file || file.startsWith('~') || file.startsWith('//')
+      || /[\\:\0]/.test(file) || file.split('/').includes('..')) throw Error('无效的 WSL 技能工作区路径');
+  return resourceTarget({ uri: file, cwd, agentEnvironment: 'wsl' }, 'win32').path;
+}
+
+function skillPermissionGuard(canUseTool, environment, cwd) {
+  if (environment !== 'wsl' || !canUseTool) return canUseTool;
+  return (name, input, options) => {
+    const field = name === 'Glob' || name === 'Grep' ? 'path' : 'file_path';
+    if (!input || input[field] == null || field === 'path' && input[field] === '') return canUseTool(name, input, options);
+    let hostPath;
+    try { hostPath = hostSkillPath(input[field], environment, cwd); }
+    catch (error) { return { behavior: 'deny', message: error.message }; }
+    return canUseTool(name, { ...input, [field]: hostPath }, options);
+  };
+}
+
+// A pre-approved tool can skip permission prompts. Capture its original
+// package at the tool boundary and require the SDK to register this hook.
+function skillWriteHook(beforeSkillWrite, environment, cwd) {
+  return { matcher: 'Write|Edit', onFailure: 'block', hooks: [async input => {
+    try {
+      await beforeSkillWrite(hostSkillPath(input.tool_input?.file_path, environment, cwd));
+      return {};
+    } catch (error) {
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+        permissionDecisionReason: error?.message || '无法保存技能原始版本。' } };
+    }
+  }] };
+}
+
 // 把 Relay 的调用参数翻译成 SDK Options。一次性与常驻共用，保证两条路行为一致
 // （这正是原来 buildClaudeArgs 的职责）。
 function buildOptions({
   cwd, validWorkingDir, agentProjectRoot, scratchDir, outputDir = cwd, model, effort, sessionId, forkSession, resumeSessionAt, forkSessionId, resumeDropsTurn,
   permissionMode, mcpServers, mcpServersFactory, appendSystemPrompt, memoryDir, onSpawn, abortController,
-  canUseTool, disallowAskUserQuestion = false, enableFileCheckpointing = false, tools, runtimeEnv,
+  canUseTool, beforeSkillWrite, skillGenerationEnvironment, disallowAskUserQuestion = false, enableFileCheckpointing = false, tools, runtimeEnv, auxiliaryRuntime, auxiliaryFollowsPrimary, selectableModelIds,
   executionMode, executionModeState, runtimePolicy, nativeAgent, onElicitation, stderr, onInstructionsLoaded,
   perTaskStopAffordance = false, outputFormat, mcpPermissionOverrides, onUserDialog, supportedDialogKinds,
   onNativeHook, plugins, customSystemPrompt, onToolProposal, onMemoryTool, includeRelayInstructions = true,
@@ -297,7 +370,7 @@ function buildOptions({
 
   const getExecutionMode = typeof executionModeState === 'function'
     ? executionModeState : () => normalizeExecutionMode(executionMode);
-  const policy = executionToolPolicy(getExecutionMode, canUseTool);
+  const policy = executionToolPolicy(getExecutionMode, skillPermissionGuard(canUseTool, skillGenerationEnvironment, cwd));
   const options = {
     ...(runtimePolicy?.options || {}),
     cwd,
@@ -309,14 +382,19 @@ function buildOptions({
     hooks: policy.hooks,
     includePartialMessages: true,   // 打字机效果所需的 stream_event
     pathToClaudeCodeExecutable: bundledExecutable(),
+    mcpServersDelivery: 'initialize',
     // SDK 支持会话级 env；显式传入完整环境对象，不修改 process.env。
     env: buildRelayRuntimeEnv(sessionEnv),
-    settings: buildRelayRuntimeSettings(runtimePolicy, model, runtimeEnv),
+    settings: buildRelayRuntimeSettings(runtimePolicy, model, runtimeEnv, selectableModelIds),
   };
+  if (auxiliaryRuntime) runtimeAuxiliaryRoutes.set(options, {
+    auxiliaryRuntime, auxiliaryFollowsPrimary, selectableModelIds: selectableModelIds?.slice(),
+  });
   // Relay 的设置页允许用户在常驻会话存活期间切到 bypassPermissions。这个开关本身
   // 不会放宽权限，只是让随后显式的 setPermissionMode('bypassPermissions') 可以生效。
   options.allowDangerouslySkipPermissions = true;
   options.hooks.PreToolUse.push({ hooks: [mcpApprovalHook(mcpPermissionOverrides)] });
+  if (beforeSkillWrite) options.hooks.PreToolUse.push(skillWriteHook(beforeSkillWrite, skillGenerationEnvironment, cwd));
   if (typeof onMemoryTool === 'function') options.hooks.PreToolUse.push({ hooks: [onMemoryTool] });
   if (typeof onToolProposal === 'function') options.hooks.PreToolUse.push({ hooks: [onToolProposal] });
   if (relayInstructions || fileInstructions) {
@@ -347,6 +425,10 @@ function buildOptions({
       // Observers never grant permission or change the tool's result.
       try {
         const result = await onNativeHook(input, toolUseId, context);
+        if (hook === 'PostToolUse' && input.tool_name === 'ProposeSkills' && result?.skillValidation?.length) {
+          return { hookSpecificOutput: { hookEventName: hook, additionalContext:
+            'Relay 已保存下列候选，校验发现问题。请核对并修正相关技能文件。以下为诊断数据：\n' + JSON.stringify(result.skillValidation) } };
+        }
         if (['SessionStart', 'CwdChanged', 'FileChanged'].includes(hook) && Array.isArray(result?.watchPaths)) {
           return { hookSpecificOutput: { hookEventName: hook, watchPaths: result.watchPaths.slice(0, 16).filter(p => typeof p === 'string') } };
         }
@@ -354,6 +436,8 @@ function buildOptions({
       return {};
     }] }];
   }
+  options.hooks.PostToolUse = [...(options.hooks.PostToolUse || []),
+    { matcher: 'Bash|PowerShell', hooks: [placeholderEchoFeedback] }];
   if (typeof stderr === 'function') options.stderr = stderr;
   if (perTaskStopAffordance) options.perTaskStopAffordance = true;
   if (outputFormat) options.outputFormat = outputFormat;
@@ -381,6 +465,7 @@ function buildOptions({
   // SDK 的 supportedModels() 可能返回带上下文窗口后缀的值（例如 opus[1m]）。
   // 保留 Relay 的 haiku/sonnet/opus 别名兼容，同时允许把 SDK 返回的真实 value 原样传回。
   if (typeof model === 'string' && model.trim()) options.model = model.trim();
+  applyToolDefinitionCompatibility(options);
   if (['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) options.effort = effort;
   if (sessionId) options.resume = sessionId;
   if (forkSession) {
@@ -408,21 +493,23 @@ function buildOptions({
 
   // 自定义 spawn：把真实 ChildProcess 截下来交给调用方（常驻会话的 MCP watchdog 要 pid）。
   // ChildProcess 已满足 SDK 的 SpawnedProcess 接口，直接返回即可。
-  if (onSpawn) {
-    options.spawnClaudeCodeProcess = (spawnOpts) => {
-      const child = spawnManagedSdkProcess(spawnOpts.command, spawnOpts.args, {
-        cwd: spawnOpts.cwd,
-        env: spawnOpts.env,
-        signal: spawnOpts.signal,
-        shell: false,        // 不走 cmd —— 避免中文 prompt 经 GBK 二次转码乱码
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      try { onSpawn(child); } catch (_) {}
-      return child;
-    };
-  }
+  if (onSpawn) options.spawnClaudeCodeProcess = managedSdkSpawner(onSpawn);
   return options;
+}
+
+function managedSdkSpawner(onSpawn) {
+  return (spawnOpts) => {
+    const child = spawnManagedSdkProcess(spawnOpts.command, spawnOpts.args, {
+      cwd: spawnOpts.cwd,
+      env: spawnOpts.env,
+      signal: spawnOpts.signal,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    onSpawn(child);
+    return child;
+  };
 }
 
 // Only factory-created, in-process servers are permanent. External/user MCP
@@ -446,24 +533,77 @@ function buildMcpSessionOptions(params, sdk) {
 // 对应原来的 runClaudeJob：跑完即结束，用于定时任务与无 convId 的兼容回退。
 // 返回 { handle }，handle 鸭子类型兼容原来的 ChildProcess（jobs map 与 claude:abort 都只用
 // 到 .pid / .kill()），所以上层的中止逻辑不用改。
-async function consumeOneShotMessages(messages, emit, { userMessageId } = {}) {
+// A successful CLI can report a failed transcript flush after its last result.
+// Background shells can keep stdout open, so bound only this final drain.
+const SESSION_EXIT_GRACE_MS = 2000;
+async function consumeOneShotMessages(messages, emit, { userMessageId, stopTask, signal, exitGraceMs = SESSION_EXIT_GRACE_MS } = {}) {
   const tracker = new LiveAsyncAgentTracker();
+  const background = new LiveBackgroundTaskTracker();
   const router = userMessageId ? new LiveTurnRouter() : null;
   if (router) router.begin(userMessageId);
-  for await (const raw of messages) {
-    const normalized = TaskClock.normalizeEvent(raw);
-    const msg = router ? router.accept(normalized) : normalized;
-    if (!msg) continue;
-    tracker.ingest(msg);
-    const disposition = TaskClock.isRootEvent(msg) ? liveResultDisposition(msg, tracker) : null;
-    if (router && disposition) router.noteResult(disposition, tracker.size);
-    // result.permission_denials 是 SDK 的权威拒绝清单，但每项还带原始 tool_input。
-    // Relay 只需要工具名与数组长度来展示拒绝记录，不能把无人值守任务的输入参数
-    // 继续转发到任务事件日志。
-    emit(annotateError(sanitizeNativeEvent(sanitizeResultPermissionDenials(msg))));
-    if (disposition === 'finish') return msg;
+  const iterator = (async function* () { yield* messages; })();
+  let terminal, deadline, timer, stopDrain, timedOut = false;
+  try {
+    while (true) {
+      let step;
+      try {
+        const next = iterator.next();
+        step = deadline ? await Promise.race([next, deadline]) : await next;
+      } catch (error) {
+        if (!terminal) throw error;
+        break; // Closing stdout can reject the last read after a delivered result.
+      }
+      if (!step || step.done) break;
+      const normalized = TaskClock.normalizeEvent(step.value);
+      if (terminal) {
+        if (normalized.type === 'system' && normalized.subtype === 'session_writes_lost'
+            && normalized.session_id === terminal.session_id && TaskClock.isRootEvent(normalized)) {
+          emit(normalized);
+          break; // The CLI sends at most one such warning, on exit.
+        }
+        continue;
+      }
+      const msg = router ? router.accept(normalized) : normalized;
+      if (!msg) continue;
+      tracker.ingest(msg);
+      background.ingest(msg);
+      const pendingAgentResult = msg.type === 'result' && router?.hasPendingAgentResult();
+      const disposition = TaskClock.isRootEvent(msg) ? liveResultDisposition(msg, tracker, pendingAgentResult) : null;
+      if (router && disposition) router.noteResult(disposition, tracker.size || Number(pendingAgentResult));
+      emit(annotateError(sanitizeNativeEvent(sanitizeResultPermissionDenials(msg))));
+      if (disposition === 'finish') {
+        terminal = msg;
+        if (!msg.session_id || msg.is_error || msg.subtype !== 'success'
+            || /^aborted_/.test(msg.terminal_reason || '') || signal?.aborted) break;
+        // Only stop local work which closing this one-shot would terminate anyway.
+        // A restored snapshot can also list tasks launched by an earlier turn.
+        const running = [...background.tasks.values()];
+        if (running.some(task => !stopTask || !router?.toolIds.has(task.tool_use_id)
+            || !/^(?:local_)?(?:bash|shell|monitor)$/i.test(task.task_type || ''))) break;
+        deadline = new Promise(resolve => {
+          stopDrain = () => { timedOut = true; resolve(null); };
+          timer = setTimeout(stopDrain, exitGraceMs);
+          signal?.addEventListener('abort', stopDrain, { once: true });
+        });
+        if (running.length) {
+          // Stopping a local shell before it completes avoids a model follow-up
+          // and lets the CLI flush its transcript on normal exit. All control
+          // requests and the final read share the same deadline.
+          const stopped = Promise.all(running.map(async task => stopTask(task.task_id))).then(() => true, () => false);
+          if (!await Promise.race([stopped, deadline])) break;
+        }
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    if (stopDrain) signal?.removeEventListener('abort', stopDrain);
+    const closing = iterator.return();
+    // A pending read from a still-running background task cannot be awaited
+    // here. runOneShot owns the Query and closes it as soon as we return.
+    if (timedOut) closing.catch(() => {});
+    else await closing;
   }
-  return null;
+  return terminal || null;
 }
 
 const MAX_PERMISSION_DENIED_TOOL_NAMES = 12;
@@ -532,7 +672,7 @@ function processSupervisor() {
   } });
 }
 
-function runOneShot({ prompt, files, onEvent, userMessageId, onUsage, onRuntimePrepared, taskStartedAt, taskRun, ...rest }) {
+function runOneShot({ prompt, files, referenceManifest, onEvent, userMessageId, onUsage, onRuntimePrepared, taskStartedAt, taskRun, ...rest }) {
   const taskClock = new TaskClock({ startedAt: taskStartedAt, taskRun });
   const mcpPermissions = new McpPermissionOverrides(rest.mcpPermissionOverrides);
   const attachments = snapshotAttachments(files);
@@ -541,7 +681,7 @@ function runOneShot({ prompt, files, onEvent, userMessageId, onUsage, onRuntimeP
   let child = null;
   let retryGuard;
   let exitCode = 0, terminalError = null, terminal = null, runtimeMapper, diagnosticLog;
-  let finished = false;
+  let finished = false, preparedOptions;
   const nativeProcess = processSupervisor();
   const emit = (evt) => { if (finished) return; try { onEvent(stripAttachmentImageData(taskClock.stamp(evt))); } catch (e) { console.error('[sdk] emit 失败: %s type=%s', e.message, evt && evt.type); } };
   const closure = createRuntimeClosure({ getMapper: () => runtimeMapper,
@@ -557,7 +697,7 @@ function runOneShot({ prompt, files, onEvent, userMessageId, onUsage, onRuntimeP
       return { exitCode: code, nativeExitCode: native.exitCode };
     },
   });
-  const finish = native => closure.finish(native);
+  const finish = async native => { await closeModelRouter(preparedOptions); return closure.finish(native); };
 
   const handle = {
     get pid() { return child ? (child.relayProcessTree ? child.sdkPid : child.pid) : null; },
@@ -578,7 +718,8 @@ function runOneShot({ prompt, files, onEvent, userMessageId, onUsage, onRuntimeP
       const built = buildMcpSessionOptions({ ...rest, mcpPermissionOverrides: () => mcpPermissions.snapshot(), abortController, onSpawn }, sdk);
       if (built.options.debug) { diagnosticLog = createDiagnosticLog({ onSummary: rest.onDiagnosticSummary }); built.options.debugFile = diagnosticLog.file; }
       const baseMcpServers = built.baseMcpServers;
-      const options = await prepareRuntimeOptions(built.options, onSpawn, onRuntimePrepared);
+      const options = await prepareRuntimeOptions(built.options, sdk, onSpawn, onRuntimePrepared);
+      preparedOptions = options;
       const mapMcpServers = runtimeMcpMappers.get(options) || (servers => servers);
       runtimeMapper = mapMcpServers;
       const inputId = userMessageId || randomUUID();
@@ -633,7 +774,7 @@ function runOneShot({ prompt, files, onEvent, userMessageId, onUsage, onRuntimeP
               emit({ type: 'system', subtype: 'relay_mcp_status', phase: 'settled', ...status });
             }
             if (abortController.signal.aborted) return;
-            const content = await prepareAttachmentContent(prompt, attachments, { environment: options.env && options.env.RELAY_AGENT_ENVIRONMENT });
+            const content = await prepareAttachmentContent(prompt, attachments, { environment: options.env && options.env.RELAY_AGENT_ENVIRONMENT, referenceManifest });
             if (abortController.signal.aborted) return;
             yield {
               type: 'user',
@@ -659,7 +800,8 @@ function runOneShot({ prompt, files, onEvent, userMessageId, onUsage, onRuntimeP
         }
       })();
       try {
-        terminal = await consumeOneShotMessages(guardedMessages, emit, { userMessageId: inputId });
+        terminal = await consumeOneShotMessages(guardedMessages, emit, { userMessageId: inputId, signal: abortController.signal,
+          stopTask: typeof query.stopTask === 'function' ? id => query.stopTask(id) : undefined });
         terminalError = oneShotTerminalError(terminal);
         if (terminalError) exitCode = -1;
       } catch (error) {
@@ -691,13 +833,16 @@ function runOneShot({ prompt, files, onEvent, userMessageId, onUsage, onRuntimeP
 // ── 常驻会话 ──
 // 对应原来的 spawnLiveSession：一个进程服务多轮，避免每轮重连 MCP。
 // SDK 的流式输入要一个 AsyncIterable，这里用一个「推送队列」把它转成命令式的 push(text)。
-function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntimePrepared, ...rest }) {
+function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntimePrepared, onPromptSubmit, ...rest }) {
   const inputResponses = new LiveInputResponse();
   const mcpPermissions = new McpPermissionOverrides(rest.mcpPermissionOverrides);
   const observeUsage = createUsageObserver(onUsage, { inheritedCounters: !!rest.sessionId });
   const abortController = new AbortController();
   let child = null;
   let queryInstance = null;
+  let preparedOptions;
+  let compactionInputs, routeWindow = null;
+  let runtimeUpdates = Promise.resolve();
   const retryGuard = new SdkRetryGuard({
     interrupt: () => {
       queue.length = 0;
@@ -730,13 +875,14 @@ function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntim
       if (closed) return;
       if (queue.length) {
         await ready();
+        await runtimeUpdates;
         // A manual stop may clear the local queue while initialization waits.
         const queued = queue.shift();
         if (!queued) continue;
-        const { files, ...message } = queued;
+        const { files, referenceManifest, ...message } = queued;
         const generation = inputGeneration;
         try {
-          message.message.content = await prepareAttachmentContent(message.message.content[0].text, files, { environment: inputEnvironment });
+          message.message.content = await prepareAttachmentContent(message.message.content[0].text, files, { environment: inputEnvironment, referenceManifest });
         } catch (error) {
           if (closed) return;
           if (generation !== inputGeneration || retryGuard.pendingError) continue;
@@ -796,6 +942,14 @@ function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntim
     return query[method](...args);
   };
 
+  // Model and compaction changes affect the same Query. Finish both before the
+  // next prompt or runtime change, including when a UI control times out.
+  const updateRuntime = operation => {
+    const update = runtimeUpdates.then(ready).then(operation);
+    runtimeUpdates = update.catch(() => {});
+    return update;
+  };
+
   let mapLiveMcpServers = servers => servers;
   const mcpControlQueue = new McpControlQueue();
   const mcpControl = (method, ...args) => {
@@ -828,7 +982,9 @@ function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntim
     return result;
   });
   const mcpReadiness = new LiveMcpReadiness({
-    whenIdle: () => mcpControlQueue.whenIdle(),
+    // Startup can await route settings before adopting the initial MCP
+    // registry. Inspect that registry before deciding whether to replace it.
+    whenIdle: () => queryReady.then(() => mcpControlQueue.whenIdle()),
     setMcpServers: applyMcpServers,
     mcpServerStatus: () => mcpControl('mcpServerStatus'),
     reconnectMcpServer: (name) => mcpControl('reconnectMcpServer', name),
@@ -853,35 +1009,39 @@ function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntim
       return { exitCode, nativeExitCode: native.exitCode, error: error || null };
     },
   });
-  const finish = native => closure.finish(native);
+  const finish = async native => { await closeModelRouter(preparedOptions); return closure.finish(native); };
 
   const session = {
     get pid() { return child ? (child.relayProcessTree ? child.sdkPid : child.pid) : null; },
+    get usesTopLevelToolDefinitions() { return compactionInputs?.settings?.env?.CLAUDE_CODE_INLINE_TOOLS === '0'; },
     // 投递一轮用户输入。SDK 侧会把它作为 user 消息喂给常驻进程。
     push(text, metadata = {}) {
       if (!execution.beforePush(text, metadata)) return false;
       return enqueueInput(text, {
         ...(metadata && metadata.uuid ? { uuid: metadata.uuid } : {}),
         ...(metadata && metadata.files ? { files: metadata.files } : {}),
+        ...(metadata && metadata.referenceManifest ? { referenceManifest: metadata.referenceManifest } : {}),
         ...(['now', 'next', 'later'].includes(metadata && metadata.priority) ? { priority: metadata.priority } : {}),
       });
     },
     // 回收时撤回本地未发送内容，并通过 AbortController 结束 Query。只停当前轮用 interrupt。
-    kill() {
+    kill({ drainSessionWrites = false } = {}) {
       inputResponses.close();
-      // Observe the actual child even if the Query is stuck or already closed.
-      // A repeated stop may retry a native signal that previously failed.
-      nativeProcess.stop().then(finish);
+      const drain = drainSessionWrites && !closed && queryInstance;
       if (!closed) {
         observeUsage.stop();
         retryGuard.cancel();
         closed = true;
         execution.close();
         queue.length = 0;
-        wake();
+        wake(); // Ending the input iterator lets an idle CLI flush its session.
       }
+      if (drain) {
+        const timer = setTimeout(() => session.kill(), SESSION_EXIT_GRACE_MS);
+        return closure.whenClosed().finally(() => clearTimeout(timer));
+      }
+      nativeProcess.stop().then(finish);
       try { abortController.abort(); } catch (_) {}
-      // Release admission only after the captured OS process actually exits.
       return closure.whenClosed();
     },
     whenClosed() { return closure.whenClosed(); },
@@ -907,7 +1067,13 @@ function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntim
       execution.mode = { kind: 'goal' }; execution.goalMayExist = true; execution.knownGoal = true; execution.goalCondition = condition;
     },
     getContextUsage(options = { detail: 'summary' }) { return control('getContextUsage', options); },
-    supportedModels() { return control('supportedModels'); },
+    async supportedModels() {
+      const models = await control('supportedModels');
+      const internal = runtimeModelRouters.get(preparedOptions)?.auxiliaryModel;
+      const internalBase = internal?.replace(/(?:\[1m\])+$/i, '');
+      return internal && Array.isArray(models) ? models.filter(item => ![item.value, item.resolvedModel]
+        .some(value => typeof value === 'string' && value.replace(/(?:\[1m\])+$/i, '') === internalBase)) : models;
+    },
     supportedCommands() { return control('supportedCommands'); },
     readFile(file, options) { return control('readFile', file, options); },
     initializationResult() { return control('initializationResult'); },
@@ -920,8 +1086,39 @@ function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntim
     }); },
     stopTask(taskId) { return control('stopTask', taskId); },
     backgroundTasks(toolUseId) { return control('backgroundTasks', toolUseId); },
-    setModel(model) { return control('setModel', model); },
-    applyFlagSettings(settings) { return control('applyFlagSettings', validateFlagSettings(settings)); },
+    setModel(model) {
+      return updateRuntime(async query => {
+        const inputs = { ...compactionInputs, model };
+        const window = await routeAutoCompactWindow(inputs, await loadSdk());
+        const changed = window !== routeWindow;
+        if (changed) await query.applyFlagSettings({ autoCompactWindow: window });
+        try {
+          const result = await query.setModel(model);
+          compactionInputs = inputs;
+          routeWindow = window;
+          runtimeModelRouters.get(preparedOptions)?.setPrimaryModel(model);
+          return result;
+        } catch (error) {
+          if (changed) {
+            try { await query.applyFlagSettings({ autoCompactWindow: routeWindow }); }
+            catch { session.kill(); }
+          }
+          throw error;
+        }
+      });
+    },
+    applyFlagSettings(settings) {
+      const flags = validateFlagSettings(settings);
+      if (!Object.hasOwn(flags, 'autoCompactEnabled')) return control('applyFlagSettings', flags);
+      return updateRuntime(async query => {
+        const inputs = { ...compactionInputs, settings: { ...compactionInputs.settings, ...flags } };
+        const window = await routeAutoCompactWindow(inputs, await loadSdk());
+        const result = await query.applyFlagSettings(window === routeWindow ? flags : { ...flags, autoCompactWindow: window });
+        compactionInputs = inputs;
+        routeWindow = window;
+        return result;
+      });
+    },
     reloadSkills() { return control('reloadSkills'); },
     rewindFiles(userMessageId, options) { return control('rewindFiles', userMessageId, options || {}); },
     // MCP 控制通道：只在流式 Query 中可用。Relay 主进程通过这些方法做状态查询和
@@ -952,11 +1149,25 @@ function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntim
       const onSpawn = (c) => { child = c; nativeProcess.attach(c); };
       const built = buildMcpSessionOptions({ ...rest, mcpPermissionOverrides: () => mcpPermissions.snapshot(), executionModeState: () => execution.mode,
         abortController, onSpawn }, sdk);
+      // Retain the caller's settings and host paths before launch overlays the
+      // route default and the WSL adapter translates the Query options.
+      const { model, settings, env, cwd, settingSources } = built.options;
+      compactionInputs = { model, settings, env, cwd, settingSources };
       if (built.options.debug) { diagnosticLog = createDiagnosticLog({ onSummary: rest.onDiagnosticSummary }); built.options.debugFile = diagnosticLog.file; }
-      const options = await prepareRuntimeOptions(built.options, onSpawn, info => {
+      const options = await prepareRuntimeOptions(built.options, sdk, onSpawn, info => {
         if (!closed && !abortController.signal.aborted && typeof onRuntimePrepared === 'function') onRuntimePrepared(info);
       });
+      preparedOptions = options;
+      if (settings.autoCompactWindow == null) routeWindow = options.settings.autoCompactWindow ?? null;
       inputEnvironment = options.env && options.env.RELAY_AGENT_ENVIRONMENT || 'native';
+      const submitHooks = [];
+      if (typeof onPromptSubmit === 'function') submitHooks.push(async input => { onPromptSubmit(input); return {}; });
+      if (process.platform === 'win32' && inputEnvironment === 'native') submitHooks.push(windowsLongTaskInstructions);
+      if (submitHooks.length) {
+        options.hooks = { ...options.hooks, UserPromptSubmit: [
+          ...(options.hooks?.UserPromptSubmit || []), { hooks: submitHooks },
+        ] };
+      }
       retryGuard.enabled = options.env.CLAUDE_CODE_RETRY_WATCHDOG === '1';
       mapLiveMcpServers = runtimeMcpMappers.get(options) || (servers => servers);
       // Replay acknowledgements expose the UUID of consumed/absorbed input.
@@ -1017,30 +1228,53 @@ function createLiveSession({ onMessage, onExit, onUsage, onInitialized, onRuntim
 // 不挂 MCP、不授权额外目录 —— 它们本就不该触发工具或 Agent。
 function runText({
   prompt, cwd, model, timeoutMs = 30000, permissionMode = 'default', tools = [],
-  additionalDirectories, canUseTool, runtimeEnv, onUsage, runtimePolicy,
+  additionalDirectories, canUseTool, beforeSkillWrite, skillGenerationEnvironment, runtimeEnv, auxiliaryRuntime, onUsage, runtimePolicy, awaitProcessExit = false,
 }) {
   const observeUsage = createUsageObserver(onUsage);
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const abortController = new AbortController();
+    const supervisor = awaitProcessExit ? processSupervisor() : null;
+    const onSpawn = supervisor ? child => supervisor.attach(child) : undefined;
     let text = '';
+    let preparedOptions, textQuery;
     let settled = false;
-    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const finish = async () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { textQuery?.close?.(); } catch (_) {}
+      try {
+        if (supervisor) {
+          supervisor.markSpawnSettled();
+          await supervisor.stop();
+        }
+      } catch (error) {
+        reject(error);
+        return;
+      } finally {
+        try { await closeModelRouter(preparedOptions); }
+        catch (error) { console.warn('[sdk] 关闭模型路由失败: %s', error.message); }
+        observeUsage.close();
+      }
+      resolve(text.trim());
+    };
     const timer = setTimeout(() => {
       observeUsage.stop();
       try { abortController.abort(); } catch (_) {}
-      finish(text.trim());
+      void finish();
     }, timeoutMs);
     if (timer.unref) timer.unref();
 
     (async () => {
       try {
-        const { query } = await loadSdk();
+        const sdk = await loadSdk();
         const options = {
           cwd,
           settingSources: runtimePolicy?.settingSources || ['user'],
           persistSession: false,
           // Title generation and staged skill review never require inherited MCP.
           strictMcpConfig: true, mcpServers: {},
+          mcpServersDelivery: 'initialize',
           permissionMode,
           abortController,
           disallowedTools: ['AskUserQuestion'],
@@ -1049,15 +1283,27 @@ function runText({
           settings: buildRelayRuntimeSettings(runtimePolicy, model, runtimeEnv),
         };
         if (permissionMode === 'bypassPermissions') options.allowDangerouslySkipPermissions = true;
-        if (typeof canUseTool === 'function') options.canUseTool = canUseTool;
+        if (typeof canUseTool === 'function') options.canUseTool = skillPermissionGuard(canUseTool, skillGenerationEnvironment, cwd);
+        if (beforeSkillWrite) options.hooks = { PreToolUse: [skillWriteHook(beforeSkillWrite, skillGenerationEnvironment, cwd)] };
         // tools: [] 表示「只做文本生成，禁止调用任何工具」（原来的 `--tools ''`）
         if (Array.isArray(tools)) options.tools = tools;
         if (Array.isArray(additionalDirectories) && additionalDirectories.length) {
           options.additionalDirectories = additionalDirectories;
         }
         if (typeof model === 'string' && model.trim()) options.model = model.trim();
-        const preparedOptions = await prepareRuntimeOptions(options);
-        const textQuery = query({ prompt, options: preparedOptions });
+        applyToolDefinitionCompatibility(options);
+        if (onSpawn) options.spawnClaudeCodeProcess = managedSdkSpawner(onSpawn);
+        if (auxiliaryRuntime) runtimeAuxiliaryRoutes.set(options, { auxiliaryRuntime });
+        preparedOptions = await prepareRuntimeOptions(options, sdk, onSpawn);
+        if (settled) { await closeModelRouter(preparedOptions); return; }
+        if (supervisor) {
+          const spawn = preparedOptions.spawnClaudeCodeProcess;
+          preparedOptions.spawnClaudeCodeProcess = args => {
+            if (settled || abortController.signal.aborted) throw new Error('技能回看已结束');
+            return spawn(args);
+          };
+        }
+        textQuery = sdk.query({ prompt, options: preparedOptions });
         observeUsage.attach(textQuery);
         for await (const msg of textQuery) {
           observeUsage(msg);
@@ -1066,23 +1312,25 @@ function runText({
           } else if (msg.type === 'result' && !text && typeof msg.result === 'string') {
             text = msg.result;
           }
+          if (awaitProcessExit && msg.type === 'result') {
+            void finish();
+            return;
+          }
         }
+        await finish();
       } catch (e) {
         if (!abortController.signal.aborted) console.error('[sdk] runText 出错: %s', e && e.message);
-      } finally {
-        observeUsage.close();
-        clearTimeout(timer);
-        finish(text.trim());
+        await finish();
       }
     })();
   });
 }
 
-async function runStructured({ prompt, cwd, model, runtimeEnv, schema, validate, timeoutMs = 30000, onUsage, runtimePolicy, signal, maxTurns }) {
+async function runStructured({ prompt, cwd, model, runtimeEnv, auxiliaryRuntime, schema, validate, timeoutMs = 30000, onUsage, runtimePolicy, signal, maxTurns }) {
   if (!schema || typeof validate !== 'function') throw new Error('结构化调用需要 schema 和本地校验器');
   const abortController = new AbortController();
   const observe = createUsageObserver(onUsage);
-  let query, queryClosed = false, rejectCanceled;
+  let query, preparedOptions, queryClosed = false, rejectCanceled;
   const canceled = new Promise((_, reject) => { rejectCanceled = reject; });
   canceled.catch(() => {});
   const cancelError = () => Object.assign(new Error('结构化调用已取消或超时'), { name: 'AbortError', code: 'ABORT_ERR' });
@@ -1106,7 +1354,7 @@ async function runStructured({ prompt, cwd, model, runtimeEnv, schema, validate,
     return await Promise.race([(async () => {
       const sdk = await loadSdk();
       checkCanceled();
-      const built = buildOptions({ cwd, model, runtimeEnv, runtimePolicy, includeRelayInstructions: false,
+      const built = buildOptions({ cwd, model, runtimeEnv, auxiliaryRuntime, runtimePolicy, includeRelayInstructions: false,
         abortController, tools: [], disallowAskUserQuestion: true,
         canUseTool: async (name, input) => name === 'StructuredOutput'
           ? { behavior: 'allow', updatedInput: input }
@@ -1116,11 +1364,15 @@ async function runStructured({ prompt, cwd, model, runtimeEnv, schema, validate,
       // generation without changing discovery for normal conversation Queries.
       built.strictMcpConfig = true;
       built.mcpServers = {};
+      // This query only emits StructuredOutput. Keep gateway tool-search
+      // placeholders out of its schema along with the external MCP tools.
+      built.env.ENABLE_TOOL_SEARCH = 'false';
       built.hooks = { ...built.hooks, PreToolUse: [{ hooks: [async input => input.tool_name === 'StructuredOutput' ? {} : {
         hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
           permissionDecisionReason: '结构化辅助调用不执行其他工具。' },
       }] }] };
-      const options = await prepareRuntimeOptions(built);
+      const options = await prepareRuntimeOptions(built, sdk);
+      preparedOptions = options;
       checkCanceled();
       options.persistSession = false;
       if (Number.isInteger(maxTurns) && maxTurns > 0) options.maxTurns = Math.min(16, maxTurns);
@@ -1139,6 +1391,7 @@ async function runStructured({ prompt, cwd, model, runtimeEnv, schema, validate,
     observe.close();
     clearTimeout(timer);
     closeQuery();
+    await closeModelRouter(preparedOptions);
   }
 }
 

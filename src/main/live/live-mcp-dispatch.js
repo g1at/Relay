@@ -12,7 +12,7 @@ const PREPARATION_ERROR_CODES = new Set([
   'MCP_PREPARE_SUPERSEDED',
 ]);
 
-function dispatchLiveInput({ session, jobId, prompt, files, prepareInput, loadServers, isSessionCurrent, onStatus, onFailure, onTiming }) {
+function dispatchLiveInput({ session, jobId, prompt, files, referenceManifest, prepareInput, loadServers, isSessionCurrent, onStatus, onFailure, onTiming }) {
   const startedAt = Date.now();
   const timing = {};
   const attachments = snapshotAttachments(files);
@@ -93,7 +93,8 @@ function dispatchLiveInput({ session, jobId, prompt, files, prepareInput, loadSe
     // Unstamped/older producers must not trigger an eager reconnect as fallback.
     const responseReady = !result.ok && !result.canceled && typeof session.child.whenInputResponse === 'function'
       ? session.child.whenInputResponse(jobId, { signal: pending.controller.signal }) : null;
-    if (!session.child.push(preparedPrompt, { uuid: jobId, ...(preparedFiles.length ? { files: preparedFiles } : {}) })) throw new Error('输入未能发送，请重试');
+    if (!session.child.push(preparedPrompt, { uuid: jobId, ...(preparedFiles.length ? { files: preparedFiles } : {}),
+      ...(referenceManifest && !preparedInput?.referenceManifestSent ? { referenceManifest } : {}) })) throw new Error('输入未能发送，请重试');
     if (session.pendingInput === pending) session.pendingInput = null;
     try { if (typeof onTiming === 'function') onTiming({ ...timing, totalMs: Date.now() - startedAt }); } catch (_) {}
     if (responseReady) {

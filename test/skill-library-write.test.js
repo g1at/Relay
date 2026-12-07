@@ -32,14 +32,22 @@ function fixture(t) {
   fs.mkdirSync(skillsDir); fs.mkdirSync(agentsDir);
   const host = new SkillMaintenanceHost({ skillsDir, stateDir: path.join(root, 'maintenance'),
     schedulesFile: path.join(root, 'schedules.json'), draftsDir: path.join(root, 'drafts') });
-  const handlers = new Map(), gates = [], reloads = [], models = [];
+  const handlers = new Map(), gates = [], reloads = [], models = [], reconciled = [];
   let inGate = false;
   const context = {
-    fs, path, Buffer, console: { log() {}, warn() {}, error() {} },
+    fs, path, Buffer, setImmediate, applicationWindows: { isQuitting: false },
+    console: { log() {}, warn() {}, error() {} }, broadcastSkillDraftEvent() {},
     SKILLS_DIR: skillsDir, AGENTS_DIR: agentsDir,
     SKILL_USAGE_FILE: () => path.join(skillsDir, '.usage.json'),
     SKILL_ARCHIVE_DIR: () => path.join(skillsDir, '.archive'),
-    skillDraftService: { runExclusive(write) { return new Promise((resolve, reject) => gates.push({ write, resolve, reject })); } },
+    skillDraftService: {
+      runExclusive(write) { return new Promise((resolve, reject) => gates.push({ write, resolve, reject })); },
+      listSummaries() {
+        assert.equal(inGate, false);
+        return ['guide', 'other'].map(skillName => ({ skillName, id: skillName + '-draft' }));
+      },
+      reconcileCandidates(ids) { reconciled.push(...ids); },
+    },
     ipcMain: { handle(name, callback) { handlers.set(name, callback); } },
     getSkillMaintenanceHost: () => host,
     skillMaintenanceOwnership: () => ({ verified: false }),
@@ -54,6 +62,7 @@ function fixture(t) {
     },
   };
   vm.createContext(context);
+  vm.runInContext(source.slice(source.indexOf('const changedSkillPackages'), source.indexOf("require('./skills/skill-draft-ipc').register")), context);
   for (const name of ['withSkillLibraryWrite', 'managedDataItem', 'parseFrontmatter', 'parseSkillPresentationYaml',
     'skillBodyPresentation', 'listSkillNames', 'readSkillUsage', 'writeSkillUsage',
     'writeRelaySkillPresentation', 'generateRelaySkillPresentation']) vm.runInContext(declaration(name), context);
@@ -77,7 +86,7 @@ function fixture(t) {
     finally { inGate = false; }
     await turn();
   };
-  return { root, skillsDir, agentsDir, host, context, gates, reloads, models, skill, release,
+  return { root, skillsDir, agentsDir, host, context, gates, reloads, models, reconciled, skill, release,
     call: (name, args) => handlers.get(name)({}, args),
     generated: directory => context.generateRelaySkillPresentation(directory),
     yaml: directory => path.join(directory, 'agents', 'relay.yaml'),
@@ -94,6 +103,7 @@ test('actual skill editing waits for library admission while agent editing remai
   assert.equal((await h.call('data:writeItem', { kind: 'agent', key: 'helper.md', content: 'Edited agent' })).ok, true);
   assert.equal(fs.readFileSync(path.join(h.agentsDir, 'helper.md'), 'utf8'), 'Edited agent'); assert.equal(h.gates.length, 1);
   await h.release(); assert.equal((await pending).ok, true); assert.equal(fs.readFileSync(file, 'utf8'), body('Edited'));
+  assert.deepEqual(h.reconciled, ['guide-draft']);
   assert.ok(h.host.activity('guide').lastEditedAt);
 });
 

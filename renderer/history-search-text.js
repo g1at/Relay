@@ -21,7 +21,7 @@
   function savedAssistant(turn) {
     let text;
     if (turn?.output && typeof turn.output === 'object' && Object.hasOwn(turn.output, 'final')) {
-      text = turn.output.status === 'complete' && typeof turn.output.final === 'string' ? turn.output.final : '';
+      text = Output.displayText(turn.output);
     } else if (!turn?.output && Array.isArray(turn?.chat) && turn.chat.length) text = '';
     else text = string(turn?.assistant);
     return oldNotices.has(text) ? '（任务已结束，但未取得可恢复的最终回复。可以重新发送请求。）' : text;

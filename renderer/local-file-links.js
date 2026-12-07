@@ -38,94 +38,72 @@
   function install(container, initialOptions = {}) {
     if (!container?.ownerDocument) return null;
     if (installed.has(container)) { const current = installed.get(container); current.setOptions(initialOptions); current.decorate(); return current; }
-    const document = container.ownerDocument, links = new WeakMap(), presentations = new WeakMap();
+    const document = container.ownerDocument, links = new WeakMap();
     let options = initialOptions, menu = null, menuAnchor = null;
+    const resultRows = root?.RelayDeliveryLinkRows?.create({ parse, hrefFor(link) {
+      const href = link.getAttribute('href');
+      return href === '#' ? links.get(link)?.href || href : href;
+    } });
     const value = item => typeof item === 'function' ? item() : item;
     function request(href) {
       const context = value(options.context) || root?.relayConversationWorkspace?.() || null;
       return { href, context: context ? { ...context } : null, ...(value(options.basePath) ? { basePath: value(options.basePath) } : {}) };
     }
     function report(error) { const message = error?.message || String(error || '无法打开此文件'); if (options.onError) options.onError(message); }
-    function standalone(link, parsed) {
-      if (parsed.line || options.cards === false || options.cards !== true && !link.closest('.message.assistant')) return false;
-      const block = link.closest('p,h1,h2,h3,h4,h5,h6,li');
-      if (!block || !container.contains(block)) return false;
-      const onlyLink = node => node === link || (node.nodeType === 3 ? !node.textContent.trim()
-        : node.nodeType === 1 && /^(P|H[1-6]|LI|STRONG|EM|SPAN|S|DEL)$/.test(node.tagName)
-          && node.childNodes.length > 0 && [...node.childNodes].every(onlyLink));
-      return onlyLink(block);
-    }
-    function turnArtifact(link, parsed) {
-      if (!parsed || parsed.line !== null || link.closest('.turn-deliverables')
-          || typeof options.resolveTurnArtifact !== 'function') return null;
-      try {
-        const reference = options.resolveTurnArtifact(link, parsed);
-        const keys = ['conversationId', 'runId', 'turnTs', 'itemId'];
-        if (!reference || !keys.every(key => typeof reference[key] === 'string' && reference[key].length > 0
-            && reference[key].length <= 512 && !/[\u0000-\u001f\u007f]/.test(reference[key]))) return null;
-        const resolved = Object.fromEntries(keys.map(key => [key, reference[key]]));
-        resolved.pending = reference.pending === true;
-        resolved.label = typeof reference.label === 'string' && reference.label.trim() && reference.label.length <= 200
-          && !/[\u0000-\u001f\u007f]/.test(reference.label) ? reference.label : '查看本轮成果';
-        return resolved;
-      } catch (_) { return null; }
-    }
-    function restoreLink(link, record) {
-      link.replaceChildren(...record.nodes.map(node => node.cloneNode(true)));
-      link.classList.remove('relay-file-card', 'relay-turn-artifact-reference');
-      link.removeAttribute('aria-label');
-    }
     function decorateLink(link) {
-      if (link.closest('pre') || link.closest('code')) return;
-      const attribute = link.getAttribute('href');
-      const href = links.has(link) && attribute === '#' ? links.get(link) : attribute;
+      if (link.closest('pre,code')) return;
+      const attribute = link.getAttribute('href'), previous = links.get(link);
+      const href = previous && attribute === '#' ? previous.href : attribute;
       const parsed = parse(href);
-      let record = presentations.get(link);
+      // Only host-rendered results use a card. Markdown keeps its own label
+      // and layout throughout streaming, finalization and history replay.
+      const card = !!parsed && !!link.closest('.turn-deliverables-list');
+      const location = card && link.dataset.deliverableLocation;
+      if (previous && parsed && previous.href === href && previous.card === card
+          && previous.location === location && (!previous.icon || link.contains(previous.icon))) return;
+      if (previous) {
+        previous.icon?.remove();
+        if (previous.card) {
+          link.replaceChildren(...previous.children);
+          link.classList.remove('relay-file-card');
+          link.removeAttribute('aria-label');
+        }
+        if (previous.title === null) link.removeAttribute('title'); else link.title = previous.title;
+        links.delete(link);
+      }
       if (!parsed) {
-        if (record) {
-          restoreLink(link, record); links.delete(link); presentations.delete(link);
-          link.classList.remove('relay-local-file-link'); link.removeAttribute('data-relay-file-link');
-          if (record.title) link.title = record.title; else link.removeAttribute('title');
+        if (previous) {
+          link.classList.remove('relay-local-file-link');
+          link.removeAttribute('data-relay-file-link');
         }
         return;
       }
-      if (!record) {
-        record = { nodes: [...link.childNodes].map(node => node.cloneNode(true)), label: link.textContent.trim(), title: link.getAttribute('title'), key: null };
-        presentations.set(link, record);
-      }
-      const reference = turnArtifact(link, parsed), card = !reference && standalone(link, parsed);
-      const key = JSON.stringify([href, card, reference]);
-      record.reference = reference;
-      if (record.key === key) return;
-      record.key = key;
-      links.set(link, href);
+      const record = { href, card, location, title: link.getAttribute('title') };
+      links.set(link, record);
       if (attribute !== '#') link.setAttribute('href', '#');
       link.setAttribute('data-relay-file-link', ''); link.classList.add('relay-local-file-link');
-      link.title = `${parsed.path}${parsed.line ? `:${parsed.line}` : ''}`;
-      restoreLink(link, record);
-      if (reference && !reference.pending) {
-        link.textContent = reference.label; link.classList.add('relay-turn-artifact-reference');
-        link.setAttribute('aria-label', reference.label); return;
-      }
+      link.title = parsed.path + (parsed.line ? ':' + parsed.line : '');
       const types = root?.relayWorkspaceFileTypes || root?.relayFileTypes;
       const directory = /[\\/]$/.test(parsed.path);
-      const info = types?.describe?.(parsed.path, { directory }) || { label: '文件' };
       const icon = types?.createIcon?.(parsed.path, { directory, className: 'relay-local-file-icon' });
+      record.icon = icon;
       if (!card) { if (icon) link.prepend(icon); return; }
+      record.children = [...link.childNodes];
+      const label = link.textContent.trim();
       const parts = parsed.path.replace(/\\/g, '/').replace(/\/+$/, '').split('/');
-      const name = parts.pop() || record.label || parsed.path;
-      const parent = parts.filter(Boolean).slice(-2).join(' / ');
-      const alias = record.label && record.label !== name && !/[\\/]/.test(record.label) ? record.label : '';
+      const name = parts.pop() || label || parsed.path;
+      const parent = location || parts.filter(Boolean).slice(-2).join(' / ');
+      const alias = label && label !== name && !/[\\/]/.test(label) ? label : '';
       const span = (className, text) => { const node = document.createElement('span'); node.className = className; if (text) node.textContent = text; return node; };
       const badge = span('relay-file-card-icon'); if (icon) badge.append(icon);
       const content = span('relay-file-card-content');
-      content.append(span('relay-file-card-name', name), span('relay-file-card-meta', [info.label === 'Markdown' ? 'Markdown 文档' : info.label, alias || parent].filter(Boolean).join(' · ')));
-      const action = span('relay-file-card-action', directory ? '打开' : '预览'); action.setAttribute('aria-hidden', 'true');
+      content.append(span('relay-file-card-name', name), span('relay-file-card-meta', [alias, parent].filter(Boolean).join(' · ')));
+      const action = span('relay-file-card-action'); action.setAttribute('aria-hidden', 'true');
       const arrow = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       arrow.setAttribute('viewBox', '0 0 16 16'); arrow.setAttribute('fill', 'none'); arrow.setAttribute('stroke', 'currentColor'); arrow.setAttribute('stroke-width', '1.5');
       arrow.innerHTML = '<path d="M3 8h10M9 4l4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/>';
       action.append(arrow); link.replaceChildren(badge, content, action); link.classList.add('relay-file-card');
-      link.setAttribute('aria-label', `${directory ? '打开文件夹' : '预览文件'}：${name}${alias ? `，${alias}` : ''}`);
+      link.setAttribute('aria-label', [`${directory ? '打开文件夹' : '预览文件'}：${name}`, alias, parent].filter(Boolean).join('，'));
     }
     function decorateScope(node) {
       if (node.nodeType !== 1 || node.closest?.('.relay-file-card,.relay-local-file-icon') && !node.matches?.('a[href]')) return;
@@ -140,8 +118,9 @@
     function selected(event) {
       const link = event.target?.closest?.('a');
       if (!link || !container.contains(link)) return null;
-      if (!links.has(link)) decorateLink(link);
-      return links.has(link) ? { link, href: links.get(link) } : null;
+      decorateLink(link);
+      const record = links.get(link);
+      return record ? { link, href: record.href } : null;
     }
     function closeMenu(restore = false) {
       menu?.remove(); menu = null;
@@ -155,16 +134,6 @@
       event.preventDefault(); event.stopImmediatePropagation();
       closeMenu();
       try {
-        // Ownership can change after a snapshot update or a conversation switch.
-        // Recheck immediately before navigation; never reuse a stale target.
-        decorateLink(item.link);
-        const reference = presentations.get(item.link)?.reference;
-        if (reference && !reference.pending) {
-          if (typeof options.navigateTurnArtifact !== 'function') throw new Error('本轮成果暂不可用。');
-          const result = await options.navigateTurnArtifact({ ...reference }, item.link);
-          if (result === false || result?.ok === false) throw new Error(result?.error || '本轮成果暂不可用。');
-          return;
-        }
         const input = request(item.href);
         const preview = options.preview || root?.relayWorkspacePanel?.openFileLink;
         if (typeof preview !== 'function') throw new Error('此窗口暂不支持文件预览，请在主窗口中打开。');
@@ -219,21 +188,27 @@
     root?.addEventListener('relay:conversation-changed', contextChanged);
     const observer = typeof root?.MutationObserver === 'function' ? new root.MutationObserver(records => {
       for (const record of records) {
-        if (record.type === 'attributes') { if (record.target.matches?.('a[href]')) decorateLink(record.target); }
+        if (record.type === 'attributes') { if (record.target.matches?.('a')) decorateLink(record.target); }
         else for (const node of record.addedNodes) decorateScope(node);
-        // A streamed paragraph can gain text after its link was inserted. Keep
-        // that reference inline once it is no longer a standalone deliverable.
-        const block = (record.target.nodeType === 1 ? record.target : record.target.parentElement)?.closest?.('p,h1,h2,h3,h4,h5,h6,li');
-        if (block && container.contains(block)) for (const link of block.querySelectorAll('a[data-relay-file-link]')) decorateLink(link);
+        if (record.type === 'childList' && record.target.matches?.('a[data-relay-file-link]')) decorateLink(record.target);
       }
     }) : null;
-    observer?.observe(container, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href'] });
-    const api = { decorate, setOptions(next) { options = next || {}; }, destroy() {
-      closeMenu(); observer?.disconnect(); installed.delete(container);
-      container.removeEventListener('click', activate, true); container.removeEventListener('auxclick', activate, true); container.removeEventListener('contextmenu', showMenu, true);
-      document.removeEventListener('keydown', key, true); document.removeEventListener('pointerdown', outside, true);
-      root?.removeEventListener('relay:conversation-changed', contextChanged);
-    } };
+    observer?.observe(container, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'data-deliverable-location'] });
+    const api = {
+      decorate,
+      setOptions(next) { options = next || {}; },
+      setResultFiles(body, snapshot, cwd, focusFile) {
+        if (body && container.contains(body)) resultRows?.set(body, snapshot, cwd, focusFile);
+        else resultRows?.clear(body);
+      },
+      clearResultFiles(body) { resultRows?.clear(body); },
+      destroy() {
+        closeMenu(); observer?.disconnect(); resultRows?.destroy(); installed.delete(container);
+        container.removeEventListener('click', activate, true); container.removeEventListener('auxclick', activate, true); container.removeEventListener('contextmenu', showMenu, true);
+        document.removeEventListener('keydown', key, true); document.removeEventListener('pointerdown', outside, true);
+        root?.removeEventListener('relay:conversation-changed', contextChanged);
+      },
+    };
     installed.set(container, api); decorate(); return api;
   }
   return Object.freeze({ parse, install });

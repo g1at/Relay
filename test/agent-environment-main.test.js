@@ -35,3 +35,14 @@ test('real session route only resumes the matching runtime; legacy unmarked hist
   assert.equal(f.context.sessionRouteMatchesProvider(native, wsl), false);
   assert.equal(f.context.sessionRouteMatchesProvider(wsl, { ...wsl }), true);
 });
+
+test('changing only the auxiliary route invalidates the live launch fingerprint without discarding the main session', () => {
+  const f = fixture();
+  const before = { ...f.context.activeRelayProviderRuntime(), routeRevision: 'main:3:aux:fast:1' };
+  const after = { ...before, routeRevision: 'main:3:aux:fast:2' };
+  assert.notEqual(f.context.sessionFingerprint({ providerRuntime: before }), f.context.sessionFingerprint({ providerRuntime: after }));
+  assert.equal(f.context.sessionFingerprint({ providerRuntime: after }), f.context.sessionFingerprint({
+    providerId: after.id, providerRevision: after.revision, routeRevision: after.routeRevision, agentEnvironment: after.agentEnvironment,
+  }));
+  assert.equal(f.context.sessionRouteMatchesProvider(f.context.providerSessionRoute(before), f.context.providerSessionRoute(after)), true);
+});

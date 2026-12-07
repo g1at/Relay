@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { scanPackage } = require('../skills/skill-draft-service');
+const { copyPackage, SkillDraftError } = require('../skills/skill-draft-service');
 
 const text = (value, max = 1000) => typeof value === 'string' ? value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').slice(0, max) : '';
 const name = value => text(value, 160);
@@ -74,29 +74,71 @@ function safeFindings(input) {
       outcome: ['fixed', 'skipped', 'no_change_needed'].includes(item.outcome) ? item.outcome : null }];
   });
 }
+const MAX_SKILL_MARKDOWN = 200000;
+const skillFrontmatter = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?\n)?---[ \t]*(?:\r?\n|$)/;
+
+function proposedSkillMarkdown(proposal, stagedFile, skillName) {
+  const header = `---\nname: ${skillName}\ndescription: ${JSON.stringify(proposal.description)}\n`;
+  if (proposal.edits === undefined) {
+    if (typeof proposal.skillMd !== 'string' || proposal.skillMd.length > MAX_SKILL_MARKDOWN) {
+      throw new Error('技能建议的正文无效');
+    }
+    const match = skillFrontmatter.exec(proposal.skillMd);
+    const body = match ? proposal.skillMd.slice(match[0].length) : proposal.skillMd;
+    return `${header}---\n\n${body}`;
+  }
+
+  if (proposal.kind !== 'improvement' || !Array.isArray(proposal.edits) || !proposal.edits.length || proposal.edits.length > 100) {
+    throw new Error('技能增量建议格式无效');
+  }
+  // The CLI compares edits on LF-normalized text, including on Windows.
+  let markdown = fs.readFileSync(stagedFile, 'utf8').replaceAll('\r\n', '\n');
+  for (const edit of proposal.edits) {
+    if (typeof edit?.old_string !== 'string' || !edit.old_string || typeof edit.new_string !== 'string') {
+      throw new Error('技能增量建议的替换内容无效');
+    }
+    const before = edit.old_string.replaceAll('\r\n', '\n');
+    const after = edit.new_string.replaceAll('\r\n', '\n');
+    const start = markdown.indexOf(before);
+    if (start < 0 || markdown.indexOf(before, start + 1) !== -1) {
+      throw new SkillDraftError('SKILL_EDIT_CONFLICT', '技能编辑原文必须唯一匹配，请重新读取当前 SKILL.md 后再建议修改。');
+    }
+    if (markdown.length - before.length + after.length > MAX_SKILL_MARKDOWN) throw new Error('技能建议超出长度限制');
+    markdown = markdown.slice(0, start) + after + markdown.slice(start + before.length);
+  }
+  // An observable SDK tool input may also carry the materialized SKILL.md.
+  if (proposal.skillMd !== undefined && (typeof proposal.skillMd !== 'string' || proposal.skillMd.replaceAll('\r\n', '\n') !== markdown)) {
+    throw new SkillDraftError('SKILL_EDIT_CONFLICT', '技能建议正文与当前技能的增量修改不一致，请重新读取后再建议修改。');
+  }
+  const match = skillFrontmatter.exec(markdown);
+  if (!match) return `${header}---\n\n${markdown}`;
+  // Keep unrelated metadata such as allowed-tools on an incremental update.
+  const metadata = (match[1] || '').replace(/^(?:name|description):[^\n]*\n(?:(?:[ \t][^\n]*)?\n)*/gm, '');
+  return `${header}${metadata}---\n${markdown.slice(match[0].length)}`;
+}
+
 function stageSkillProposals(input, { service, skillsDir, stagingRoot, sourceRef, onDraft } = {}) {
-  if (!service || !Array.isArray(input?.proposals) || input.proposals.length > 3) throw new Error('技能建议格式无效');
+  if (!service || !Array.isArray(input?.proposals) || !input.proposals.length || input.proposals.length > 3) throw new Error('技能建议格式无效');
   const drafts = [];
   for (const proposal of input.proposals) {
-    const skillName = proposal.kind === 'improvement' ? proposal.target : proposal.name;
+    const skillName = proposal?.kind === 'improvement' ? proposal.target : proposal?.name;
     if (!/^[a-z0-9][a-z0-9-]{0,100}$/.test(skillName || '') || !['new', 'improvement'].includes(proposal.kind)
-        || !proposal.description || proposal.description.length > 1024 || typeof proposal.skillMd !== 'string' || proposal.skillMd.length > 200000) throw new Error('技能建议的名称或内容无效');
+        || typeof proposal.description !== 'string' || !proposal.description || proposal.description.length > 1024) throw new Error('技能建议的名称或内容无效');
     const existing = path.join(skillsDir, skillName);
     if (proposal.kind === 'improvement' && !fs.existsSync(path.join(existing, 'SKILL.md'))) throw new Error('建议修改的技能已不存在');
     if (proposal.kind === 'new' && fs.existsSync(existing)) throw new Error('同名技能已经存在，请改用更新建议');
     const temp = path.join(stagingRoot, crypto.randomUUID());
     try {
-      fs.mkdirSync(temp, { recursive: true });
-      // Preserve resources for an improvement. The draft service validates the
-      // copied tree and detects symlinks/conflicts before publication.
+      fs.mkdirSync(stagingRoot, { recursive: true });
+      let expectedBaseTreeHash = null;
       if (proposal.kind === 'improvement') {
-        scanPackage(existing); // Reject links before writing any copied SKILL.md.
-        fs.cpSync(existing, temp, { recursive: true, dereference: false });
-        scanPackage(temp); // Also catch a directory changed during the copy.
+        expectedBaseTreeHash = copyPackage(existing, temp).treeHash;
+      } else {
+        fs.mkdirSync(temp);
       }
-      const body = proposal.skillMd.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n/, '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
-      fs.writeFileSync(path.join(temp, 'SKILL.md'), `---\nname: ${skillName}\ndescription: ${JSON.stringify(proposal.description)}\n---\n\n${body}`);
-      const draft = service.createDraft({ skillName, stagingDir: temp, sourceRef, note: 'SDK 技能建议，审核后才会发布。' });
+      const stagedFile = path.join(temp, 'SKILL.md');
+      fs.writeFileSync(stagedFile, proposedSkillMarkdown(proposal, stagedFile, skillName));
+      const draft = service.createDraft({ skillName, stagingDir: temp, expectedBaseTreeHash, sourceRef, note: 'SDK 技能建议，审核后才会发布。' });
       drafts.push(draft); onDraft?.(draft);
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   }

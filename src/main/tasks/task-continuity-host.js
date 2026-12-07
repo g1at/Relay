@@ -24,7 +24,7 @@ class TaskContinuityHost {
     const wantsResume = taskContext.inputKind === 'resume';
     const retryOf = taskContext.retryOfRunId;
     if ((wantsResume || retryOf != null) && executionConversationId !== conversationId) throw invalid();
-    let taskRun, logicalPrompt = originalPrompt, saved = null;
+    let taskRun, logicalPrompt = originalPrompt, saved = null, retryReceipt;
     if (retryOf != null) {
       const previous = this.runs.get(retryOf);
       if (!previous || previous.conversationId !== conversationId || !previous.finished || !previous.retryable
@@ -33,6 +33,7 @@ class TaskContinuityHost {
       // A failed attempt is still part of this active segment. Keep its original
       // start and pre-pause total; do not add the failed attempt's duration again.
       taskRun = { ...previous.taskRun };
+      retryReceipt = previous.memoryInstruction;
       logicalPrompt = previous.logicalPrompt;
       previous.retryUsed = true;
     } else {
@@ -67,7 +68,8 @@ class TaskContinuityHost {
       this.runs.delete(first);
       if (this.latest.get(old.conversationId) === first) this.latest.delete(old.conversationId);
     }
-    return { taskRun: { ...taskRun }, logicalPrompt, resumed: wantsResume, retrying: !!retryOf, conversation: saved };
+    return { taskRun: { ...taskRun }, logicalPrompt, resumed: wantsResume, retrying: !!retryOf, conversation: saved,
+      ...(retryReceipt && { retryReceipt }) };
   }
 
   observe(runId, event) {
@@ -85,6 +87,7 @@ class TaskContinuityHost {
       || result?.is_error || result?.subtype && result.subtype !== 'success';
     record.retryable = !!failed && record.sessionGone && !event.aborted
       && !(result?.permission_denials || []).length && !/^aborted_/.test(result?.terminal_reason || '');
+    if (record.retryable && event.memoryInstruction) record.memoryInstruction = event.memoryInstruction;
   }
 }
 

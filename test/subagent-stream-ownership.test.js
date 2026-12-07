@@ -4,6 +4,62 @@ const assert = require('node:assert/strict');
 const { harness, clone, full, stream } = require('./renderer-activity-harness.cjs');
 const activity = require('../renderer/activity-stream');
 const xml = '先激活工具。<tool_call><function=Read><parameter=file_path>fixture</parameter></function></tool_call>';
+test('history only collapses JSON beside the matching SendMessage in a multi-tool frame', () => {
+  const h = harness('plain');
+  const input = { message: 'The draft is ready', summary: 'Draft update', to: 'editor' };
+  const json = JSON.stringify(input);
+  const text = index => ({ type: 'text', index, order: 5 + index / 1000, text: json, full: true, wireUuids: ['frame'] });
+  const tool = index => ({ type: 'tool_use', index, order: 5 + index / 1000, text: '', full: true, wireUuids: ['frame'] });
+  const record = { type: 'tool', sourceMessageId: 'batch', sourceMessageUuids: ['frame'], status: 'success' };
+  const turn = {
+    output: { version: 5, status: 'complete', messages: [{ id: 'batch', parent: '', order: 5, blocks: [text(0), tool(1), text(2), tool(3)] }] },
+    activity: { items: [
+      { ...record, id: 'read', toolName: 'Read', order: 5.001, input: { file_path: 'draft.md' } },
+      { ...record, id: 'send', toolName: 'SendMessage', order: 5.003, input: { ...input, type: 'message', recipient: 'editor' } },
+      { id: 'output::batch:2', type: 'narration', outputOwned: true, result: json, order: 5.002 },
+    ] },
+  };
+  const before = clone(turn);
+  const saved = h.context.activityStateForTurn(turn, { settled: true });
+  assert.deepEqual(clone(saved.items.filter(item => item.type === 'narration').map(item => item.id)), ['output::batch:0']);
+  assert.deepEqual(clone(saved.items.find(item => item.id === 'send').input), turn.activity.items[1].input);
+  assert.deepEqual(turn, before);
+  delete turn.activity.items[1].order;
+  const ambiguous = h.context.activityStateForTurn(turn, { settled: true });
+  assert.equal(ambiguous.items.filter(item => item.type === 'narration').length, 2);
+});
+
+test('v6 history restores multiple tool echoes by call ID and keeps unproven JSON visible', () => {
+  const h = harness('plain');
+  const input = { fields: ['name', 'date'], page: { limit: 3, start: 1 } };
+  const json = '{"page":{"start":1,"limit":3},"fields":["name","date"]}';
+  const names = ['mcp__calendar__list', 'Read', 'mcp__calendar__list', 'Read', 'Read', 'Read'];
+  const readInput = { file_path: 'agenda.md' };
+  const blocks = names.flatMap((_, n) => [
+    { index: 2 * n, type: 'text', text: n === 5 ? JSON.stringify(readInput) : json, full: true, wireUuids: ['shared'] },
+    { index: 2 * n + 1, type: 'tool_use', toolUseId: 'call-' + n, full: true, wireUuids: ['shared'] },
+  ]);
+  const tools = names.map((name, n) => ({
+    id: 'call-' + n, type: 'tool', toolName: name, toolUseId: 'call-' + n,
+    sourceMessageId: 'batch', sourceMessageUuids: ['shared'], status: 'success', input,
+  }));
+  tools[1].input = tools[5].input = readInput;
+  tools[2].contextEpoch = 1;
+  tools[3].sourceMessageUuids = ['unrelated-frame'];
+  tools[4].toolUseId = 'unrelated-call';
+  const turn = {
+    output: { version: 6, status: 'complete', messages: [{ id: 'batch', parent: '', order: 4, blocks }] },
+    activity: { items: tools },
+  };
+  const before = clone(turn);
+  const restored = h.context.activityStateForTurn(turn, { settled: true });
+  assert.deepEqual(clone(restored.items.filter(item => item.type === 'narration').map(item => item.id)), [
+    'output::batch:2', 'output::batch:4', 'output::batch:6', 'output::batch:8',
+  ]);
+  assert.deepEqual(clone(restored.items.filter(item => item.type === 'tool').map(item => item.input)), tools.map(tool => tool.input));
+  assert.deepEqual(turn, before);
+});
+
 function launch(h, tool, task, generation) {
   h.send({ type: 'assistant', message: { id: 'launch-' + tool, content: [{ type: 'tool_use', id: tool, name: 'Agent', input: { description: task } }] } });
   h.send({ type: 'system', subtype: 'task_started', task_id: task, tool_use_id: tool, run_id: generation, description: task });
@@ -74,6 +130,26 @@ test('legacy lifecycle placeholders coalesce with Agent rows and original owner 
   activity.ingest(state, full('new-child', 'after reload', { parent_tool_use_id: 'original' }));
   assert.equal(state.items.length, 1);
   assert.match(state.items[0].result, /after reload/);
+});
+
+test('a long first reply does not obscure a resumed agent’s next streaming reply', () => {
+  const h = harness('orchestrate', { mounted: true });
+  launch(h, 'agent-call', 'agent', 'one');
+  const parent = { parent_tool_use_id: 'agent-call', agent_id: 'agent' };
+  const followup = '继续核对';
+  h.send(full('first', '文'.repeat(10000) + followup, { ...parent, uuid: 'first-frame' }));
+  h.send({ type: 'system', subtype: 'task_notification', task_id: 'agent', tool_use_id: 'agent-call', status: 'completed' });
+  h.send({ type: 'system', subtype: 'task_started', task_id: 'agent', tool_use_id: 'send-message', run_id: 'two' });
+  h.send(stream({ type: 'message_start', message: { id: 'second' } }, parent));
+  h.send(stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: followup } }, parent));
+  h.flush();
+  const task = h.run.activityState.items.find(item => item.taskId === 'agent');
+  assert.equal(task.childOutput, followup);
+  assert.equal(task.childResults.length, 1);
+  h.send(full('second', followup, { ...parent, uuid: 'second-frame' }));
+  h.flush();
+  assert.equal(task.childOutput, undefined);
+  assert.equal(task.childResults.length, 2);
 });
 
 test('late completion from an older native task run cannot stop or relabel a resumed task', () => {

@@ -27,11 +27,13 @@ function fixture(t, records = [conversation('create-a'), conversation('create-b'
   const handlers = new Map(), blocked = new Set(), checks = [], writes = [];
   let writeFailure = null;
   registerHistoryIpc({ ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
-    history: { ...history, persistConversationRecord: value => {
-      if (writeFailure === 'throw') throw new Error('fixture write failed');
-      if (writeFailure === 'deny') return false;
-      writes.push({ type: 'metadata', value: clone(value) });
-      return history.persistConversationRecord(value);
+    history: { ...history, withTurnChanges(id, select, edit) {
+      return history.withTurnChanges(id, select, (draft, old, commit) => edit(draft, old, value => {
+        if (writeFailure === 'throw') throw new Error('fixture write failed');
+        if (writeFailure === 'deny') return false;
+        writes.push({ type: 'metadata', value: clone(value) });
+        return commit(value);
+      }));
     } },
     projects: { initialize() {}, getStore: () => ({ binding: () => null }), projectConversation: value => value },
     nativeHistory: {}, isMiniChatActive: () => false,

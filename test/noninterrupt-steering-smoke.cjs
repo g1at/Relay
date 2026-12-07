@@ -267,11 +267,11 @@ app.whenReady().then(async () => {
   await waitFor('!conversationControls.size&&currentConv.turns.at(-1).supplements?.length===1');
   await evaluate("steerReview.inputEvent(steerReview.statusJob,{...currentConv.turns.at(-1).supplements[0],status:'canceled'})");
   await check('AsyncCanceledInputRestoresRetryableDraft', '$("input").value==="取消后需要重试的补充"&&!supplementDrafts.has(steerReview.lostConv)&&(!$("conversationControlNote")||$("conversationControlNote").hidden)&&currentConv.turns.at(-1).supplements[0].status==="canceled"');
-  await act("$('input').value='';attachedFiles=[];setSelectedQuickSkill(null);autoGrowInput();$('input').value='拒绝后需要重试的补充';$('btnSend').click();");
+  await act("$('input').value='';attachedFiles=[];setSelectedQuickSkill(null);syncComposerAction();$('input').value='拒绝后需要重试的补充';$('btnSend').click();");
   await waitFor('!conversationControls.size&&currentConv.turns.at(-1).supplements?.length===2');
   await evaluate("steerReview.inputEvent(steerReview.statusJob,{...currentConv.turns.at(-1).supplements[1],status:'rejected'})");
   await check('AsyncRejectedInputRestoresRetryableDraft', '$("input").value==="拒绝后需要重试的补充"&&!supplementDrafts.has(steerReview.lostConv)&&(!$("conversationControlNote")||$("conversationControlNote").hidden)&&currentConv.turns.at(-1).supplements[1].status==="rejected"');
-  await act("$('input').value='';attachedFiles=[];setSelectedQuickSkill(null);autoGrowInput();$('input').value='稍后才被取消的补充';$('btnSend').click();");
+  await act("$('input').value='';attachedFiles=[];setSelectedQuickSkill(null);syncComposerAction();$('input').value='稍后才被取消的补充';$('btnSend').click();");
   await waitFor('!conversationControls.size&&currentConv.turns.at(-1).supplements?.length===3');
   await act("steerReview.plans.push({reject:true});$('input').value='用户正在重试的另一条草稿';$('btnSend').click();");
   await waitFor('!conversationControls.size&&supplementDrafts.has(steerReview.lostConv)');

@@ -184,6 +184,15 @@ test('后台任务快照过滤 ambient 并使用替换后的数量', () => {
   assert.equal(action.patch.progress.backgroundTaskCount, 1);
 });
 
+test('a turn awaiting its background command remains active in the ledger', () => {
+  const action = normalizeClaudeTaskEvent({ type: 'result', subtype: 'success', relay_pending_background_tasks: 1 },
+    { state: 'running', progress: {} }, now);
+  assert.equal(action.kind, 'update');
+  assert.equal(action.patch.phase, 'running');
+  assert.equal(action.patch.executorState, 'active');
+  assert.equal(action.patch.progress.label, '正在等待后台任务');
+});
+
 test('result 持久化排队、关联、成本口径和快速模式字段', () => {
   const action = normalizeClaudeTaskEvent({
     type: 'result', subtype: 'success', result: 'done',

@@ -8,8 +8,9 @@ const { spawn, execFile } = require('node:child_process');
 const { bridgeMcpServers, isHostStdioMcpServer } = require('./host-stdio-mcp');
 const { exposeHostMcpLoopback, getHostMcpLoopbackOwner } = require('./host-mcp-loopback');
 const { mcpConfigKey } = require('../live/live-mcp-readiness');
-const { validDistribution } = require('./sdk-task-resources');
+const { validDistribution, resourceTarget } = require('./sdk-task-resources');
 const { bundledClaudeVersion } = require('./sdk-runtime-version');
+const { prepareWslModelRouter } = require('./sdk-model-router-wsl');
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const WINDOWS_PATH = /^[a-z]:[\\/]/i;
@@ -18,6 +19,18 @@ function toWslPath(value) {
   if (WINDOWS_PATH.test(value)) return `/mnt/${value[0].toLowerCase()}/${value.slice(3).replace(/\\/g, '/')}`;
   if (value.startsWith('/') && !value.startsWith('//')) return value;
   throw fail('WSL_PATH_UNSUPPORTED', 'WSL 目前仅支持本机磁盘上的任务和资源文件夹。');
+}
+// A lazy baseline depends on translating every pre-write receipt back to its
+// host package. Use the same round trip as the WSL launcher and skill hook.
+function supportsSkillWriteCapture(environment, workspaceRoot, platform = process.platform) {
+  if (platform !== 'win32') return false;
+  if (environment === 'native') return true;
+  if (environment !== 'wsl' || !WINDOWS_PATH.test(workspaceRoot)) return false;
+  try {
+    const uri = toWslPath(workspaceRoot);
+    const target = resourceTarget({ uri, agentEnvironment: 'wsl' }, platform);
+    return target.kind === 'file' && path.win32.relative(workspaceRoot, target.path) === '';
+  } catch (_) { return false; }
 }
 function translateValue(value) {
   if (typeof value !== 'string') return value;
@@ -40,11 +53,13 @@ function createAgentEnvironment(options = {}) {
   const linuxExecutable = options.linuxExecutable || runtimePath();
   const wslExecutable = options.wslExecutable || path.win32.join(hostEnv.SystemRoot || hostEnv.WINDIR || 'C:\\Windows', 'System32', 'wsl.exe');
   const spawnProcess = options.spawn || spawn;
-  const runFile = options.runFile || ((file, args) => new Promise((resolve, reject) => {
-    execFile(file, args, { windowsHide: true, timeout: 10000, maxBuffer: 65536, encoding: 'utf8' }, (error, stdout) => error ? reject(error) : resolve(stdout));
+  const runFile = options.runFile || ((file, args, execution = {}) => new Promise((resolve, reject) => {
+    execFile(file, args, { windowsHide: true, timeout: execution.timeout || 10000,
+      maxBuffer: execution.maxBuffer || 65536, encoding: 'utf8', signal: execution.signal }, (error, stdout) => error ? reject(error) : resolve(stdout));
   }));
   const probeStates = new Map();
   const mcpContexts = new WeakMap();
+  const modelRouterContexts = new WeakMap();
   async function mapForContext(servers, context) {
     const previous = context.bridges || new Map();
     const next = new Map();
@@ -79,7 +94,7 @@ function createAgentEnvironment(options = {}) {
     }
   }
   async function run(args) { return String(await runFile(wslExecutable, args)).replace(/\0/g, '').trim(); }
-  async function checkResources(servers = {}, resourceDir = configDir) {
+  async function checkResources(resourceDir = configDir) {
     // User hooks are loaded from the shared directory. Do not let Windows-only
     // hooks silently disappear or change behavior inside Linux.
     const settingsFile = path.join(resourceDir, 'settings.json');
@@ -134,7 +149,7 @@ function createAgentEnvironment(options = {}) {
         if (version.match(/^(\d+\.\d+\.\d+)(?:\s|$)/)?.[1] !== expected) {
           throw fail('WSL_RUNTIME_VERSION', 'Relay 的 Linux 运行时版本不匹配，请重新安装当前版本。');
         }
-        if (!runtimeOnly) await checkResources(typeof options.getMcpServers === 'function' ? options.getMcpServers() : {});
+        if (!runtimeOnly) await checkResources();
         return { available: true, terminalAvailable, executable, wslExecutable, wslDistribution, version: expected };
       } catch (cause) {
         const known = String(cause.code || '').startsWith('WSL_');
@@ -144,10 +159,24 @@ function createAgentEnvironment(options = {}) {
     })();
     try { state.cached = await state.pending; state.cachedAt = Date.now(); return state.cached; } finally { state.pending = null; }
   }
+  async function prepareModelRouter(owner, input) {
+    const signal = input.abortController?.signal;
+    if (signal?.aborted) throw fail('ABORT_ERR', '任务已取消。');
+    const environment = input.env && input.env.RELAY_AGENT_ENVIRONMENT || getEnvironment();
+    if (environment !== 'wsl') { modelRouterContexts.set(input, { environment: 'native' }); return owner.url; }
+    const info = await probe({ runtimeOnly: true });
+    if (signal?.aborted) throw fail('ABORT_ERR', '任务已取消。');
+    if (!info.available) throw fail(info.code || 'WSL_UNAVAILABLE', info.reason);
+    // Pin the same distro for reachability and the subsequent SDK launch even
+    // if another task refreshes the default-distro probe in between.
+    modelRouterContexts.set(input, { environment: 'wsl', info });
+    return prepareWslModelRouter(owner, { distribution: info.wslDistribution, wslExecutable, runFile, signal });
+  }
   async function prepareOptions(input, { onSpawn, onPrepared } = {}) {
     // An already prepared provider snapshot pins the environment across async
     // queueing. A preference change must not mutate the launched task.
-    const environment = input.env && input.env.RELAY_AGENT_ENVIRONMENT || getEnvironment();
+    const routerContext = modelRouterContexts.get(input);
+    const environment = routerContext?.environment || input.env && input.env.RELAY_AGENT_ENVIRONMENT || getEnvironment();
     if (environment !== 'wsl') {
       // Use the same host bridge for local MCPs in both runtimes. Its input
       // schema projection is exactly equivalent and stays valid when a live
@@ -161,11 +190,11 @@ function createAgentEnvironment(options = {}) {
       try { if (onPrepared) onPrepared(Object.freeze({ agentEnvironment: 'native', cwd: context.cwd })); } catch (_) {}
       return prepared;
     }
-    const info = await probe({ runtimeOnly: true });
+    const info = routerContext?.info || await probe({ runtimeOnly: true });
     if (!info.available) throw fail(info.code || 'WSL_UNAVAILABLE', info.reason);
     if (input.abortController && input.abortController.signal.aborted) throw fail('ABORT_ERR', '任务已取消。');
     const resourceDir = input.env && input.env.CLAUDE_CONFIG_DIR || configDir;
-    await checkResources({}, resourceDir);
+    await checkResources(resourceDir);
     const mcpContext = { cwd: input.cwd || process.cwd(), env: input.env, loopback: options.loopbackMcp !== false,
       wslFacade: true, signal: input.abortController?.signal };
     const mcpServers = await mapForContext(input.mcpServers, mcpContext);
@@ -272,12 +301,12 @@ function createAgentEnvironment(options = {}) {
       return { ok: false, code: 'WSL_DIAGNOSTICS_UNAVAILABLE', error: 'WSL 配置诊断需要可用的 Node.js 18.18 或更新版本；任务运行不受影响。' };
     }
   }
-  return { probe, prepareOptions, inspectSettings,
+  return { probe, prepareOptions, prepareModelRouter, inspectSettings,
     async prepareMcpServers(servers, { environment, resourceDir, prepared } = {}) {
-      if (environment === 'wsl') await checkResources({}, resourceDir || configDir);
+      if (environment === 'wsl') await checkResources(resourceDir || configDir);
       return mapForContext(servers, mcpContexts.get(prepared) || { loopback: options.loopbackMcp !== false, wslFacade: environment === 'wsl' });
     },
   };
 }
 
-module.exports = { createAgentEnvironment, toWslPath, mapMcpServers, runtimePath };
+module.exports = { createAgentEnvironment, toWslPath, supportsSkillWriteCapture, mapMcpServers, runtimePath };

@@ -916,9 +916,11 @@ test('cancelRun terminates a running command and records canceled instead of its
 test('cancelRun cancels preparation before chat spawn and unknown/finished ids return false', async (t) => {
   let chatStarts = 0;
   const preparation = deferred();
+  const cleanup = deferred();
   const harness = createHarness(t, {
     runId: 'scheduled-preparing-run',
     onSkillCuratorStart: () => preparation.promise,
+    onSkillCuratorDone: (outcome, workspace) => cleanup.resolve({ outcome, workspace }),
     runClaudeJob() { chatStarts += 1; throw new Error('must not spawn'); },
   });
   const task = createDisabledTask(
@@ -936,7 +938,11 @@ test('cancelRun cancels preparation before chat spawn and unknown/finished ids r
   assert.equal(chatStarts, 0);
   assert.equal(harness.finished.length, 1);
   assert.equal(harness.scheduler.cancelRun(harness.runId), false);
-  preparation.resolve();
+  const workspace = { id: 'late-curator-workspace' };
+  preparation.resolve(workspace);
+  const released = await cleanup.promise;
+  assert.strictEqual(released.workspace, workspace);
+  assert.equal(released.outcome.canceled, true);
 });
 
 test('a failing taskRunFinish callback is not invoked twice', async (t) => {
@@ -959,11 +965,36 @@ test('a failing taskRunFinish callback is not invoked twice', async (t) => {
   assert.equal(harness.finished.length, 1);
 });
 
+test('canceling a curator waits for its native handle before finalizing its workspace', async t => {
+  const launched = deferred(), waiting = deferred(), nativeExit = deferred();
+  let finalized = false;
+  const harness = createHarness(t, {
+    onSkillCuratorStart: () => ({ stagingRoot: os.tmpdir(), prompt: 'isolated test' }),
+    onSkillCuratorDone: () => { finalized = true; },
+    runClaudeJob(args) {
+      launched.resolve();
+      return { child: {
+        kill() { queueMicrotask(() => args.onEvent({ type: 'job-done', exitCode: -1 })); },
+        whenClosed() { waiting.resolve(); return nativeExit.promise; },
+      } };
+    },
+  });
+  const task = createDisabledTask(harness.scheduler, { type: 'chat', prompt: 'curate' }, { builtin: 'skill-curator' });
+  await harness.scheduler.runNow(task.id); await launched.promise;
+  harness.scheduler.cancelRun(harness.runId);
+  await waiting.promise;
+  assert.equal(finalized, false);
+  nativeExit.resolve({ stopConfirmed: true });
+  const result = await harness.finishedSignal.promise;
+  assert.equal(result.canceled, true); assert.equal(finalized, true);
+});
+
 test('skill curator runs only inside its prepared staging workspace and finalizes the context', async (t) => {
   let launched = null;
   let finalized = null;
   const context = {
     id: 'curator-review-1',
+    beforeSkillWrite: async () => {}, skillGenerationEnvironment: 'native',
     stagingRoot: os.tmpdir(),
     prompt: 'isolated curator prompt',
     canUseTool: async () => ({ behavior: 'allow' }),
@@ -993,8 +1024,133 @@ test('skill curator runs only inside its prepared staging workspace and finalize
   assert.equal(launched.includeMemoryDirectory, false);
   assert.equal(launched.permissionMode, 'default');
   assert.strictEqual(launched.canUseTool, context.canUseTool);
+  assert.strictEqual(launched.beforeSkillWrite, context.beforeSkillWrite);
+  assert.equal(launched.skillGenerationEnvironment, context.skillGenerationEnvironment);
   assert.strictEqual(finalized.received, context);
   assert.equal(finalized.result.ok, true);
+});
+
+test('a curator workspace audit failure is reflected in the saved scheduled task', async t => {
+  const h = createHarness(t, {
+    onSkillCuratorStart: () => ({ stagingRoot: os.tmpdir(), prompt: 'fixture' }),
+    onSkillCuratorDone: result => { result.ok = false; result.error = 'Untracked generation edit'; },
+    runClaudeJob(args) {
+      queueMicrotask(() => args.onEvent({ type: 'job-done', exitCode: 0 }));
+      return { child: { kill: () => true } };
+    },
+  });
+  const task = createDisabledTask(h.scheduler, { type: 'chat', prompt: 'fixture' }, { builtin: 'skill-curator' });
+  await h.scheduler.runNow(task.id);
+  await h.finishedSignal.promise;
+  const saved = h.scheduler.get(task.id);
+  assert.equal(saved.lastStatus, 'error');
+  assert.equal(saved.lastError, 'Untracked generation edit');
+});
+
+test('successive skill checks archive reports without launching inside the report conversation, even after its deletion', async t => {
+  const reports = new Map(), deleted = new Set(), launches = [], prepared = [];
+  const h = createHarness(t, {
+    loadConversation: id => reports.get(id) || null,
+    saveConversation(report) {
+      if (deleted.has(report.id)) throw new Error('这条会话已删除，请新建会话');
+      reports.set(report.id, report);
+    },
+    onSkillCuratorStart() {
+      const stagingRoot = fs.mkdtempSync(path.join(h.userDataDir, 'curator-'));
+      prepared.push(stagingRoot);
+      return { stagingRoot, prompt: '检查隔离工作区 ' + stagingRoot };
+    },
+    onSkillCuratorDone(_result, context) {
+      fs.rmSync(context.stagingRoot, { recursive: true, force: true });
+    },
+    runClaudeJob(args) {
+      launches.push(args);
+      if (deleted.has(args.conversationId)) throw new Error('这条会话已删除，请新建会话');
+      if (reports.has(args.conversationId)) throw new Error('当前对话正在运行，请任务结束后再切换工作目录');
+      queueMicrotask(() => {
+        args.onEvent({ type: 'system', session_id: 'private-' + args.runId });
+        args.onEvent({ type: 'result', result: '体检完成' });
+        args.onEvent({ type: 'job-done', exitCode: 0 });
+      });
+      return { child: { kill() {} } };
+    },
+  });
+  const task = h.scheduler.create({
+    name: '技能库体检', enabled: false, builtin: 'skill-curator',
+    schedule: { kind: 'every', everyMs: 60000 },
+    action: { type: 'chat', prompt: '运行技能体检', sessionMode: 'isolated' },
+    delivery: { notify: false, saveToHistory: true },
+  }).task;
+  async function run() {
+    const done = deferred();
+    h.deps.taskRunFinish = (_id, result) => done.resolve(result);
+    const started = await h.scheduler.runNow(task.id);
+    assert.equal(started.ok, true);
+    const result = await done.promise;
+    assert.equal(result.ok, true, result.error);
+    return result.conversationId;
+  }
+  const previous = await run();
+  assert.ok(previous && reports.has(previous));
+  assert.equal(await run(), previous);
+  assert.equal(reports.get(previous).turns.length, 2);
+  deleted.add(previous);
+  reports.delete(previous);
+  const replacement = await run();
+  assert.ok(replacement && replacement !== previous);
+  assert.equal(h.scheduler.get(task.id).lastConvId, replacement);
+  assert.deepEqual([...reports.keys()], [replacement]);
+  assert.equal(reports.get(replacement).turns[0].assistant, '体检完成');
+  assert.equal(reports.get(replacement).turns[0].user, '运行技能体检');
+  assert.equal(reports.get(replacement).workingDir, null);
+  assert.equal(reports.get(replacement).sessionId, null);
+  assert.deepEqual(launches.map(job => job.cwd), prepared);
+  assert.equal(new Set(launches.map(job => job.runId)).size, 3);
+  assert.ok(launches.every(job => job.conversationId == null && job.sessionId == null));
+  assert.ok(prepared.every(dir => !fs.existsSync(dir)));
+});
+
+test('an old curator workspace ID cannot resurrect a deleted report or mask a refused history write', async t => {
+  for (const canStillRead of [false, true]) {
+    await t.test(canStillRead ? 'report deleted during save' : 'report already deleted', async t => {
+      const oldId = 'deleted-report';
+      const taskId = 'legacy-skill-curator';
+      const savedIds = [], rejectedIds = [];
+      let launch;
+      const h = createHarness(t, {
+        seedStore: { version: 1, runs: [], tasks: [{
+          id: taskId, name: '技能库体检', builtin: 'skill-curator', enabled: false,
+          action: { type: 'chat', sessionMode: 'session', sessionRef: 'stale-collector-session', prompt: '运行技能体检' },
+          schedule: { kind: 'every', everyMs: 60000 }, delivery: { notify: false, saveToHistory: true },
+          lastConvId: oldId, workspaceConversationId: oldId,
+        }] },
+        loadConversation: id => id === oldId && canStillRead ? { id, turns: [] } : null,
+        saveConversation(report) {
+          if (report.id === oldId) {
+            rejectedIds.push(report.id);
+            return false;
+          }
+          savedIds.push(report.id);
+          return true;
+        },
+        onSkillCuratorStart: () => ({ stagingRoot: os.tmpdir(), prompt: '隔离体检' }),
+        runClaudeJob(args) {
+          launch = args;
+          queueMicrotask(() => args.onEvent({ type: 'job-done', exitCode: 0 }));
+          return { child: { kill() {} } };
+        },
+      });
+      const started = await h.scheduler.runNow(taskId);
+      assert.equal(started.ok, true);
+      const result = await h.finishedSignal.promise;
+      assert.equal(result.ok, true, result.error);
+      assert.ok(launch.conversationId == null && launch.sessionId == null);
+      assert.deepEqual(rejectedIds, canStillRead ? [oldId] : []);
+      assert.ok(result.conversationId && result.conversationId !== oldId);
+      assert.deepEqual(savedIds, [result.conversationId]);
+      assert.equal(h.scheduler.get(taskId).lastConvId, result.conversationId);
+    });
+  }
 });
 
 test('sparse cron lookup jumps across years without losing leap-day schedules', () => {
@@ -1092,6 +1248,7 @@ test('persistent scheduled sessions never resume across providers and carry Rela
   assert.equal(result.ok, true);
   assert.equal(launched.sessionId, null);
   assert.deepEqual(launched.sessionRoute, oldRoute);
+  assert.equal(launched.conversationId, history.id);
   assert.match(launched.prompt, /\[Relay 会话迁移\]/);
   assert.match(launched.prompt, /上一轮问题/);
   assert.match(launched.prompt, /执行本轮任务/);

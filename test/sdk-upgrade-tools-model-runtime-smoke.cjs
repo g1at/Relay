@@ -1,6 +1,6 @@
 'use strict';
 
-// Opt-in native-SDK checks. No tool is executed; model traffic stays on a
+// Opt-in native-SDK checks. Only read-only tool discovery and TaskList run on a
 // loopback fixture. Settings, HOME, workspace and temporary files are isolated.
 if (!process.argv.includes('--run')) {
   console.log('Opt-in only: run with Electron in ELECTRON_RUN_AS_NODE=1 mode and --run.');
@@ -56,16 +56,38 @@ const server = http.createServer((request, response) => {
       assert.ok([modelA, modelB].includes(body.model), 'Unexpected provider model');
       requested.status = 200;
       const usage = { input_tokens: 20, output_tokens: 4 }, text = 'READY:' + body.model;
+      let block = { type: 'text', text };
+      if (body.model === modelA && JSON.stringify(body.messages).includes('FIXTURE_BASELINE')) {
+        const results = body.messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+          .filter(item => item.type === 'tool_result');
+        const search = results.find(item => item.tool_use_id === 'fixture_search');
+        const list = results.find(item => item.tool_use_id === 'fixture_list');
+        if (!search) {
+          assert.ok(requested.tools.includes('ToolSearch'));
+          block = { type: 'tool_use', id: 'fixture_search', name: 'ToolSearch', input: { query: 'select:TaskList' } };
+        } else {
+          assert.ok(search.content.some(item => item.type === 'tool_reference' && item.tool_name === 'TaskList'));
+          assert.ok(requested.tools.includes('TaskList'));
+          if (list) {
+            assert.ok(!list.is_error && JSON.stringify(list.content).includes('No tasks'));
+            report.taskListExecuted = true;
+          } else {
+            block = { type: 'tool_use', id: 'fixture_list', name: 'TaskList', input: {} };
+          }
+        }
+      }
       const message = { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', model: body.model,
-        content: [{ type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage };
+        content: [block], stop_reason: block.type === 'text' ? 'end_turn' : 'tool_use', stop_sequence: null, usage };
       if (!body.stream) { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(message)); return; }
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (event, data) => response.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
       send('message_start', { type: 'message_start', message: { ...message, content: [], stop_reason: null } });
-      send('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
-      send('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } });
+      send('content_block_start', { type: 'content_block_start', index: 0,
+        content_block: block.type === 'text' ? { type: 'text', text: '' } : { ...block, input: {} } });
+      send('content_block_delta', { type: 'content_block_delta', index: 0, delta: block.type === 'text'
+        ? { type: 'text_delta', text } : { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } });
       send('content_block_stop', { type: 'content_block_stop', index: 0 });
-      send('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage });
+      send('message_delta', { type: 'message_delta', delta: { stop_reason: message.stop_reason, stop_sequence: null }, usage });
       send('message_stop', { type: 'message_stop' }); response.end();
     } catch (error) { failure(error); if (!response.headersSent) response.writeHead(500); response.end(); }
   });
@@ -77,7 +99,9 @@ async function open(tools) {
   const results = [];
   let resolveNext;
   const session = relay.createLiveSession({ cwd, model: modelA, runtimeEnv, ...(tools === undefined ? {} : { tools }),
-    mcpServers: {}, includeRelayInstructions: false, canUseTool: async () => ({ behavior: 'deny', message: 'Fixture executes no tools' }),
+    mcpServers: {}, includeRelayInstructions: false, canUseTool: async (name, input) =>
+      ['ToolSearch', 'TaskList'].includes(name) ? { behavior: 'allow', updatedInput: input }
+        : { behavior: 'deny', message: 'Only read-only task discovery is allowed' },
     runtimePolicy: { settingSources: [], options: { strictMcpConfig: true, persistSession: false, maxTurns: 5 } },
     onMessage(event) { if (event.type === 'result') { results.push(event); resolveNext?.(event); resolveNext = null; } }, onExit() {},
   });
@@ -130,14 +154,20 @@ async function run() {
     try {
       assert.equal((await restricted.turn('FIXTURE_RESTRICTED_TOOLS')).result, 'READY:' + modelA);
       report.restrictedTools = report.requests.slice(requestStart).find(item => item.prompted).tools;
-      assert.deepEqual(report.restrictedTools, ['Read']);
+      assert.deepEqual(report.restrictedTools.filter(name => name !== 'DeferredToolPlaceholder'), ['Read']);
       report.checks.push('Explicit Read-only tool list stays restricted in the actual native model request');
     } finally { await restricted.close(); }
-    report.expectedTaskTools = ['TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList'];
-    report.todoWriteAvailable = report.defaultTools.includes('TodoWrite');
-    report.missingTaskTools = report.expectedTaskTools.filter(name => !report.defaultTools.includes(name));
-    assert.deepEqual(report.missingTaskTools, []);
-    report.checks.push('Third-party model native default tool schemas contain the four Task tools; legacy TodoWrite availability is recorded separately');
+    assert.equal(report.taskListExecuted, true);
+    report.checks.push('Default gateway discovers and executes TaskList through ToolSearch');
+    runtimeEnv = { ...runtimeEnv, ENABLE_TOOL_SEARCH: 'false' };
+    const eagerStart = report.requests.length, eager = await open();
+    try {
+      await eager.turn('FIXTURE_EAGER_TOOLS');
+      const eagerTools = report.requests.slice(eagerStart).find(item => item.prompted).tools;
+      for (const name of ['TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList']) assert.ok(eagerTools.includes(name), name);
+      assert.ok(!eagerTools.includes('DeferredToolPlaceholder'));
+      report.checks.push('Gateway opt-out loads all four task tools up front');
+    } finally { await eager.close(); }
     report.ok = true;
   } catch (error) { failure(error); report.lastErrorStack = error.stack; process.exitCode = 1; }
   finally {

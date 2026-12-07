@@ -272,6 +272,64 @@ test('a blank historical restart error becomes a single resumable pause without 
   assert.equal(h.saved.length, 1);
 });
 
+test('app exit restores SDK replies around an applied supplement before scanning unrelated history', async t => {
+  const timeline = require('../renderer/supplement-timeline');
+  const display = require('../renderer/history-search-text');
+  const disk = journalFixture(t), jobId = 'old-job';
+  const writer = new TaskProgressStore({ rootDir: path.join(disk.root, 'progress') });
+  const reply = (id, text, userId) => [
+    { type: 'assistant', jobId, uuid: id + '-frame', message: { id, stop_reason: 'end_turn', content: [{ type: 'text', text }] } },
+    { ...result(text, { user_message_uuid: userId, num_turns: 1, relay_pending_background_tasks: 5 }), jobId },
+  ];
+  const earlier = [...processFrames(jobId), ...reply('original-reply', 'Report ready.', jobId)];
+  const newer = reply('supplement-reply', 'The report has been checked.', 'second-input');
+  writer.observe(disk.before.appendMany([...earlier, ...newer].map(event => ({ type: 'claude.event', runId: jobId, payload: { event } }))));
+  await writer.close();
+  const reader = new TaskProgressStore({ rootDir: path.join(disk.root, 'progress') });
+  t.after(() => reader.close());
+  const task = { ...interruptedTask(), result: { error: { code: 'APP_EXIT' } } };
+  const supplement = { id: 'second-input', text: 'Please check it.', status: 'applied',
+    presentation: { version: 1, order: earlier.length, messageId: 'original-reply', textLength: 'Report ready.'.length } };
+  const h = recoveryFixture([{ runId: jobId, user: 'Prepare report.', assistant: '', supplements: [supplement] }, laterTurn()],
+    [task, { ...interruptedTask('other-job'), source: { conversationId: 'unrelated' } }]);
+  h.context.window.api.tasks.progress = async id => ({ ok: true, progress: await reader.load(id) });
+  const expectedLater = clone(h.conv.turns[1]);
+  h.context.window.api.history.load = async id => {
+    if (id === 'conv') return h.conv;
+    assert.equal(h.conv.turns[0].status, 'paused', 'an unrelated load must not delay saving this turn');
+    return null;
+  };
+  await h.restore();
+  const turn = h.conv.turns[0];
+  assert.equal(turn.status, 'paused');
+  assert.equal(turn.output.final, '', 'there was no successful whole-run completion');
+  assert.equal(display.savedAssistant(turn), 'Report ready.\n\nThe report has been checked.');
+  assert.deepEqual(timeline.plan({ output: turn.output, supplements: turn.supplements }).map(segment => segment.text),
+    ['Report ready.', 'The report has been checked.']);
+  assert.ok(turn.activity.items.some(item => item.toolUseId === 'tool-1' && item.result === 'Synthetic file contents'));
+  assert.ok(turn.activity.items.some(item => item.result === 'Synthetic progress, work still pending'));
+  assert.deepEqual(h.conv.turns[1], expectedLater);
+  await h.restore();
+  assert.equal(h.saved.length, 1);
+});
+
+test('an older exit recovery with saved SDK replies can be repaired once without its progress file', async () => {
+  const output = require('../renderer/assistant-output'), state = output.createState();
+  output.ingest(state, { type: 'assistant', uuid: 'root-frame', message: {
+    id: 'root', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Verified report.' }],
+  } });
+  output.ingest(state, result('Verified report.', { user_message_uuid: 'old-job', relay_pending_background_tasks: 1 }));
+  output.finish(state, { exitCode: -1 }, { aborted: true });
+  const previous = { runId: 'old-job', assistant: '', status: 'paused', output: output.serialize(state),
+    outputNotice: '任务因 Relay 关闭而暂停，已保留执行过程。' };
+  const h = recoveryFixture([previous], [interruptedTask()]);
+  await h.restore();
+  assert.equal(h.conv.turns[0].assistant, 'Verified report.');
+  assert.equal(h.conv.turns[0].status, 'paused');
+  await h.restore();
+  assert.equal(h.saved.length, 1);
+});
+
 test('snapshot cursor prevents buffered stream deltas from being appended twice', async () => {
   const seed = harness();
   const events = [

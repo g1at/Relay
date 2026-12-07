@@ -1,6 +1,6 @@
 'use strict';
 
-const { parseMemoryDocument } = require('./memory-schema');
+const { parseMemoryDocument, memoryEligibility } = require('./memory-schema');
 
 // A small vocabulary bridges common wording without making semantic claims
 // about arbitrary project names. Chinese grams still handle names and phrases
@@ -25,7 +25,7 @@ const SENSITIVE_LINE = /(?:\b|_)(?:passwords?|passwd|pwd|secrets?|(?:access|refr
 
 function normalized(value) { return String(value ?? '').normalize('NFKC').toLowerCase(); }
 
-function redactMemoryText(value) {
+function redactMemoryText(value, { preserveMarkdownFences = false } = {}) {
   let hiddenParagraph = false, privateKey = false;
   const output = [];
   for (const line of String(value ?? '').split(/\r?\n/)) {
@@ -33,7 +33,11 @@ function redactMemoryText(value) {
     if (!line.trim() && !privateKey) hiddenParagraph = false;
     if (SENSITIVE_LINE.test(line)) hiddenParagraph = true;
     const hidden = hiddenParagraph || privateKey;
-    if (!hidden || output[output.length - 1] !== REDACTED) output.push(hidden ? REDACTED : line);
+    // A masked code sample must still end at its closing fence. Preserve only
+    // the delimiter, never its info string or the redacted line's contents.
+    const fence = hidden && preserveMarkdownFences && line.match(/^( {0,3}(?:`{3,}(?=[^`]*$)|~{3,}))(.*)$/);
+    if (fence) output.push(fence[1] + (fence[2].trim() ? ' text' : ''));
+    else if (!hidden || output[output.length - 1] !== REDACTED) output.push(hidden ? REDACTED : line);
     if (/-----END .*PRIVATE KEY-----/.test(line)) privateKey = false;
   }
   return output.join('\n');
@@ -84,14 +88,14 @@ function indexEntry(entry, body) {
 
 function publicEntry(entry) {
   // Listing is an index, not a second read API. Source quotes and other unknown
-  // metadata may contain full chat text; expose provenance only through read.
+  // metadata may contain full chat text. The index exposes only a count.
   const meta = {};
   for (const key of ['type', 'core', 'scope', 'projectId', 'status', 'confidence', 'expiresAt']) {
     if (entry.meta && Object.hasOwn(entry.meta, key)) meta[key] = entry.meta[key];
   }
   return { file: entry.file, meta: { ...meta,
     name: redactMemoryText(entry.meta?.name), description: redactMemoryText(entry.meta?.description),
-    sourceCount: Array.isArray(entry.meta?.sources) ? entry.meta.sources.length : (entry.meta?.sourceRef ? 1 : 0) },
+    sourceCount: entry.meta?.sourceRefs?.length ?? entry.meta?.sources?.length ?? (entry.meta?.sourceRef ? 1 : 0) },
   revision: entry.revision, mtime: entry.mtime };
 }
 
@@ -135,9 +139,11 @@ function createMemoryRetriever({ store, now = Date.now, maxCacheEntries = 256, m
     cache.set(file, indexed); cacheBytes += indexed.bytes;
     while (cache.size > capacity || cacheBytes > byteLimit) invalidate(cache.keys().next().value);
   }
-  function search(query = '', { context = {}, limit = 30, offset = 0, includeCore = true } = {}) {
+  function search(query = '', { context = {}, limit = 30, offset = 0, includeCore = true, catalog } = {}) {
     const ctx = { ...context, now: context.now ?? now() };
-    const entries = store.list(ctx, { actor: 'model', eligibleOnly: true });
+    const snapshot = catalog ?? store.catalog?.();
+    const entries = snapshot ? snapshot.filter(entry => memoryEligibility(entry.meta, ctx).eligible)
+      : store.list(ctx, { actor: 'model', eligibleOnly: true });
     const visible = new Map(entries.map(entry => [entry.file, entry.revision]));
     for (const [file, indexed] of cache) {
       if (visible.get(file) !== indexed.revision) invalidate(file);

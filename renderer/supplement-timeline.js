@@ -73,7 +73,7 @@
   // Examples: [work, input A, work, input B, answer] becomes three segments:
   // start/inputAfter=A, after:A/inputAfter=B, after:B/inputAfter=null.
   // Keys do not change when another input arrives, so views can reuse their DOM.
-  function plan({ output, activityItems = [], supplements = [] } = {}) {
+  function plan({ output, activityItems = [], supplements = [], bindItem } = {}) {
     const seen = new Set();
     const inputs = (Array.isArray(supplements) ? supplements : []).filter(input => {
       if (!input || typeof input.id !== 'string' || !input.id || seen.has(input.id)) return false;
@@ -126,17 +126,20 @@
 
     // A send-position boundary only divides the process; it cannot promote a
     // provisional SDK message into a final answer on either side of the input.
-    const confirmed = output && output.status === 'complete';
-    const answers = !confirmed ? [] : Array.isArray(output.answers) && output.answers.length ? output.answers
-      : [{ text: output.final || '', messageId: output.finalMessageId }];
+    const answers = ['complete', 'interrupted'].includes(output?.status) && output.answers?.length ? output.answers
+      : output?.status === 'complete' ? [{ text: output.final || '', messageId: output.finalMessageId }] : [];
     const visibleIds = new Set(answers.filter(answer => answer.text).map(answer => answer.messageId).filter(Boolean));
 
+    function place(source, index, item) {
+      segments[index].items.push(item);
+      bindItem?.(source, segments[index].key, item);
+    }
     for (const item of Array.isArray(activityItems) ? activityItems : []) {
       if (!item) continue;
       const source = item.outputOwned && roots.get(item.id);
       if (source && visibleIds.has(source.message.id)) continue;
       if (!source || item.type !== 'narration') {
-        segments[bucket(item.order)].items.push(item);
+        place(item, bucket(item.order), item);
         continue;
       }
       const parts = split(String(item.result || ''), source.message, source.offset,
@@ -149,10 +152,10 @@
         if (whole && (!settled || item.status !== 'running')) {
           // Completed narration can be large. Keep its parsed/display text and
           // identity when a boundary did not actually split it.
-          segments[part.index].items.push(item);
+          place(item, part.index, item);
           continue;
         }
-        segments[part.index].items.push({ ...item,
+        place(item, part.index, { ...item,
           id: inputs.length ? item.id + ':timeline:' + segments[part.index].key : item.id,
           result: part.text, displayText: whole ? item.displayText
             : fencedDisplay(safeText, ranges, Math.min(part.start, safeText.length), Math.min(part.end, safeText.length)),

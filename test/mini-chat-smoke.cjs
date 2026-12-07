@@ -78,6 +78,11 @@ function fixture() {
   }
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { f.copied = text; } } });
   window.api = {
+    memory: { undo: async (file, undoId, revision, identity) => {
+      f.memoryUndo = { file, undoId, revision, identity };
+      f.snapshot.conversation.turns.find(turn => turn.runId === identity.runId).memoryInstruction.undone = true;
+      f.emit(); return { ok: true };
+    } },
     openExternal: async href => { f.calls.push({ kind: 'external', href }); },
     permissions: {
       get: async id => ({ ok: true, conversationId: id || null, ...clone(id ? f.conversationPermissions[id] : f.permissionDefaults) }),
@@ -256,6 +261,10 @@ app.whenReady().then(async () => {
   await check('pinTracksHostState', "miniFixture.snapshot.pinned===false&&miniPin.getAttribute('aria-pressed')==='false'");
   await input('继续第二轮'); await click('#miniSend');
   await check('secondRoundContinuesExistingConversation', "miniFixture.snapshot.conversation.id==='mini-conv-1'&&miniFixture.snapshot.conversation.turns.length===2&&document.querySelectorAll('.mini-turn').length===2&&miniFixture.opens===0");
+  await act("miniFixture.snapshot.conversation.turns[0].sdkSessionWritesLost={error_code:'EDQUOT',lost:['transcript','global_config']};miniFixture.emit();"); await settle();
+  await check('nativeWriteLossShownOnOriginalMiniTurn', "document.querySelectorAll('.mini-turn-status')[0].textContent.includes('磁盘配额已用完，原生会话历史可能不完整，Claude Code 的全局配置更改可能未保存') && !document.querySelectorAll('.mini-turn-status')[1].textContent.includes('配额')");
+  await act("delete miniFixture.snapshot.conversation.turns[0].sdkSessionWritesLost;miniFixture.emit();");
+
   await act("miniFixture.error='模拟暂停失败';"); await click('#miniSend');
   await check('pauseErrorKeepsRunningAndAllowsRetry', "miniFixture.pauses===1&&miniFixture.snapshot.running&&!miniError.hidden&&miniError.textContent==='模拟暂停失败'&&!miniSend.disabled");
   await act('miniFixture.error=null;'); await click('#miniSend');
@@ -403,6 +412,15 @@ app.whenReady().then(async () => {
   await check('miniSegmentedAnswerCopiesTheWholeFinal', 'miniFixture.copied===miniFixture.prefix+miniFixture.suffix');
   await screenshot('mini-supplement-timeline');
 
+  await act(`
+    const f=miniFixture, turn=f.snapshot.conversation.turns[0];
+    f.beforeInterruption=JSON.parse(JSON.stringify(turn));
+    turn.status='paused';turn.assistant='';turn.output.status='interrupted';turn.output.final='';
+    turn.supplements=[];f.emit();
+  `); await settle();
+  await check('reopenedPausedMiniTurnShowsVerifiedAnswer', "!document.querySelector('.mini-turn > .mini-answer').hidden && document.querySelector('.mini-turn > .mini-answer').textContent.includes(miniFixture.suffix) && !document.querySelector('.mini-answer-actions').hidden");
+  await act('miniFixture.snapshot.conversation.turns[0]=miniFixture.beforeInterruption;miniFixture.emit();'); await settle();
+
   // Conversation state changes can arrive externally while a submit receipt is pending.
   await act(`miniFixture.draftA=JSON.parse(JSON.stringify(miniFixture.snapshot.conversation));`);
   await input('小窗 A 尚未发送的草稿');
@@ -467,6 +485,17 @@ app.whenReady().then(async () => {
   await act('miniFixture.snapshot.conversation=JSON.parse(JSON.stringify(miniFixture.snapshot.conversation));miniFixture.emit();'); await settle();
   await check('miniClockSurvivesReloadedHistoryWithoutAnInternalPromptBubble', "[...document.querySelectorAll('.mini-turn>.mini-user')].filter(n=>!n.hidden).length===1&&[...document.querySelectorAll('.mini-task-time')].filter(n=>!n.hidden)[0].textContent==='1分43秒'");
   await screenshot('mini-resumed-task');
+  await act(`miniFixture.snapshot.conversation = { id: 'memory-demo', turns: [{
+    runId: 'memory-run', ts: 'saved-at', user: '更正项目例会', assistant: '已更正', status: 'complete',
+    memoryInstruction: { owner: 'memory', fact: '周五', previousFact: '周四', projectId: 'demo', file: 'meeting.md',
+      revision: 'r2', undoId: 'u2', undoExpiresAt: new Date(Date.now() + 120000).toISOString() }
+  }] }; miniFixture.snapshot.running = false; miniFixture.emit();`);
+  await waitFor("document.querySelector('.turn-memory-receipt button')?.textContent === '撤销'");
+  await check('miniDisplaysScopedMemoryCorrection', "document.querySelector('.turn-memory-receipt').textContent.includes('已更正本项目记忆 · 周五')");
+  await click('.turn-memory-receipt button');
+  await waitFor("document.querySelector('.turn-memory-receipt')?.textContent === '已撤销这次记忆变更'");
+  await check('miniUndoUsesOriginalTurnAndRevision', "miniFixture.memoryUndo.identity.conversationId === 'memory-demo' && miniFixture.memoryUndo.identity.runId === 'memory-run' && miniFixture.memoryUndo.identity.turnTs === 'saved-at' && miniFixture.memoryUndo.revision === 'r2'");
+
   const panel = win; win = await loadRenderer('floating-orb.html', [64, 64]); panel.close();
   await waitFor('!!window.api&&!!document.getElementById("relayOrb")'); await frames();
   await waitFor('orbLogo.complete&&orbLogo.naturalWidth>0');

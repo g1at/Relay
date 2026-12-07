@@ -43,3 +43,13 @@ test('ignored ambiguous child receipt does not settle a later valid root receipt
   const h = await receiptFixture(t); h.request({}); h.receipt({ subagent_type: 'worker' }); h.receipt({});
   assert.equal((await h.finish()).items.length, 1);
 });
+
+test('reusing an answer element replaces its exact delivery owner and clears invalid legacy identity', () => {
+  const { stampOwner } = require('../renderer/turn-deliverables');
+  const element = { dataset: {} };
+  const runId = 'run-"quoted"', ts = '2026-11-18T07:00:00Z';
+  stampOwner(element, 'conversation-a', { runId, ts }, 2);
+  assert.deepEqual(element.dataset, { conversationId: 'conversation-a', runId, turnTs: ts, turn: '2' });
+  stampOwner(element, '', { runId: null, ts: '\n' }, 0);
+  assert.deepEqual(element.dataset, { turn: '0' });
+});

@@ -26,7 +26,8 @@ function harness() {
     currentWorkingDir: { path: '/synthetic/original', name: 'original' }, currentMode: 'orchestrate',
     currentAgent: 'writer', currentAgentLabel: 'Writer', currentOrchestrateAgents: ['writer', 'analyst'],
     selectedQuickSkill: null, currentAssistantBubble: null, chatTitle: { textContent: 'original title' },
-    providerRoutingLoaded: false, pendingConversationSends: new Set(), pendingConversationSaves: new Map(),
+    providerRoutingLoaded: false, pendingClaudeRuntimeSelection: null, claudeRuntimeUIRevision: 0,
+    pendingConversationSends: new Set(), pendingConversationSaves: new Map(),
     unsavedWorkspaceConversations: new WeakSet(), runs: new Map(), jobToConv: new Map(), conversationControls: new Map(),
     supplementDrafts: new Map(), composerDrafts: new Map(), composerDraftOwner: {},
     newClientRunId: () => `10000000-0000-4000-8000-${String(++counter).padStart(12, '0')}`,
@@ -37,7 +38,7 @@ function harness() {
     conversationSessionMatchesRoute: () => true, currentTier: () => ({ label: '专家' }),
     buildContextPreamble: () => 'synthetic prior history',
     renderAttachments() {}, setSelectedQuickSkill: (value) => { context.selectedQuickSkill = value; },
-    hideSkillQuickPopup() {}, autoGrowInput() {}, scrollToBottom() {}, truncateByWidth: (text) => text,
+    hideSkillQuickPopup() {}, syncComposerAction() {}, scrollToBottom() {}, truncateByWidth: (text) => text,
     appendConversationTurnAnchor: () => ({ remove: () => removed.push('anchor') }),
     appendMessage: (role, text) => { ui.push({ type: 'message', role, text, conv: context.currentConv }); return { dataset: {}, remove: () => removed.push(role) }; },
     showRunError: (_run, text) => ui.push({ type: 'message', role: 'error', text, conv: context.currentConv }),
@@ -59,6 +60,7 @@ function harness() {
       runClaude: async (...args) => { dispatched.push(args); return { jobId: args[11], sessionId: 'accepted-session' }; },
     } },
   };
+  context.window.RelayHistoryWrites = require('../renderer/history-writes')(context.window.api.history);
   vm.createContext(context);
   const metadataStart = source.indexOf('function applyPermissionMetadata(');
   const metadataEnd = source.indexOf('\nfunction syncPermissionControl', metadataStart);
@@ -66,6 +68,8 @@ function harness() {
   const pendingStart = source.indexOf('function setPendingConversationSend(');
   const pendingEnd = source.indexOf('\nfunction syncHistoryTaskDeletionState', pendingStart);
   vm.runInContext(source.slice(pendingStart, pendingEnd), context);
+  const snapshotStart = source.indexOf('async function readFullChatSnapshot(');
+  vm.runInContext(source.slice(snapshotStart, source.indexOf('\n}', snapshotStart) + 2), context);
   vm.runInContext(sendSource, context, { filename: 'app.js:send' });
   const getterStart = source.indexOf('window.relayConversationWorkspace = () => (');
   const getterEnd = source.indexOf('\n});', getterStart);
@@ -85,6 +89,115 @@ function harness() {
     },
   };
 }
+
+test('sending during a model switch waits for the confirmed route before saving or dispatching', async () => {
+  const h = harness(), gate = deferred();
+  h.context.currentConv = { id: ID_A, title: 'Keep', turns: [], model: 'haiku' };
+  h.context.pendingClaudeRuntimeSelection = { conv: h.context.currentConv, revision: 0, promise: gate.promise };
+  const sending = h.send();
+  assert.equal(h.saves.length, 0);
+  assert.equal(h.context.inputEl.value, 'original request');
+  h.context.currentConv.model = h.context.currentModel = 'sonnet';
+  h.context.pendingClaudeRuntimeSelection = null;
+  gate.resolve(true);
+  await new Promise(setImmediate);
+  assert.equal(h.saves[0].conv.model, 'sonnet');
+  h.resolve();
+  assert.equal((await sending).ok, true);
+  assert.equal(h.dispatched.length, 1);
+});
+
+for (const change of ['switch failed', 'draft edited', 'chat changed']) {
+  test(`waiting for a model switch preserves the active draft when ${change}`, async () => {
+    const h = harness(), gate = deferred();
+    h.context.currentConv = { id: ID_A, title: 'Keep', turns: [], model: 'haiku' };
+    h.context.pendingClaudeRuntimeSelection = { conv: h.context.currentConv, revision: 0, promise: gate.promise };
+    const sending = h.send();
+    if (change === 'draft edited') h.context.inputEl.value = 'edited';
+    if (change === 'chat changed') h.switchToNew();
+    const draft = h.context.inputEl.value;
+    gate.resolve(change !== 'switch failed');
+    assert.equal((await sending).ok, false);
+    assert.equal(h.context.inputEl.value, draft);
+    assert.equal(h.saves.length, 0);
+    assert.equal(h.dispatched.length, 0);
+  });
+}
+
+test('sending in a 72-turn conversation sends the new turn and changed metadata across IPC', async () => {
+  const h = harness(), deltas = [];
+  const prior = Array.from({ length: 72 }, (_, i) => ({ runId: 'prior-' + i, assistant: 'large old answer'.repeat(2048) }));
+  h.context.currentConv = { id: ID_A, title: 'Keep', mode: 'plain', model: 'sonnet', historyRevision: 'before',
+    historyTailRevision: 'old-tail', turns: [...prior] };
+  Object.assign(h.context.window.api.history, {
+    supportsDelta: true,
+    save: () => assert.fail('full save'),
+    saveDelta(delta) {
+      deltas.push(clone(delta));
+      return Promise.resolve({ id: ID_A, updatedAt: 'now', previousRevision: 'before', historyRevision: 'after',
+        previousTailRevision: 'old-tail', historyTailRevision: 'new-tail' });
+    },
+  });
+  assert.equal((await h.send()).ok, true);
+  assert.equal(deltas.length, 1);
+  const [delta] = deltas;
+  assert.equal(delta.baseTurnCount, 72); assert.equal(delta.turnCount, 73);
+  assert.equal(delta.turns.length, 1); assert.equal(delta.turns[0].index, 72);
+  assert.equal(delta.turns[0].turn.user, 'original request');
+  assert.equal(delta.fields.model, 'opus'); assert.equal(Object.hasOwn(delta.fields, 'title'), false);
+  assert.ok(JSON.stringify(delta).length < 2048);
+  assert.equal(h.context.currentConv.turns[12], prior[12]);
+  assert.equal(h.context.currentConv.historyRevision, 'after');
+});
+
+test('failed append retries the route changes and never overwrites a newer history snapshot', async () => {
+  const h = harness(), deltas = [], history = h.context.window.api.history;
+  h.context.currentConv = { id: ID_A, title: 'Keep', turns: [], model: 'sonnet', historyRevision: 'old-prefix', historyTailRevision: 'old-tail' };
+  Object.assign(history, { supportsDelta: true, save: () => assert.fail('full save'), async saveDelta(delta) {
+    deltas.push(clone(delta));
+    if (deltas.length === 1) throw Error('synthetic write failure');
+    return { id: ID_A, updatedAt: 'now', previousRevision: 'old-prefix', historyRevision: 'new-prefix',
+      previousTailRevision: 'concurrent-edit', historyTailRevision: 'new-placeholder' };
+  } });
+  assert.equal((await h.send()).ok, false);
+  assert.equal(h.context.currentConv.turns.length, 0);
+  assert.equal((await h.send()).ok, true);
+  assert.equal(deltas[1].fields.model, 'opus');
+  assert.equal(h.context.currentConv.historyRevision, 'old-prefix');
+});
+
+test('a model change in a paged chat uses complete history and appends only the new turn', async () => {
+  const h = harness();
+  const stored = { id: ID_A, model: 'sonnet', sessionModel: 'sonnet', sessionId: 'original',
+    historyRevision: 'prefix', historyTailRevision: 'tail',
+    turns: [{ runId: 'old', user: 'important earlier detail' }, { runId: 'latest', user: 'recent' }] };
+  h.context.currentSessionId = stored.sessionId;
+  const visible = h.context.currentConv = { ...stored, historyPage: { start: 1, end: 2, total: 2 },
+    turns: [{ runId: 'old', $historyStub: true }, stored.turns[1]] };
+  let reads = 0, delta;
+  Object.assign(h.context.window.api.history, { supportsDelta: true, load: async () => { reads++; return clone(stored); },
+    saveDelta: async changes => { delta = changes; return { id: ID_A }; } });
+  h.context.buildContextPreamble = turns => turns.map(t => t.user).join(' ');
+  assert.equal((await h.send()).ok, true);
+  assert.equal(reads, 1);
+  assert.match(h.dispatched[0][0], /important earlier detail recent/);
+  assert.equal(visible.turns[0].$historyStub, true);
+  assert.equal(delta.turns.length, 1);
+  assert.equal(delta.turns[0].index, 2);
+  assert.equal(Object.hasOwn(delta.fields, 'historyPage'), false);
+});
+
+test('an outdated tail cancels a paged history handoff with the original session and draft intact', async () => {
+  const h = harness();
+  const visible = h.context.currentConv = { id: ID_A, sessionModel: 'sonnet', sessionId: 'original',
+    historyRevision: 'prefix', historyTailRevision: 'old-tail', turns: [{ runId: 'old', $historyStub: true }] };
+  h.context.currentSessionId = visible.sessionId;
+  h.context.window.api.history.load = async () => ({ ...visible, historyTailRevision: 'changed' });
+  assert.equal((await h.send()).ok, false);
+  assert.equal(visible.sessionId, 'original');
+  assert.equal(h.context.inputEl.value, 'original request');
+  assert.equal(h.dispatched.length, 0);
+});
 
 test('permission wait sends the captured text files and skill without consuming a newer draft', async () => {
   const h = harness(), ready = deferred();

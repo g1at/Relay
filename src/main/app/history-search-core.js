@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { hydrateHistoryFile } = require('./history-record');
 const SearchText = require('../../../renderer/history-search-text');
 const { createLegacyOutputRecovery } = require('../projects/legacy-output-recovery');
 const VALID_ID = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
@@ -151,7 +152,8 @@ function createHistorySearchCore({ historyDir, cacheMaxBytes = DEFAULT_CACHE_BYT
       }
       const raw = await io.readFile(file, 'utf8'); stats.bodyReads++; stats.bodyBytes += Buffer.byteLength(raw, 'utf8');
       if (isCanceled()) return null;
-      const parsed = JSON.parse(raw);
+      const parsed = await hydrateHistoryFile(file, JSON.parse(raw), { readFile: part => io.readFile(part, 'utf8'),
+        onBytes: bytes => { stats.bodyBytes += bytes; } });
       if (!parsed || parsed.id !== id || parsed.turns != null && !Array.isArray(parsed.turns)) throw failure('HISTORY_SEARCH_DOCUMENT_INVALID', '历史内容与索引不一致');
       let document = parsed;
       try { document = recoverSnapshot(parsed); } catch (_) { /* Match optional load-time recovery fallback. */ }
@@ -200,7 +202,7 @@ function createHistorySearchCore({ historyDir, cacheMaxBytes = DEFAULT_CACHE_BYT
       fromScheduled: value.fromScheduled, updatedAt: text(meta.updatedAt || value.updatedAt).slice(0, 64),
       snippet, matchField, turnIndex, turnId, matchSide, messageKey } : null;
   }
-  async function search({ query, limit, offset = 0, isCanceled = () => false } = {}) {
+  async function search({ query, limit, offset = 0, referenceFilter, isCanceled = () => false } = {}) {
     const q = text(query).trim(), cap = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
     if (isCanceled()) return canceledResult();
     if (!q) return { ok: true, items: [] };
@@ -208,6 +210,8 @@ function createHistorySearchCore({ historyDir, cacheMaxBytes = DEFAULT_CACHE_BYT
     const normalized = SearchText.normalize(q), parsedOffset = Number(offset);
     const start = Number.isSafeInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
     if (!normalized) return { ok: true, items: [] };
+    const eligible = referenceFilter && new Set(referenceFilter.eligibleIds);
+    const projectMatches = referenceFilter && new Set(referenceFilter.projectMatches);
     try {
       for (let pass = 0; pass < 2; pass++) {
         const index = await indexSnapshot(), matches = []; let skipped = index.skipped, scanned = 0;
@@ -217,11 +221,12 @@ function createHistorySearchCore({ historyDir, cacheMaxBytes = DEFAULT_CACHE_BYT
           const found = await Promise.all(batch.map(async meta => {
             const file = path.join(historyDir, meta.id + '.json');
             try {
-              if (isCanceled()) return null;
+              if (isCanceled() || eligible && !eligible.has(meta.id)) return null;
+              if (projectMatches?.has(meta.id)) return { item: { id: meta.id }, file, stamp: await fileStamp(file) };
               const projected = await projection(file, meta.id, isCanceled);
               if (!projected || isCanceled()) return null;
               const item = await match(projected.value, meta, q, normalized, isCanceled);
-              return item ? { item, file, stamp: projected.stamp } : null;
+              return item ? { item: referenceFilter ? { id: meta.id } : item, file, stamp: projected.stamp } : null;
             } catch (_) { forget(file); skipped++; return null; }
           }));
           matches.push(...found.filter(Boolean));

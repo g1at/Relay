@@ -28,6 +28,34 @@ function element() {
     setAttribute() {}, removeAttribute() {}, addEventListener() {},
   };
 }
+
+test('scroll index follows live anchor positions while touching only the previous and next keys', () => {
+  let measured = 0, writes = 0;
+  const offsets = Array.from({ length: 128 }, (_, i) => i * 100);
+  const anchors = offsets.map((_, i) => ({ get offsetTop() { measured++; return offsets[i]; } }));
+  const keys = offsets.map(() => ({
+    active: false, classList: { add() {}, remove() {} },
+    setAttribute() { this.active = true; writes++; }, removeAttribute() { this.active = false; writes++; },
+  }));
+  const messages = { clientWidth: 1100, clientHeight: 300, scrollHeight: 12800, scrollTop: 5001,
+    closest: () => null, getElementsByClassName: () => anchors };
+  const context = vm.createContext({ messagesEl: messages, conversationIndexKeysEl: { children: keys },
+    conversationIndexEl: element(), activeConversationIndexKey: null, conversationIndexEnabled: true,
+    layoutConversationIndexKeys() {} });
+  vm.runInContext(declaration('updateConversationIndexPosition'), context);
+  context.updateConversationIndexPosition();
+  assert.deepEqual(keys.flatMap((key, i) => key.active ? [i] : []), [50]);
+  assert.ok(measured <= 8); assert.equal(writes, 1);
+  context.updateConversationIndexPosition();
+  assert.equal(writes, 1);
+  for (let i = 45; i < offsets.length; i++) offsets[i] += 400;
+  context.updateConversationIndexPosition();
+  assert.deepEqual(keys.flatMap((key, i) => key.active ? [i] : []), [46]);
+  assert.equal(writes, 3);
+  messages.scrollTop = messages.scrollHeight - messages.clientHeight;
+  context.updateConversationIndexPosition();
+  assert.deepEqual(keys.flatMap((key, i) => key.active ? [i] : []), [127]);
+});
 function harness() {
   const requests = [], frames = [], handlers = {}, calls = { prespawn: [], saved: [], sent: [], dropped: [], skills: [], drafts: [], creationDrafts: [], toast: [], projectMenuClosed: 0 };
   const nodes = Object.fromEntries(['libraryPage', 'scheduleModal', 'settingsModal', 'app', 'messages', 'cvMessages'].map(id => [id, element()]));
@@ -69,7 +97,7 @@ function harness() {
   };
   vm.createContext(context);
   for (const name of ['appViewElements', 'syncPageNavigation', 'showAppView', 'showChatView', 'returnToConversationView', 'showCreateView',
-    'resolveHistoryJumpIndex', 'clearHistorySearchHighlight', 'jumpToHistoryMatch', 'loadConversation', 'loadCreateConv']) vm.runInContext(declaration(name), context);
+    'turnHasNotices', 'resolveHistoryJumpIndex', 'clearHistorySearchHighlight', 'jumpToHistoryMatch', 'renderHistoryTurn', 'loadConversation', 'loadCreateConv']) vm.runInContext(declaration(name), context);
   for (const name of ['relay:open-conversation']) {
     const start = source.indexOf(`window.addEventListener('${name}'`);
     const end = source.indexOf('\n});', start) + 4;
@@ -81,6 +109,34 @@ function harness() {
   };
 }
 const conversation = (id, extra = {}) => ({ id, title: id, turns: [], ...extra });
+
+test('a late settings load opens only the latest project memory route and leaves the conversation draft mounted', async () => {
+  const { context, calls, nodes } = harness();
+  const loaded = deferred(), opened = [], categories = [];
+  const title = {}, mount = { _memoryOverview: { setProjectScope: project => opened.push(project) } };
+  context.modal = nodes.settingsModal;
+  context.modal.querySelector = () => title;
+  nodes.memorySection = mount;
+  context.settingsFormLoaded = false;
+  context.loadSettingsForm = () => loaded.promise;
+  context.selectSettingsCategory = cat => categories.push(cat);
+  context.normalizeSettingsCategory = cat => cat;
+  context.restoreSettingsView = () => {};
+  context.currentConv = { id: 'original', projectId: 'original-project' };
+  vm.runInContext(declaration('openSettings'), context);
+  const first = context.openSettings('memory', 'first'), latest = context.openSettings('memory', 'second');
+  loaded.resolve(); await Promise.all([first, latest]);
+  assert.deepEqual(categories, ['memory']);
+  assert.deepEqual(opened, ['second']);
+  assert.equal(context.modal.dataset.projectMemory, 'second');
+  context.settingsFormLoaded = true;
+  await context.openSettings('memory');
+  assert.deepEqual(opened, ['second', null]);
+  assert.equal(context.modal.dataset.projectMemory, undefined);
+  assert.equal(title.textContent, '设置');
+  assert.equal(context.currentConv.projectId, 'original-project');
+  assert.deepEqual(calls.drafts, []);
+});
 
 test('late chat history cannot steal navigation from a workspace page', async () => {
   const h = harness(); const pending = h.context.loadConversation('old');

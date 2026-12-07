@@ -10,6 +10,14 @@
   // in output snapshots, and never keep discarded states alive through a cache.
   const messageIndexes = new WeakMap();
 
+  function protocolEnd(source, offset) {
+    const tail = source.slice(offset);
+    const match = tail.match(/^ {0,3}<(tool_call|function_calls|tool_calls)>\s*<(?:function\s*=|invoke\s+(?:name|tool)=|tool_call>)/i);
+    if (!match) return 0;
+    const close = new RegExp('</' + match[1] + '\\s*>', 'i').exec(tail.slice(match[0].length));
+    return close ? offset + match[0].length + close.index + close[0].length : source.length;
+  }
+
   // Only standalone protocol-shaped blocks outside quoted/code examples qualify.
   // Preserve every isolated byte in diagnostics; ordinary XML and inline explanations stay intact.
   function splitProtocol(value) {
@@ -24,14 +32,12 @@
         else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = null;
       }
       if (offset >= isolatedUntil && !fence && !marker && !/^\s*>|^ {4}|^\t/.test(line)) {
-        const tail = source.slice(offset);
-        const match = tail.match(/^ {0,3}<(tool_call|function_calls|tool_calls)>\s*<(?:function\s*=|invoke\s+(?:name|tool)=|tool_call>)/i);
         // The old per-line prefix.trimEnd() scan made ordinary long answers
         // quadratic. Track its last non-whitespace character once per line.
         const introducedExample = precedingCharacter === ':' || precedingCharacter === '：';
-        if (match && !introducedExample) {
-          const close = new RegExp('</' + match[1] + '\\s*>', 'i').exec(tail.slice(match[0].length));
-          isolatedUntil = close ? offset + match[0].length + close.index + close[0].length : source.length;
+        const end = !introducedExample && protocolEnd(source, offset);
+        if (end) {
+          isolatedUntil = end;
           ranges.push({ start: offset, end: isolatedUntil });
         }
       }
@@ -50,9 +56,63 @@
     return { text: ranges.length ? text.trim() : source, diagnostics };
   }
 
+  // Child records can contain consecutive literal calls glued to the preceding
+  // sentence. Keep their exact place in the record without promoting them to SDK events.
+  function recordProtocolParts(source) {
+    if (!/<(?:tool_call|function_calls|tool_calls)>/i.test(source)) return [{ kind: 'text', text: source }];
+    let offset = 0, fence = '', ticks = 0, end = 0;
+    const ranges = [];
+    for (const line of source.split(/(?<=\n)/)) {
+      const start = offset;
+      offset += line.length;
+      if (offset <= end) continue;
+      const outside = start >= end;
+      const marker = outside && line.match(/^ {0,3}(`{3,}|~{3,})/);
+      if (marker) {
+        if (!fence) fence = marker[1];
+        else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = '';
+        ticks = 0;
+      }
+      if (!line.trim()) ticks = 0;
+      if (!fence && !marker && !(outside && /^\s*>|^ {4}|^\t/.test(line))) {
+        const token = /`+|<(?:tool_call|function_calls|tool_calls)>/ig;
+        token.lastIndex = Math.max(0, end - start);
+        let match;
+        while ((match = token.exec(line))) {
+          if (match[0][0] === '`') {
+            if (!ticks || ticks === match[0].length) ticks = ticks ? 0 : match[0].length;
+            continue;
+          }
+          if (ticks) continue;
+          const at = start + match.index;
+          let before = at - 1;
+          while (before >= 0 && /\s/.test(source[before])) before--;
+          const adjacent = ranges.length > 0 && before === end - 1;
+          const boundary = before < start ? !/[:：]/.test(source[before] || '') : /[.。!?！？]/.test(source[before]);
+          if (!adjacent && !boundary) continue;
+          const next = protocolEnd(source, at);
+          if (!next) continue;
+          if (adjacent) ranges[ranges.length - 1].end = next;
+          else ranges.push({ start: at, end: next });
+          end = next;
+          token.lastIndex = end - start;
+        }
+      }
+    }
+    const parts = [];
+    let cursor = 0;
+    for (const range of ranges) {
+      if (cursor < range.start) parts.push({ kind: 'text', text: source.slice(cursor, range.start) });
+      parts.push({ kind: 'protocol', text: source.slice(range.start, range.end) });
+      cursor = range.end;
+    }
+    if (cursor < source.length) parts.push({ kind: 'text', text: source.slice(cursor) });
+    return parts;
+  }
+
   function createState(saved) {
     return {
-      version: 5, messages: copy(saved && saved.messages || []),
+      version: saved ? Math.max(5, Number(saved.version) || 5) : 7, messages: copy(saved && saved.messages || []),
       current: copy(saved && saved.current || {}), seen: new Set(saved && saved.seen || []),
       sequence: Number(saved && saved.sequence || 0), revision: Number(saved && saved.revision || 0),
       eventOrder: Number(saved && saved.eventOrder || 0),
@@ -111,7 +171,118 @@
     if (!block) { block = { index, type, text: '', streamed: false, full: false }; message.blocks.push(block); }
     return block;
   }
-  function textFor(message) { return message.blocks.filter((b) => b.type === 'text').map((b) => b.text).join(''); }
+  function setCurrentMessage(state, parent, id, changedMessages) {
+    const previous = state.current[parent];
+    if (changedMessages && previous && previous !== id) changedMessages.add(messageFor(state, previous, parent));
+    state.current[parent] = id;
+  }
+  const toolInputChunks = new WeakMap();
+  function parseArgumentObject(text) {
+    if (!/^(?:[ \t]*\r?\n)* {0,3}\{/.test(text)) return null;
+    try { return JSON.parse(text); } catch { return null; }
+  }
+  function sameJson(left, right) {
+    const pairs = [[left, right]];
+    while (pairs.length) {
+      const [a, b] = pairs.pop();
+      if (a === b) continue;
+      if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+      const keys = Object.keys(a);
+      if (keys.length !== Object.keys(b).length) return false;
+      for (const key of keys) {
+        if (!Object.hasOwn(b, key)) return false;
+        pairs.push([a[key], b[key]]);
+      }
+    }
+    return true;
+  }
+  // Receipts can expand the provider's original arguments. Only accept the
+  // specific additions observed for those tools; compare every supplied value.
+  const sendReceiptFields = new Set(['type', 'recipient', 'recipient_kind', 'content']);
+  const shellReceiptFields = new Set(['description', 'timeout']);
+  function matchToolInputEcho(message, toolBlock, input) {
+    const previous = message.blocks[message.blocks.indexOf(toolBlock) - 1];
+    delete toolBlock.echoOf;
+    if (!toolBlock.name || previous?.type !== 'text' || previous.index == null || !input || typeof input !== 'object'
+        || Array.isArray(input)) return false;
+    toolBlock.inputChecked = true;
+    const args = parseArgumentObject(previous.text);
+    if (!args) return false;
+    const keys = Object.keys(args);
+    let addedFields;
+    if (toolBlock.name === 'SendMessage' && typeof args.message === 'string' && typeof args.to === 'string'
+        && keys.every(key => ['message', 'summary', 'to'].includes(key) && typeof args[key] === 'string')) {
+      addedFields = sendReceiptFields;
+    } else if (toolBlock.name === 'Bash' && typeof args.command === 'string') {
+      addedFields = shellReceiptFields;
+    }
+    if (!keys.every(key => Object.hasOwn(input, key) && sameJson(args[key], input[key]))
+        || Object.keys(input).some(key => !Object.hasOwn(args, key) && !addedFields?.has(key))) return false;
+    toolBlock.echoOf = previous.index;
+    return true;
+  }
+  // Until the next block arrives, an unadorned JSON object could be arbitrary
+  // MCP input. Track only its outer boundary across deltas. Fenced examples,
+  // prose and root arrays stream immediately. JSON.parse confirms the block.
+  const argumentTextProgress = new WeakMap();
+  function advanceArgumentText(scan, delta) {
+    if (scan.ordinary) return;
+    for (let i = 0; i < delta.length; i++) {
+      const char = delta[i];
+      if (scan.quoted) {
+        if (scan.escaped) scan.escaped = false;
+        else if (char === '\\') scan.escaped = true;
+        else if (char === '"') scan.quoted = false;
+      } else if (!scan.depth || scan.firstKey) {
+        if (/[ \t\r\n]/.test(char)) {
+          if (!scan.started) scan.indent = char === '\n' || char === '\r' ? 0 : scan.indent + (char === '\t' ? 4 : 1);
+          continue;
+        }
+        if (!scan.started && char === '{' && scan.indent < 4) {
+          scan.started = true; scan.firstKey = true; scan.depth = 1;
+        } else if (scan.firstKey && (char === '"' || char === '}')) {
+          scan.firstKey = false;
+          if (char === '"') scan.quoted = true;
+          else scan.depth = 0;
+        } else {
+          scan.ordinary = true;
+          return;
+        }
+      } else if (char === '"') scan.quoted = true;
+      else if (char === '{') scan.depth++;
+      else if (char === '}') scan.depth--;
+    }
+  }
+  function pendingArgumentText(block) {
+    let scan = argumentTextProgress.get(block);
+    if (!scan) {
+      scan = { depth: 0, indent: 0 };
+      argumentTextProgress.set(block, scan);
+      if (!block.full && !block.stopped) advanceArgumentText(scan, block.text);
+    }
+    if (!block.full && !block.stopped) return !scan.ordinary;
+    if (scan.completeText !== block.text) {
+      scan.completeText = block.text;
+      scan.matches = !!parseArgumentObject(block.text);
+    }
+    return scan.matches;
+  }
+  function showTextBlock(message, index, waiting) {
+    const block = message.blocks[index];
+    if (block.type !== 'text' || !block.text) return false;
+    const next = message.blocks[index + 1];
+    if (next?.type === 'tool_use' && next.echoOf != null && next.echoOf === block.index) return false;
+    const awaitingCall = next ? next.type === 'tool_use' && !next.full && !next.inputChecked
+      : !block.echoRetracted && (!message.stopReason || message.stopReason === 'tool_use');
+    return !(waiting && awaitingCall && pendingArgumentText(block));
+  }
+  function textFor(message, recordedFrames) {
+    // A single SDK message can receive its thinking, text and follow-up text
+    // in separate frames. Only completed text already present in a receipt is redundant.
+    return message.blocks.filter(block => block.type === 'text' &&
+      !(recordedFrames?.size && block.full && block.wireUuids?.some(id => recordedFrames.has(id))))
+      .map(block => block.text).join('');
+  }
   function retractionIds(event) {
     const value = event.type === 'assistant' ? event.supersedes
       : event.type === 'system' && event.subtype === 'model_refusal_fallback' ? event.retracted_message_uuids : null;
@@ -129,7 +300,7 @@
       // Old snapshots only recorded frame IDs at message level. Evict an old
       // message only if all its frames were retired; never guess which sibling
       // block a UUID referred to. New snapshots keep per-block provenance.
-      const oldBlocks = message.blocks.length;
+      const oldBlocks = message.blocks;
       message.hasRetractedFrames = true;
       message.blocks = message.blocks.filter(block => {
         if (!Array.isArray(block.wireUuids)) return retainedFrames.length > 0;
@@ -137,7 +308,16 @@
         return block.wireUuids.length > 0;
       });
       message.fullFrameIds = retainedFrames;
-      changed = changed || oldBlocks !== message.blocks.length;
+      if (oldBlocks.length !== message.blocks.length) {
+        changed = true;
+        const survivors = new Set(message.blocks);
+        for (let i = 1; i < oldBlocks.length; i++) {
+          const tool = oldBlocks[i], previous = oldBlocks[i - 1];
+          if (tool.echoOf != null && tool.echoOf === previous.index && !survivors.has(tool) && survivors.has(previous)) {
+            previous.echoRetracted = true;
+          }
+        }
+      }
       if (message.blocks.length) return true;
       for (const key of Object.keys(state.current)) if (state.current[key] === message.id) delete state.current[key];
       return false;
@@ -160,7 +340,7 @@
     state.final = ''; state.finalMessageId = null; state.answers = []; state.notice = ''; state.status = 'running';
     state.revision += 1;
   }
-  function ingest(state, event) {
+  function ingest(state, event, changedMessages) {
     if (!state || !event) return state;
     // SDK error frames are transport status, not model-authored progress/answers.
     if (event.type === 'assistant' && event.error) return state;
@@ -180,37 +360,66 @@
     if (event.type === 'stream_event' && event.event) {
       const raw = event.event;
       if (raw.type === 'message_start') {
-        state.current[parent] = raw.message && raw.message.id || 'stream-' + (++state.sequence);
+        setCurrentMessage(state, parent, raw.message && raw.message.id || 'stream-' + (++state.sequence), changedMessages);
         messageFor(state, state.current[parent], parent);
       }
       const id = state.current[parent] || (state.current[parent] = 'stream-' + (++state.sequence));
       const message = messageFor(state, id, parent);
+      if (message.settled || raw.type !== 'content_block_delta' || raw.delta?.type === 'text_delta') changedMessages?.add(message);
       message.settled = false;
       if (raw.type === 'content_block_start') {
         const input = raw.content_block || {};
         const block = blockFor(message, raw.index, input.type);
         if (block.order == null) block.order = state.eventOrder;
         if (block.full && block.streamed) { block.replaying = true; return state; }
+        argumentTextProgress.delete(block);
         block.type = input.type; block.text = input.text || ''; block.streamed = true;
+        if (input.type === 'tool_use') {
+          block.toolUseId = input.id;
+          block.name = input.name;
+          const previous = message.blocks[message.blocks.indexOf(block) - 1];
+          if (block.name && previous?.type === 'text' && parseArgumentObject(previous.text)) {
+            if (input.input && Object.keys(input.input).length) matchToolInputEcho(message, block, input.input);
+            else {
+              if (!toolInputChunks.has(message)) toolInputChunks.set(message, new Map());
+              toolInputChunks.get(message).set(raw.index, []);
+            }
+          }
+        }
       } else if (raw.type === 'content_block_delta' && raw.delta && raw.delta.type === 'text_delta') {
         const block = blockFor(message, raw.index);
         if (block.order == null) block.order = state.eventOrder;
         if (block.replaying) return state;
-        block.streamed = true; block.text += raw.delta.text || '';
+        const delta = raw.delta.text || '';
+        const scan = argumentTextProgress.get(block);
+        if (scan) advanceArgumentText(scan, delta);
+        block.streamed = true; block.text += delta;
         if (!parent) state.revision += 1;
+      } else if (raw.type === 'content_block_delta' && raw.delta?.type === 'input_json_delta') {
+        toolInputChunks.get(message)?.get(raw.index)?.push(raw.delta.partial_json);
       } else if (raw.type === 'content_block_stop') {
-        blockFor(message, raw.index).stopped = true;
+        const block = blockFor(message, raw.index);
+        block.stopped = true;
+        const chunks = toolInputChunks.get(message)?.get(raw.index);
+        if (chunks) {
+          toolInputChunks.get(message).delete(raw.index);
+          if (!block.full && chunks.length) {
+            try { matchToolInputEcho(message, block, JSON.parse(chunks.join(''))); }
+            catch { /* The complete SDK frame can still supply the input. */ }
+          }
+        }
       } else if (raw.type === 'message_delta') {
         message.stopReason = raw.delta && raw.delta.stop_reason || message.stopReason;
       }
     } else if (event.type === 'assistant' && event.message) {
       const raw = event.message;
       const id = raw.id || state.current[parent] || 'full-' + (++state.sequence);
-      state.current[parent] = id;
+      setCurrentMessage(state, parent, id, changedMessages);
       const message = messageFor(state, id, parent);
       message.settled = false;
       if (!message.fullFrameIds) message.fullFrameIds = [];
       if (event.uuid && message.fullFrameIds.includes(event.uuid)) return state;
+      changedMessages?.add(message);
       if (event.uuid) message.fullFrameIds.push(event.uuid);
       message.stopReason = raw.stop_reason || message.stopReason;
       message.aborted = !!(message.aborted || event.aborted);
@@ -218,18 +427,29 @@
       const used = new Set();
       for (const [index, input] of (raw.content || []).entries()) {
         // A complete SDK frame can contain just one block sharing the same message.id.
-        const candidates = message.blocks.filter((b) => !used.has(b) && b.type === input.type && (!b.full || raw.content.length > 1));
+        const candidates = message.blocks.filter((b) => !used.has(b) && b.type === input.type && (!b.full || raw.content.length > 1)
+          && !(input.type === 'tool_use' && input.id && b.toolUseId && b.toolUseId !== input.id));
         let block = candidates.find((b) => input.type !== 'text' || b.text === (input.text || '')) || candidates[0];
         if (!block) {
           // UUID-less replay fallback; do not deduplicate independent streamed blocks.
-          if (!event.uuid && message.blocks.some((b) => !used.has(b) && b.full && !b.streamed && b.type === input.type && b.text === (input.text || ''))) continue;
+          if (!event.uuid && message.blocks.some((b) => !used.has(b) && b.full && !b.streamed && b.type === input.type
+              && b.text === (input.text || '') && (input.type !== 'tool_use' || input.id && b.toolUseId === input.id))) continue;
           block = blockFor(message, 'full-' + (++state.sequence), input.type);
         }
         if (block.order == null) block.order = state.eventOrder + index / 1000;
         if (input.type === 'text') {
           const value = input.text || '';
-          if (!parent && block.text !== value) state.revision += 1;
+          if (block.text !== value) {
+            if (!parent) state.revision += 1;
+            const next = message.blocks[message.blocks.indexOf(block) + 1];
+            if (next?.type === 'tool_use') delete next.echoOf;
+          }
           block.text = value;
+        } else if (input.type === 'tool_use') {
+          block.toolUseId = input.id;
+          block.name = input.name;
+          matchToolInputEcho(message, block, input.input);
+          toolInputChunks.get(message)?.delete(block.index);
         }
         block.full = true;
         if (event.uuid) block.wireUuids = [...new Set([...(block.wireUuids || []), event.uuid])];
@@ -310,11 +530,26 @@
     state.resultCandidates.push(candidate);
     return candidate;
   }
-  function confirmedAnswers(state, terminal, supplements) {
+  function confirmedAnswers(state, terminal, supplements, origin) {
     const inputIds = new Set((Array.isArray(supplements) ? supplements : [])
       .filter(input => input && !['canceled', 'rejected'].includes(input.status))
       .map(input => input.id).filter(id => typeof id === 'string' && id));
-    if (!inputIds.size || !terminal.userMessageIds.length) return [terminal];
+    if (!inputIds.size) return [terminal];
+    if (!terminal.userMessageIds.length) {
+      // A background task may deliver the final report after earlier SDK turns
+      // already answered explicitly identified supplements in this Relay turn.
+      if (origin?.kind !== 'task-notification' || origin.subkind
+          || (origin.producer && origin.producer !== 'session-task')) return [terminal];
+      const covered = new Set();
+      const selected = [terminal];
+      for (const answer of completedRootAnswers(state).reverse()) {
+        if (answer.order > terminal.order) continue;
+        const ids = answer.userMessageIds.filter(id => inputIds.has(id));
+        if (answer.messageId !== terminal.messageId && ids.some(id => !covered.has(id))) selected.unshift(answer);
+        ids.forEach(id => covered.add(id));
+      }
+      return selected;
+    }
     const retracted = new Set(state.retractedMessageUuids);
     const candidates = state.resultCandidates.filter(candidate => candidate.contextEpoch === state.contextEpoch
       && candidate.order <= terminal.order && candidate.userMessageIds.length
@@ -334,6 +569,23 @@
     if (!selected.some(answer => answer.userMessageIds.some(id => inputIds.has(id)))) return [terminal];
     return selected.sort((a, b) => a.order - b.order);
   }
+  // Recover answers only from intact, finished root messages that match the
+  // SDK result. Partial streams and tool output stay in the process record.
+  function completedRootAnswers(state) {
+    const removed = new Set(state.retractedMessageUuids);
+    return (state.resultCandidates || []).filter(answer => {
+      const message = state.messages.find(item => item.id === answer.messageId && !item.parent);
+      return message && answer.contextEpoch === state.contextEpoch && message.contextEpoch === state.contextEpoch
+        && !message.aborted && !message.resultOnly && !message.hasRetractedFrames && message.stopReason === 'end_turn'
+        && message.blocks.every(block => ['text', 'thinking', 'redacted_thinking'].includes(block.type))
+        && !(answer.sourceFrameIds || []).some(id => removed.has(id))
+        && answer.text && textFor(message) === answer.text && !splitProtocol(answer.text).diagnostics.length;
+    }).sort((left, right) => left.order - right.order);
+  }
+  function displayText(state) {
+    if (state?.status === 'interrupted') return (state.answers || []).map(answer => answer.text).join('\n\n');
+    return state?.status === 'complete' && typeof state.final === 'string' ? state.final : '';
+  }
   function finish(state, done, options = {}) {
     const ok = !options.aborted && !options.error && !(done && done.error)
       && !(done && typeof done.exitCode === 'number' && done.exitCode !== 0);
@@ -341,7 +593,13 @@
     state.status = options.aborted ? 'canceled' : ok ? 'complete' : 'error';
     state.notice = '';
     const result = done && done.finalResult || (state.resultRevision === state.revision ? state.lastResult : null);
-    if (!ok) return '';
+    if (!ok) {
+      if (options.interrupted) {
+        state.answers = completedRootAnswers(state).map(answer => copy(answer));
+        if (state.answers.length) state.status = 'interrupted';
+      }
+      return displayText(state);
+    }
     const deniedNotice = permissionNotice(result);
     if (!resultSucceeded(result)) {
       state.notice = ['任务已结束，但未取得最终回复。已保留可恢复的执行过程。', deniedNotice].filter(Boolean).join('\n');
@@ -376,7 +634,7 @@
       text: candidate, messageId: state.finalMessageId, userMessageIds: consumedInputIds(result),
       order: state.eventOrder, contextEpoch: state.contextEpoch,
     };
-    state.answers = confirmedAnswers(state, terminal, options.supplements).map(answer => copy(answer));
+    state.answers = confirmedAnswers(state, terminal, options.supplements, result.origin).map(answer => copy(answer));
     state.final = state.answers.map(answer => answer.text).join('\n\n');
     state.notice = deniedNotice;
     return state.final;
@@ -384,11 +642,14 @@
   const processCache = new WeakMap();
   function processMessage(state, message) {
     const live = state.status === 'running' && !message.settled && Number(message.contextEpoch || 0) === state.contextEpoch;
-    const signature = [live, message.id, message.parent, message.order, message.stopReason,
-      ...message.blocks.flatMap(block => [block.index, block.type, block.text, block.order, block.full, block.stopped])];
+    const waiting = live && state.current?.[message.parent] === message.id && !message.aborted;
+    const blocks = message.blocks.filter((_, i) => showTextBlock(message, i, waiting));
+    const signature = [live, message.id, message.parent, message.order, message.stopReason, ...blocks,
+      ...message.blocks.flatMap(block => [block.index, block.type, block.text, block.order, block.full, block.stopped,
+        block.name, block.echoOf, block.inputChecked])];
     const cached = processCache.get(message);
     if (cached && signature.length === cached.signature.length && signature.every((value, index) => value === cached.signature[index])) return cached.items;
-    const text = textFor(message);
+    const text = blocks.map(block => block.text).join('');
     const diagnostic = splitProtocol(text).diagnostics.length > 0;
     const items = diagnostic ? [{
         id: 'output:' + message.parent + ':' + message.id, type: diagnostic ? 'diagnostic' : 'narration',
@@ -396,7 +657,7 @@
         title: '工具协议文本（已隔离）',
         detail: '原始文本供排查；实际工具状态请查看对应工具活动。',
         result: text, outputOwned: true, order: message.order,
-      }] : message.blocks.filter((block) => block.type === 'text' && block.text).map((block) => ({
+      }] : blocks.map((block) => ({
         id: 'output:' + message.parent + ':' + message.id + ':' + block.index,
         type: 'narration', title: '执行过程', detail: '', result: block.text,
         displayText: visibleText(block.text, block.full || block.stopped || !live),
@@ -410,7 +671,11 @@
     const answerIds = new Set((state.answers || []).map(answer => answer.messageId).filter(Boolean));
     return state.messages.filter((message) => (options.includeChildren || !message.parent)
       && (message.parent || (!answerIds.has(message.id) && message.id !== state.finalMessageId && message.id !== options.previewMessageId)))
-      .flatMap(message => processMessage(state, message));
+      .flatMap(message => {
+        const items = processMessage(state, message);
+        options.byMessage?.set(message, items);
+        return items;
+      });
   }
   function partialProtocolText(text, settled) {
     if (settled) return text;
@@ -432,7 +697,8 @@
     if (!message || message.aborted || message.stopReason === 'tool_use'
         || message.blocks.some((block) => block.type === 'tool_use')) return null;
     if (state.lastResult && state.resultMessageId === message.id && state.resultRevision === state.revision) return null;
-    const raw = textFor(message);
+    const raw = message.blocks.filter((_, i) => showTextBlock(message, i, !message.settled && state.current?.[''] === message.id))
+      .map(block => block.text).join('');
     const isolated = splitProtocol(raw);
     if (isolated.diagnostics.length) return null;
     const text = partialProtocolText(isolated.text, !!message.stopReason);
@@ -446,5 +712,45 @@
     return merged;
   }
   function serialize(state) { return { ...copy({ ...state, seen: [] }), seen: [...state.seen] }; }
-  return { createState, ingest, finish, recordResultEvidence, permissionNotice, processItems, preview, serialize, splitProtocol, visibleText, mergeActivityItems, textFor, owner, retractionIds };
+
+  // Older output blocks stored the frame identity but kept the tool name and
+  // arguments only in activity. Correlate the two when hydrating a saved turn.
+  function restoreToolInputEchoes(state, activityItems) {
+    if (!state || state.version >= 7 || !Array.isArray(state.messages) || !Array.isArray(activityItems)) return;
+    const toolsByMessage = new Map();
+    for (const item of activityItems) {
+      if (!item?.toolName || !item.sourceMessageId || !item.input || typeof item.input !== 'object') continue;
+      if (item.inputParseError || (item.input.truncated === true && typeof item.input.preview === 'string')) continue;
+      const key = JSON.stringify([item.contextEpoch || 0, item.sourceMessageId]);
+      if (!toolsByMessage.has(key)) toolsByMessage.set(key, []);
+      toolsByMessage.get(key).push(item);
+    }
+    if (!toolsByMessage.size) return;
+    state.version = 7;
+    for (const message of state.messages) {
+      if (message.parent) continue;
+      const tools = toolsByMessage.get(JSON.stringify([message.contextEpoch || 0, message.id]));
+      if (!tools) continue;
+      const blocks = message.blocks.filter(block => block.type === 'tool_use');
+      for (const tool of tools) {
+        const frames = tool.sourceMessageUuids;
+        const byId = tool.toolUseId ? blocks.filter(block => block.toolUseId === tool.toolUseId) : [];
+        const candidates = byId.length ? byId : blocks.filter(block => !tool.toolUseId || !block.toolUseId);
+        const byFrame = candidates.filter(block => block.wireUuids?.some(id => frames?.includes(id)));
+        // Older snapshots lack call IDs. One full frame can contain multiple
+        // calls, so only a unique frame or matching event order identifies one.
+        const pool = byFrame.length ? byFrame : candidates.filter(block => !frames?.length || !block.wireUuids?.length);
+        const identified = pool.length === 1 && (byId.length || byFrame.length)
+          ? pool : pool.filter(block => Number.isFinite(tool.order) && block.order === tool.order);
+        if (identified.length !== 1) continue;
+        const block = identified[0];
+        // v6 already recorded some matches using the original, unabridged input.
+        if (block.echoOf == null && (!block.name || block.name === tool.toolName)) {
+          block.name = tool.toolName;
+          matchToolInputEcho(message, block, tool.input);
+        }
+      }
+    }
+  }
+  return { createState, ingest, finish, interruptedAnswers: completedRootAnswers, displayText, recordResultEvidence, permissionNotice, processMessage, processItems, preview, serialize, splitProtocol, recordProtocolParts, visibleText, mergeActivityItems, textFor, owner, retractionIds, restoreToolInputEchoes, restoreSendMessageEchoes: restoreToolInputEchoes };
 });

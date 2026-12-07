@@ -26,7 +26,7 @@ app.whenReady().then(async () => {
   await win.webContents.insertCSS('body{display:block;height:100vh;overflow:auto;background:var(--bg)}#messages{width:min(720px,calc(100vw - 40px));margin:26px auto;min-width:0}');
   for (const file of ['workspace-file-types.js', 'local-file-links.js', 'turn-deliverables.js']) await evaluate(fs.readFileSync(path.join(root, 'renderer', file), 'utf8') + '\nvoid 0;');
   const appSource = fs.readFileSync(path.join(root, 'renderer/app.js'), 'utf8');
-  for (const name of ['renderRunOutput', 'renderSupplementTimeline']) await evaluate(declaration(appSource, name) + '\nvoid 0;');
+  for (const name of ['turnHasNotices', 'renderRunOutput', 'renderSupplementTimeline']) await evaluate(declaration(appSource, name) + '\nvoid 0;');
   report.sourceHashes = Object.fromEntries(['app.js', 'turn-deliverables.js', 'turn-deliverables.css', 'index.html'].map(file => [file, crypto.createHash('sha256').update(fs.readFileSync(path.join(root, 'renderer', file))).digest('hex')]));
   await act(
     "window.review={errors:[],previews:[],notices:[],missing:false};window.addEventListener('error',e=>review.errors.push(e.message));" +

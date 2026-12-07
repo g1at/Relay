@@ -1,6 +1,22 @@
 'use strict';
 
+const { TaskClock } = require('../tasks/task-clock');
+const { LiveOwnedCommandTracker } = require('./live-owned-command-tracker');
+
 const UNATTRIBUTED_TURN = Symbol('unattributed-sdk-turn');
+
+const isAgentTool = name => /^(?:Agent|Task|Workflow)$/i.test(name || '');
+
+function toolUses(event) {
+  if (event.type === 'stream_event' && event.event?.type === 'content_block_start') {
+    const block = event.event.content_block;
+    return block?.type === 'tool_use' && block.id ? [block] : [];
+  }
+  if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+    return event.message.content.filter(block => block?.type === 'tool_use' && block.id);
+  }
+  return [];
+}
 
 // A Relay run can span several SDK turns (Agent continuations and internal repair
 // prompts). SDK reply correlation is stamped when the reply owner changes, so
@@ -38,6 +54,7 @@ function isNotificationOnlyResult(event) {
 
 class LiveTurnRouter {
   constructor() {
+    this.ownedCommands = new LiveOwnedCommandTracker();
     this.seenReplyUuid = false;
     this.replyOwner = null;
     this.foreignTaskIds = new Set();
@@ -82,15 +99,9 @@ class LiveTurnRouter {
 
   pendingSupplementIds() { return [...this.pendingSupplements]; }
 
-  resultPendingSupplementCount(event) {
-    // `started` acknowledges absorption, not completion. A subsequent queued
-    // turn can have started before an older result reaches the host. Current
-    // SDK results explicitly enumerate the inputs they answered; never let the
-    // older result close a run while such an input still awaits its own result.
-    // Older producers have no consumed-input list, so retain their existing
-    // lifecycle/first-reply fallback rather than waiting for an absent field.
-    if (!Array.isArray(event?.user_message_uuids)) return this.pendingSupplementCount;
-    return new Set([...this.pendingSupplements, ...this.awaitingSupplementResults]).size;
+  resultPendingSupplementCount() {
+    // A started input can still be waiting for the SDK result that answered it.
+    return this.awaitingSupplementResults.size;
   }
 
   consumeSupplement(userMessageId) {
@@ -99,6 +110,7 @@ class LiveTurnRouter {
   }
 
   end() {
+    this.ownedCommands.reset();
     this.active = false;
     this.sentIds = new Set();
     this.supplementIds = new Set();
@@ -110,7 +122,9 @@ class LiveTurnRouter {
     this.taskIds = new Set();
     this.taskRuns = new Map();
     this.agentTaskIds = new Set();
+    this.agentNotifications = new Map();
     this.hasReply = false;
+    this.reportsConsumedInputs = false;
     this.userAccepted = false;
     this.awaitingAgent = false;
     this.foreignFrameActive = false;
@@ -127,7 +141,9 @@ class LiveTurnRouter {
     this.replyOwner = null;
     this.seenReplyUuid = false;
     this.foreignTaskIds.clear();
+    this.ownedCommands.reset();
     this.taskRuns.clear();
+    this.agentNotifications.clear();
     for (const key of ['toolIds', 'agentToolIds', 'taskIds', 'agentTaskIds']) this[key].clear();
     this.hasReply = false;
     this.userAccepted = false;
@@ -136,9 +152,9 @@ class LiveTurnRouter {
     this.foreignNotificationPending = false;
   }
 
-  noteResult(disposition, pendingAgents = 0) {
-    this.awaitingAgent = disposition === 'wait' && pendingAgents > 0;
-    // UUID-less Agent continuation frames belong to the run that launched them.
+  noteResult(disposition, pendingTasks = 0) {
+    this.awaitingAgent = disposition === 'wait' && pendingTasks > 0;
+    // Native task continuations can start without a client message UUID.
     if (this.awaitingAgent) this.replyOwner = null;
   }
 
@@ -146,22 +162,85 @@ class LiveTurnRouter {
     return !!ids && (this.taskIds.has(ids.taskId) || this.toolIds.has(ids.toolId));
   }
 
-  rememberTask(task) {
+  ownsAgentRun(runId) {
+    if (!runId) return false;
+    for (const id of this.agentTaskIds) if (this.taskRuns.get(id)?.runId === runId) return true;
+    return false;
+  }
+
+  hasUnconsumedAgentNotification() {
+    for (const notice of this.agentNotifications.values()) if (!notice.answered) return true;
+    return false;
+  }
+
+  hasPendingAgentResult() {
+    // A native terminal edge may precede the launching turn's result. Its
+    // run id distinguishes the forthcoming parent summary from that result.
+    for (const notice of this.agentNotifications.values()) {
+      if (notice.runId && notice.terminal && !notice.answered && this.agentToolIds.has(notice.toolId)) return true;
+    }
+    return false;
+  }
+
+  rememberTask(task, background = false) {
     if (!task || !task.task_id) return;
     this.taskIds.add(task.task_id);
     if (task.subagent_type || /agent|workflow/i.test(String(task.task_type || ''))
         || this.agentToolIds.has(task.tool_use_id)) this.agentTaskIds.add(task.task_id);
+    if (!this.agentTaskIds.has(task.task_id) || task.ambient || task.parent_task_id || task.skip_transcript) return;
+    if (background || task.is_backgrounded || task.patch?.is_backgrounded) {
+      const prior = this.agentNotifications.get(task.task_id);
+      const known = this.taskRuns.get(task.task_id);
+      const runId = task.run_id || known?.runId;
+      const toolId = task.tool_use_id || (known?.runId === runId ? known?.row.tool_use_id : undefined);
+      if (!prior || (runId && prior.runId && runId !== prior.runId)) {
+        this.agentNotifications.set(task.task_id, { runId, toolId });
+      } else {
+        prior.runId ||= runId;
+        prior.toolId ||= toolId;
+      }
+    }
+  }
+
+  observeAgentDelivery(taskId, event) {
+    if (!this.agentNotifications.size || (!taskId && event.type !== 'result')) return;
+    const current = this.agentNotifications.get(taskId);
+    const origin = event.origin;
+    const nativeNotice = origin?.kind === 'task-notification' && !origin.subkind
+      && (!origin.producer || origin.producer === 'session-task');
+    if (current && (!current.runId || !(event.run_id || origin?.runId) || current.runId === (event.run_id || origin?.runId))) {
+      current.runId ||= event.run_id || origin?.runId;
+      const header = event.type === 'user' && nativeNotice && typeof event.message?.content === 'string'
+        ? event.message.content.split(/<(?:summary|event)>/, 1)[0] : '';
+      const status = event.status || event.patch?.status
+        || header.match(/<status>([^<]+)<\/status>/)?.[1];
+      if (['completed', 'failed', 'killed', 'stopped', 'cancelled', 'canceled'].includes(status)) {
+        current.terminal = true;
+        if (header && (origin.runId && origin.runId === current.runId
+            || current.toolId && notificationIds(event)?.toolId === current.toolId)) {
+          current.deliveredAt ??= this.ownedCommands.replySequence;
+        }
+      }
+    }
+    if (event.type !== 'result' || event.subtype !== 'success' || event.is_error || /^aborted_/.test(event.terminal_reason || '')
+        || Number.isInteger(event.result_index) && event.result_index <= this.ownedCommands.lastResultIndex) return;
+    const ownedBatch = nativeNotice && (this.ownsAgentRun(origin.runId) || this.ownedCommands.ownsRun(origin.runId));
+    for (const notice of this.agentNotifications.values()) {
+      if (!notice.terminal || notice.answered) continue;
+      const tagged = nativeNotice && notice.runId && notice.runId === origin.runId;
+      if (tagged && isNotificationOnlyResult(event)) {
+        notice.batchReceipt = true;
+        notice.deliveredAt ??= this.ownedCommands.replySequence;
+      }
+      if (event.num_turns > 0 && (tagged || ownedBatch && notice.batchReceipt
+          || this.ownedCommands.replySequence > notice.deliveredAt)) notice.answered = true;
+    }
   }
 
   rememberTools(event) {
-    let blocks = event.type === 'assistant' && event.message && event.message.content;
-    if (event.type === 'stream_event' && event.event && event.event.type === 'content_block_start') {
-      blocks = [event.event.content_block];
-    }
-    for (const block of Array.isArray(blocks) ? blocks : []) {
-      if (!block || block.type !== 'tool_use' || !block.id) continue;
+    for (const block of toolUses(event)) {
       this.toolIds.add(block.id);
-      if (/^(Agent|Task)$/i.test(String(block.name || ''))) this.agentToolIds.add(block.id);
+      if (isAgentTool(block.name)) this.agentToolIds.add(block.id);
     }
   }
 
@@ -179,7 +258,13 @@ class LiveTurnRouter {
     for (const key of ['tool_use_id', 'task_type', 'subagent_type', 'description', 'parent_task_id', 'ambient', 'is_backgrounded']) {
       if (task[key] !== undefined) row[key] = task[key];
     }
-    this.taskRuns.set(task.task_id, { runId, row, active: active && task.ambient !== true });
+    const ended = this.agentTaskIds.has(task.task_id) && (!active || (previous?.runId === runId && previous.ended));
+    this.taskRuns.set(task.task_id, { runId, row, ended, active: active && !ended && task.ambient !== true });
+  }
+
+  endedAgentRun(taskId, runId) {
+    const known = this.taskRuns.get(taskId);
+    return !!runId && known?.runId === runId && known.ended;
   }
 
   accept(event) {
@@ -190,10 +275,19 @@ class LiveTurnRouter {
     const runId = taskEvent ? event.run_id : notification && event.origin?.kind === 'task-notification' ? event.origin.runId : null;
     const previous = taskId && this.taskRuns.get(taskId);
     if (typeof runId === 'string' && previous && runId < previous.runId) return null;
+    if (taskEvent && this.endedAgentRun(taskId, runId) && (event.subtype === 'task_started' || event.subtype === 'task_progress'
+        || /^(pending|running|paused)$/.test(event.patch?.status || event.status))) return null;
+    // Child notifications have their own reply stream. An unknown child task
+    // must not hide the parent's next unstamped notification reply.
+    if (notification && !TaskClock.isRootEvent(event)) {
+      return this.active && this.ownsNotification(notification) ? event : null;
+    }
     if (event.type === 'system' && event.subtype === 'background_tasks_changed') {
       // This is a full snapshot. Replace only explicitly stale rows; unrelated
       // rows and genuine omissions retain their authoritative snapshot meaning.
-      const tasks = (Array.isArray(event.tasks) ? event.tasks : []).flatMap(task => {
+      if (!Array.isArray(event.tasks)) return null;
+      const tasks = event.tasks.flatMap(task => {
+        if (this.endedAgentRun(task?.task_id, task?.run_id)) return [];
         const current = task?.task_id && this.taskRuns.get(task.task_id);
         if (typeof task?.run_id === 'string' && current && task.run_id < current.runId) {
           return current.active ? [{ ...current.row }] : [];
@@ -204,6 +298,10 @@ class LiveTurnRouter {
     }
     const accepted = this.routeEvent(event);
     if (!accepted) return null;
+    if (TaskClock.isRootEvent(accepted)) {
+      this.observeAgentDelivery(taskId, accepted);
+      this.ownedCommands.ingest(accepted, accepted.type === 'result' && this.ownsAgentRun(accepted.origin?.runId));
+    }
     if (accepted.type === 'system' && accepted.subtype === 'background_tasks_changed') {
       const activeIds = new Set();
       for (const task of accepted.tasks) {
@@ -253,12 +351,47 @@ class LiveTurnRouter {
         return null;
       }
       this.replyOwner = stamp;
+      if (Array.isArray(event.user_message_uuids)) this.reportsConsumedInputs = true;
       this.userAccepted = true;
       this.foreignFrameActive = false;
       this.foreignNotificationPending = false;
     }
 
-    if (isNotificationOnlyResult(event)) return null;
+    const trackedNotifications = this.ownedCommands.size || this.hasPendingAgentResult();
+    if (!child && !stamp && event.origin?.kind === 'task-notification' && trackedNotifications
+        && (reply || event.type === 'result')) {
+      const runId = event.origin.runId;
+      const foreign = event.origin.subkind || event.origin.producer && event.origin.producer !== 'session-task'
+        || runId && !this.ownedCommands.ownsRun(runId)
+        && !this.ownsAgentRun(runId);
+      if (foreign || this.foreignNotificationPending && !runId) {
+        // Once an unrelated notification's result closes its stream, the
+        // next UUID-less reply may belong to our still-pending command.
+        if (event.type === 'result' && this.foreignNotificationPending && this.awaitingAgent) {
+          this.foreignNotificationPending = false;
+          this.replyOwner = null;
+        }
+        return null;
+      }
+      // A coalesced SDK batch can end with our task's result even if an
+      // unrelated notification was the last user echo. Its run ID identifies
+      // this result; earlier unattributed frames stay excluded.
+      if (runId && this.foreignNotificationPending && event.type === 'result' && event.num_turns > 0) {
+        this.foreignNotificationPending = false;
+        this.foreignFrameActive = false;
+        this.replyOwner = null;
+      }
+    }
+    if (isNotificationOnlyResult(event)) {
+      // A coalesced native batch may give its first command only this receipt.
+      // Keep its run identity for the shared model result; never publish the
+      // empty receipt as an answer or let it complete the Relay turn.
+      if (!child) {
+        this.observeAgentDelivery(null, event);
+        if (this.ownedCommands.ownsRun(event.origin.runId)) this.ownedCommands.ingest(event);
+      }
+      return null;
+    }
     if (event.type === 'command_lifecycle') {
       if (child || !this.sentIds.has(event.command_uuid)) return null;
       // CLI emits `started` for every absorbed/coalesced UUID. A queued event
@@ -287,7 +420,9 @@ class LiveTurnRouter {
           this.consumeSupplement(id);
           this.awaitingSupplementResults.delete(id);
         }
-      } else if (successfulResult) {
+      } else if (successfulResult && (!this.reportsConsumedInputs || stamp)) {
+        // Older SDKs lack consumed-input lists. On a producer that reports
+        // them, a UUID-less task notification result covers no client send.
         for (const id of this.awaitingSupplementResults) {
           if (!this.pendingSupplements.has(id)) this.awaitingSupplementResults.delete(id);
         }
@@ -296,11 +431,16 @@ class LiveTurnRouter {
     if (ids) {
       if (!this.ownsNotification(ids)) {
         if (ids.taskId) this.foreignTaskIds.add(ids.taskId);
-        if (!this.hasReply) {
+        if (!this.hasReply || trackedNotifications && event.type === 'user' && event.origin?.kind === 'task-notification') {
           this.foreignNotificationPending = true;
           this.replyOwner = UNATTRIBUTED_TURN;
         }
         return null;
+      }
+      if (event.type === 'user' && event.origin?.kind === 'task-notification'
+          && trackedNotifications && this.foreignNotificationPending) {
+        this.foreignNotificationPending = false;
+        this.replyOwner = this.sentIds.values().next().value;
       }
       return event;
     }
@@ -309,7 +449,7 @@ class LiveTurnRouter {
     if (event.type === 'result') {
       if (this.interruptRequested && /^aborted_(streaming|tools)$/.test(String(event.terminal_reason || ''))) return event;
       if (!stamp && !this.interruptRequested && event.origin && event.origin.kind === 'task-notification'
-          && !this.awaitingAgent && !this.agentTaskIds.size && !this.agentToolIds.size) return null;
+          && !this.awaitingAgent && !this.ownedCommands.size && !this.agentTaskIds.size && !this.agentToolIds.size) return null;
       // Fatal startup/session failures and interrupt results can have no UUID.
       // An explicitly foreign UUID was rejected above; never leave these real
       // failures running merely because no assistant frame preceded them.
@@ -356,7 +496,7 @@ class LiveTurnRouter {
         task && (this.taskIds.has(task.task_id) || this.toolIds.has(task.tool_use_id)
           || (this.hasReply && !foreignReply && !this.foreignTaskIds.has(task.task_id)))
       ));
-      for (const task of tasks) this.rememberTask(task);
+      for (const task of tasks) this.rememberTask(task, true);
       return { ...event, tasks };
     }
     if (event.type === 'system' && /^task_(started|updated|progress)$/.test(event.subtype || '')) {
@@ -372,10 +512,11 @@ class LiveTurnRouter {
         || structured.backgroundTaskId || structured.background_task_id;
       if (taskId && results.length) this.rememberTask({
         task_id: taskId, tool_use_id: results[0].tool_use_id,
-      });
+      }, results.length === 1 && !results[0].is_error && (structured.isAsync === true
+        || ['async_launched', 'remote_launched'].includes(structured.status)));
     }
     return event;
   }
 }
 
-module.exports = { LiveTurnRouter, isNotificationOnlyResult };
+module.exports = { LiveTurnRouter, isNotificationOnlyResult, isAgentTool, toolUses };

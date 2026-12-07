@@ -3,10 +3,58 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  _buildOptions,
   consumeOneShotMessages,
   oneShotTerminalError,
   sanitizeResultPermissionDenials,
 } = require('../src/main/sdk/claude-sdk');
+
+test('a staging write waits for its original package and a failed capture denies the SDK tool', async () => {
+  const calls = [];
+  let finishCapture;
+  const options = _buildOptions({ tools: ['Read', 'Edit', 'Write'], beforeSkillWrite: async file => {
+    calls.push(file);
+    if (file === 'changed') throw Error('generation baseline changed');
+    await new Promise(resolve => { finishCapture = resolve; });
+  } }, {});
+  const rule = options.hooks.PreToolUse.find(rule => rule.matcher === 'Write|Edit');
+  assert.equal(rule.onFailure, 'block');
+  const capture = rule.hooks[0];
+  let completed = false;
+  const pending = capture({ tool_name: 'Edit', tool_input: { file_path: 'existing' } })
+    .then(result => { completed = true; return result; });
+  await Promise.resolve();
+  assert.deepEqual(calls, ['existing']);
+  assert.equal(completed, false);
+  finishCapture();
+  assert.deepEqual(await pending, {}); // Normal policy and permission checks still apply.
+  const failed = await capture({ tool_name: 'Write', tool_input: { file_path: 'changed' } });
+  assert.equal(failed.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(failed.hookSpecificOutput.permissionDecisionReason, /baseline changed/);
+  assert.ok(!_buildOptions({}, {}).hooks.PreToolUse.some(rule => rule.matcher === 'Write|Edit'));
+});
+
+test('WSL staging permissions and snapshot hooks inspect the same host path and preserve the SDK input', async () => {
+  const seen = [];
+  const cwd = 'C:\\relay\\staging';
+  const policy = _buildOptions({ cwd, skillGenerationEnvironment: 'wsl',
+    beforeSkillWrite: file => { seen.push(file); },
+    canUseTool: (_name, input) => { seen.push(input.file_path ?? input.path); return { behavior: 'allow' }; },
+  }, {});
+  const hook = policy.hooks.PreToolUse.find(rule => rule.matcher === 'Write|Edit').hooks[0];
+  const edit = Object.freeze({ file_path: '/mnt/c/relay/staging/notes/SKILL.md' });
+  const hostFile = cwd + '\\notes\\SKILL.md';
+  await hook({ tool_name: 'Edit', tool_input: edit });
+  await policy.canUseTool('Edit', edit, {});
+  await policy.canUseTool('Glob', { path: 'notes', pattern: '**/*.md' }, {});
+  assert.deepEqual(seen, [hostFile, hostFile, cwd + '\\notes']);
+  for (const file of ['/etc/notes.md', '../outside', '/mnt/c/relay/staging/notes/../escape', 'C:/relay/staging/notes', 'notes\\note.md', 'file:///mnt/c/outside', '~/notes']) {
+    const input = { file_path: file };
+    assert.equal((await hook({ tool_name: 'Write', tool_input: input })).hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal((await policy.canUseTool('Write', input, {})).behavior, 'deny');
+  }
+  assert.equal(seen.length, 3);
+});
 
 test('一次性执行在后台 Bash 后的最终 result 立即停止消费', async () => {
   const emitted = [];
@@ -251,4 +299,108 @@ test('one-shot publication drops old run completions and waits for the current a
   assert.equal(result.result, 'Current run delivered');
   assert.equal(emitted.some(event => event.subtype === 'task_notification' && event.run_id === '001'), false);
   assert.equal(emitted.filter(event => event.type === 'result').length, 2);
+});
+
+test('one-shot waits for a fast owned background Agent summary and then drains its write warning', async () => {
+  const emitted = [];
+  const start = { type: 'system', subtype: 'task_started', task_id: 'review', run_id: '01',
+    tool_use_id: 'review-call', task_type: 'local_agent', is_backgrounded: true };
+  const result = { type: 'result', subtype: 'success', num_turns: 1, result: 'Review submitted.', session_id: 'main' };
+  const summary = { ...result, result: 'Review complete.', origin: { kind: 'task-notification', producer: 'session-task', runId: '01' } };
+  const warning = { type: 'system', subtype: 'session_writes_lost', session_id: 'main', error_code: 'ENOSPC', lost: ['transcript'] };
+  const terminal = await consumeOneShotMessages([
+    { type: 'assistant', user_message_uuid: 'user', message: { content: [{ type: 'tool_use', name: 'Agent', id: 'review-call' }] } },
+    start, { ...start, subtype: 'task_notification', status: 'completed' },
+    { ...result, user_message_uuid: 'user' }, summary, warning,
+  ], event => emitted.push(event), { userMessageId: 'user' });
+  assert.equal(terminal, summary);
+  assert.equal(emitted.at(-1), warning);
+});
+
+test('one-shot preserves its result while draining only its own root session write warning', async () => {
+  const result = { type: 'result', subtype: 'success', result: 'delivered', session_id: 'real' };
+  const warning = { type: 'system', subtype: 'session_writes_lost', session_id: 'real', error_code: 'ENOSPC', lost: ['transcript'] };
+  const events = [];
+  const terminal = await consumeOneShotMessages([result, { type: 'assistant' }, { ...warning, session_id: 'foreign' },
+    { ...warning, agent_id: 'child' }, warning, warning], event => events.push(event));
+  assert.equal(terminal, result);
+  assert.deepEqual(events, [result, warning]);
+});
+
+test('one-shot finishes on deadline when a background child holds the SDK stream open', { timeout: 2000 }, async () => {
+  let release, cleaned = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const result = { type: 'result', subtype: 'success', result: 'done', session_id: 'real' };
+  async function* blocked() {
+    try { yield result; await gate; yield { type: 'assistant' }; }
+    finally { cleaned = true; }
+  }
+  const emitted = [];
+  try {
+    assert.equal(await consumeOneShotMessages(blocked(), event => emitted.push(event), { exitGraceMs: 15 }), result);
+    assert.deepEqual(emitted, [result]);
+  } finally { release(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(cleaned);
+});
+
+test('a remaining background shell closes the one-shot query before it can request another turn', async () => {
+  const result = { type: 'result', subtype: 'success', result: 'done', session_id: 'sdk-session' };
+  let readAfterResult = false;
+  async function* backgroundShell() {
+    yield { type: 'system', subtype: 'task_started', task_id: 'sleep', task_type: 'local_bash', is_backgrounded: true };
+    yield result;
+    readAfterResult = true;
+    yield { type: 'system', subtype: 'task_notification', task_id: 'sleep', status: 'completed' };
+  }
+  const emitted = [];
+  assert.equal(await consumeOneShotMessages(backgroundShell(), event => emitted.push(event)), result);
+  assert.equal(readAfterResult, false);
+  assert.equal(emitted.length, 2);
+});
+
+test('stops only live local commands proven by this input before draining the CLI exit warning', async () => {
+  const id = 'our-session', input = 'our-input';
+  const result = { type: 'result', subtype: 'success', session_id: id, result: 'finished' };
+  const warning = { type: 'system', subtype: 'session_writes_lost', session_id: id, error_code: 'ENOSPC', lost: ['transcript'] };
+  const calls = ['a', 'b'].map(key => ({ type: 'tool_use', name: 'Bash', id: 'call-' + key, input: {} }));
+  const assistant = { type: 'assistant', user_message_uuid: input, session_id: id, message: { content: calls } };
+  const tasks = calls.map((call, index) => ({ task_type: 'local_bash', task_id: 'task-' + index, tool_use_id: call.id }));
+  const snapshot = entries => ({ type: 'system', subtype: 'background_tasks_changed', tasks: entries, session_id: id });
+  const pending = [], emitted = [];
+  const stopTask = taskId => new Promise(resolve => {
+    pending.push({ resolve, taskId });
+    if (pending.length === 2) pending.forEach(item => item.resolve());
+  });
+  assert.equal(await consumeOneShotMessages([assistant, snapshot(tasks), result, warning], event => emitted.push(event),
+    { userMessageId: input, stopTask, exitGraceMs: 200 }), result);
+  assert.deepEqual(pending.map(item => item.taskId), ['task-0', 'task-1']);
+  assert.deepEqual(emitted.slice(-2), [result, warning]);
+
+  for (const unowned of [
+    { task_id: 'other-client', tool_use_id: 'different-tool', task_type: 'local_bash' },
+    { task_id: 'unknown', tool_use_id: calls[0].id, task_type: 'remote_agent_process' },
+    { task_id: 'unlinked', task_type: 'local_monitor' },
+  ]) {
+    const seen = [], stopped = [];
+    await consumeOneShotMessages([assistant, snapshot([...tasks, unowned]), result, warning], event => seen.push(event),
+      { userMessageId: input, stopTask: taskId => stopped.push(taskId) });
+    assert.deepEqual(stopped, [], 'a mixed or unowned snapshot must never be stopped through SDK control');
+    assert.equal(seen.at(-1), result);
+  }
+
+  for (const failure of ['throw', 'timeout', 'cancel']) {
+    const abort = new AbortController(), stopped = [], seen = [];
+    await consumeOneShotMessages([assistant, snapshot(tasks), result, warning], event => seen.push(event), {
+      userMessageId: input, signal: abort.signal, exitGraceMs: 20,
+      stopTask(taskId) {
+        stopped.push(taskId);
+        if (failure === 'throw') throw Error('no longer running');
+        if (failure === 'cancel') queueMicrotask(() => abort.abort());
+        return new Promise(() => {});
+      },
+    });
+    assert.equal(seen.at(-1), result);
+    assert.deepEqual(stopped, ['task-0', 'task-1']);
+  }
 });

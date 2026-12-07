@@ -62,6 +62,17 @@ test('a late task-stop acknowledgement cannot affect a new turn', async () => {
   session.jobId = 'r2'; finish(); assert.equal((await pending).stale, true);
 });
 
+test('the Monitor row remains stoppable with an owned task handle between SDK snapshots', async () => {
+  const calls = [];
+  const session = { convId: 'a', jobId: 'run', busy: true, backgroundTaskTracker: { tasks: new Map() },
+    turnRouter: { ownedCommands: { activeTaskIds: () => ['monitor'] } },
+    child: { stopTask: async id => calls.push(id) } };
+  const args = { session, convId: 'a', jobId: 'run', isCurrent: current => current === session };
+  assert.equal((await stopOwnedTask({ ...args, taskId: 'other' })).ok, false);
+  assert.equal((await stopOwnedTask({ ...args, taskId: 'monitor' })).requested, true);
+  assert.deepEqual(calls, ['monitor']);
+});
+
 test('structured helpers trust only successful final SDK structured_output', async () => {
   async function* stream(result) { yield { type: 'assistant', message: { content: [{ type: 'text', text: '{"value":"wrong"}' }] } }; yield result; }
   const validate = value => ({ success: typeof value?.value === 'string', data: value });

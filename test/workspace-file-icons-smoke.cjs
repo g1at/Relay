@@ -40,10 +40,15 @@ app.whenReady().then(async()=>{
   await act(`
     window.relayConversationWorkspace=()=>({conversationId:'icon-fixture',workingDir:'D:/Synthetic/IconReview',title:'文件图标示例'});window.dispatchEvent(new CustomEvent('relay:conversation-changed'));
     messagesEl.replaceChildren();appendMessage('assistant',${JSON.stringify('## 交付文件\n\n- [worker.py](D:/Synthetic/IconReview/worker.py:3) — 数据整理脚本\n- [verify_output.py](D:/Synthetic/IconReview/verify_output.py:1) — 结果校验\n- [README.md](D:/Synthetic/IconReview/README.md) — 使用说明\n\n[worker.py](D:/Synthetic/IconReview/worker.py)\n\n[report.pdf](D:/Synthetic/IconReview/report.pdf)\n\n[release.zip](D:/Synthetic/IconReview/release.zip)')});
+    const owner={conversationId:'icon-fixture',runId:'icon-run',turnTs:'icon-time'};
+    const turn={runId:owner.runId,ts:owner.turnTs,deliverables:{version:1,...owner,status:'complete',
+      items:[{id:'worker',name:'worker.py',path:'D:/Synthetic/IconReview/worker.py'}]}};
+    const conversation={id:owner.conversationId,turns:[turn]};
+    RelayTurnDeliverables.createController({container:messagesEl,getConversation:()=>conversation}).render(turn,{conversationId:conversation.id,turnIndex:0});
     const specimen=document.createElement('section');specimen.id='iconSpecimen';specimen.innerHTML='<h1>文件图标</h1><p>16 / 18 / 24 px · 同一套图形，在列表、链接与交付卡片里保持一致。</p><div class="icon-specimen-grid"></div>';
     for(const [name,options] of iconReview.samples){const cell=document.createElement('div');cell.className='icon-specimen-item';const marks=document.createElement('div');marks.className='icon-specimen-marks';for(const size of [16,18,24]){const svg=relayWorkspaceFileTypes.createIcon(name,{...options,title:true});svg.style.setProperty('--workspace-file-icon-size',size+'px');marks.append(svg);}const copy=document.createElement('div');copy.className='icon-specimen-copy';const title=document.createElement('strong');title.textContent=relayWorkspaceFileTypes.describe(name,options).label;const subtitle=document.createElement('small');subtitle.textContent=name;copy.append(title,subtitle);cell.append(marks,copy);specimen.lastElementChild.append(cell);}document.body.append(specimen);
   `);
-  await waitFor("messagesEl.querySelectorAll('.relay-file-card').length===3");
+  await waitFor("messagesEl.querySelectorAll('.relay-file-card').length===1");
   await check('ArtworkStaysStaticAndAccessibilityLabelsRemainSafe', `(()=>{const icons=[...document.querySelectorAll('#iconSpecimen svg')];const unsafe=relayWorkspaceFileTypes.createIcon('<svg onload=alert(1)>.py',{title:'<svg onload=alert(1)>'});return icons.length===66&&icons.every(el=>el.getAttribute('viewBox')==='0 0 24 24'&&el.getAttribute('role')==='img'&&!el.querySelector('script,image,use,foreignObject'))&&!unsafe.querySelector('[onload]')&&unsafe.querySelector('title').textContent==='<svg onload=alert(1)>';})()`);
   for(const theme of ['light','dark']){
     await act(`document.documentElement.dataset.theme=${JSON.stringify(theme)};document.getElementById('iconSpecimen').hidden=false;`);
@@ -53,7 +58,7 @@ app.whenReady().then(async()=>{
     await waitFor("document.querySelectorAll('.workspace-file-row').length>=21");
     await act("const row=document.querySelector('[data-path=src]');if(row.getAttribute('aria-expanded')!=='true')row.click();");
     await waitFor("!!document.querySelector('[data-path=\"src/worker.py\"]')");
-    await check('TreeInlineAndCardUseMatchingTypeArtwork-'+theme, `(()=>{const tree=document.querySelector('[data-path="worker.py"] .workspace-file-icon'),link=messagesEl.querySelector('a:not(.relay-file-card) .workspace-file-icon[data-file-kind=python]'),card=messagesEl.querySelector('.relay-file-card .workspace-file-icon[data-file-kind=python]');return tree&&link&&card&&tree.innerHTML===link.innerHTML&&link.innerHTML===card.innerHTML&&link.getBoundingClientRect().width===16&&card.getBoundingClientRect().width===25&&document.querySelector('[data-path=src] .workspace-file-icon').dataset.fileKind==='folder-open';})()`);
+    await check('TreeInlineAndCardUseMatchingTypeArtwork-'+theme, `(()=>{const tree=document.querySelector('[data-path="worker.py"] .workspace-file-icon'),link=messagesEl.querySelector('a:not(.relay-file-card) .workspace-file-icon[data-file-kind=python]'),card=messagesEl.querySelector('.relay-file-card .workspace-file-icon[data-file-kind=python]');return tree&&link&&card&&tree.innerHTML===link.innerHTML&&link.innerHTML===card.innerHTML&&link.getBoundingClientRect().width===16&&card.getBoundingClientRect().width===18&&document.querySelector('[data-path=src] .workspace-file-icon').dataset.fileKind==='folder-open';})()`);
     await capture('file-icons-context-'+theme);
     await act("messagesEl.querySelector('a:not(.relay-file-card) .workspace-file-icon[data-file-kind=python]').closest('a').click();");
     await waitFor("document.querySelector('.workspace-tab[aria-selected=true] .workspace-file-icon')?.dataset.fileKind==='python'");

@@ -20,8 +20,10 @@ const server = http.createServer((req, res) => {
     let body; try { body = JSON.parse(raw || '{}'); } catch (_) { res.writeHead(400); res.end('{}'); return; }
     if (req.url.includes('count_tokens')) { res.end('{"input_tokens":25}'); return; }
     if (!req.url.includes('/messages')) { res.writeHead(404); res.end('{}'); return; }
-    const images = (body.messages || []).flatMap(message => Array.isArray(message.content) ? message.content.filter(block => block.type === 'image') : []);
+    const blocks = (body.messages || []).flatMap(message => Array.isArray(message.content) ? message.content : []);
+    const images = blocks.filter(block => block.type === 'image');
     observations.push({ case: activeCase, imageCount: images.length,
+      referenceManifest: blocks.some(block => block.type === 'text' && block.text === 'linked-reference-' + activeCase),
       exactPng: images.some(image => image.source && image.source.media_type === 'image/png' && image.source.data === PNG.toString('base64')) });
     const message = { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', model: body.model,
       content: [{ type: 'text', text: 'image-fixture-complete' }], stop_reason: 'end_turn', stop_sequence: null,
@@ -54,7 +56,8 @@ async function deadline(promise) {
     HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', http_proxy: '', https_proxy: '', all_proxy: '', NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' };
   const params = { cwd: root, model: 'image-fixture-model', tools: [], runtimeEnv };
   activeCase = 'one-shot';
-  ({ handle } = relay.runOneShot({ ...params, prompt: 'Synthetic screenshot fixture.', files: [{ path: imagePath }], onEvent: event => events.push(event) }));
+  ({ handle } = relay.runOneShot({ ...params, prompt: 'Synthetic screenshot fixture.', files: [{ path: imagePath }],
+    referenceManifest: 'linked-reference-' + activeCase, onEvent: event => events.push(event) }));
   await deadline(handle.whenClosed());
   assert.ok(events.some(event => event.type === 'result' && !event.is_error && event.result === 'image-fixture-complete'));
   assert.equal(events.at(-1).exitCode, 0); handle = null;
@@ -65,7 +68,8 @@ async function deadline(promise) {
     activeCase = 'live-' + (priority || 'first');
     const done = new Promise(resolve => { finish = resolve; });
     const arrived = priority === undefined ? new Promise(resolve => { requestArrived = resolve; }) : null;
-    assert.equal(handle.push('Synthetic screenshot fixture.', { uuid: randomUUID(), files: [{ path: imagePath }], priority }), true);
+    assert.equal(handle.push('Synthetic screenshot fixture.', { uuid: randomUUID(), files: [{ path: imagePath }], priority,
+      referenceManifest: 'linked-reference-' + activeCase }), true);
     if (arrived) {
       await deadline(arrived);
       const started = Date.now(); let timer;
@@ -81,7 +85,7 @@ async function deadline(promise) {
     assert.equal(result.is_error, false); assert.equal(result.result, 'image-fixture-complete');
   }
   await deadline(handle.kill()); handle = null;
-  for (const name of ['one-shot', 'live-first', 'live-next', 'live-later']) assert.ok(observations.some(item => item.case === name && item.exactPng), name);
+  for (const name of ['one-shot', 'live-first', 'live-next', 'live-later']) assert.ok(observations.some(item => item.case === name && item.exactPng && item.referenceManifest), name);
   assert.equal(JSON.stringify(events).includes(PNG.toString('base64')), false);
   console.log(JSON.stringify({ ok: true, platform: process.platform, cases: observations, eventImageDataStripped: true, contextDuringResponse }));
 })().catch(error => { console.error(error.message); process.exitCode = 1; }).finally(async () => {

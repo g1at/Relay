@@ -54,14 +54,14 @@ app.whenReady().then(async () => {
   win = new BrowserWindow({ width: 1000, height: 780, show: false,
     webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false } });
   await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body><main id="host"></main></body></html>'));
-  for (const file of ['styles.css', 'conversation-stream.css', 'read-only-markdown.css']) await win.webContents.insertCSS(fs.readFileSync(path.join(root, 'renderer', file), 'utf8'));
+  for (const file of ['styles.css', 'conversation-stream.css', 'read-only-markdown.css', 'subagent-history.css']) await win.webContents.insertCSS(fs.readFileSync(path.join(root, 'renderer', file), 'utf8'));
   await win.webContents.insertCSS('body{display:block;height:100vh;overflow:auto;background:var(--bg)}#host{width:min(740px,calc(100vw - 40px));margin:24px auto;min-width:0}');
   const appSource = fs.readFileSync(path.join(root, 'renderer/app.js'), 'utf8');
   report.sourceHashes = Object.fromEntries(['app.js', 'activity-stream.js', 'assistant-output.js'].map(file => [file, crypto.createHash('sha256').update(fs.readFileSync(path.join(root, 'renderer', file))).digest('hex')]));
   for (const file of ['vendor/marked.umd.js', 'vendor/highlight.min.js', 'stream-markdown.js']) await evaluate(fs.readFileSync(path.join(root, 'renderer', file), 'utf8') + '\nvoid 0;');
   await evaluate(appSource.slice(0, appSource.indexOf('const messagesEl =')) + '\nvoid 0;');
-  for (const file of ['read-only-markdown.js', 'task-continuity.js', 'assistant-output.js', 'activity-stream.js']) await evaluate(fs.readFileSync(path.join(root, 'renderer', file), 'utf8') + '\nvoid 0;');
-  for (const name of ['activityOutputItems', 'activityEventsForClaudeEvent']) await evaluate(declaration(appSource, name) + '\nvoid 0;');
+  for (const file of ['read-only-markdown.js', 'task-continuity.js', 'assistant-output.js', 'history-search-text.js', 'subagent-identity.js', 'activity-stream.js', 'subagent-history.js']) await evaluate(fs.readFileSync(path.join(root, 'renderer', file), 'utf8') + '\nvoid 0;');
+  for (const name of ['boundedChildOutput', 'activityOutputItems', 'activityEventsForClaudeEvent', 'activityStateForTurn', 'savedAssistantDisplay']) await evaluate(declaration(appSource, name) + '\nvoid 0;');
   await evaluate(legacyProjection.toString() + '\nvoid 0;');
   await act(
     "window.review={errors:[],actions:[],first:'FIRST_CHILD_ROUND',second:'SECOND_CHILD_ROUND',main:'MAIN_AGENT_ONLY'};" +
@@ -69,10 +69,13 @@ app.whenReady().then(async () => {
     "window.api={tasks:{stopTask:()=>review.actions.push('stop'),backgroundTask:()=>review.actions.push('background')}};" +
     "window.state=RelayActivity.createState();window.outputState=RelayAssistantOutput.createState();" +
     "window.stream=RelayActivity.createElement(state,{collapseOnComplete:false});document.getElementById('host').append(stream);" +
-    "window.sync=()=>{state.items=RelayAssistantOutput.mergeActivityItems(state.items,activityOutputItems(outputState,state.items));RelayActivity.updateElement(stream,state,{collapseOnComplete:false});};" +
+    "window.pane=document.createElement('aside');document.getElementById('host').append(pane);" +
+    "window.historyView=RelaySubagentHistory.create({mount:pane,api:{getSubagentMessages:async()=>({ok:true,items:[]})}});" +
+    "window.addEventListener('relay:open-subagent',({detail})=>{review.selection={...detail,convId:'fixture',runId:'turn',title:detail.displayName};historyView.open(review.selection);});" +
+    "window.sync=()=>{state.items=RelayAssistantOutput.mergeActivityItems(state.items,activityOutputItems(outputState,state.items));RelayActivity.updateElement(stream,state,{collapseOnComplete:false});if(review.selection)historyView.update(review.selection);};" +
     "window.emit=event=>{RelayAssistantOutput.ingest(outputState,event);for(const e of activityEventsForClaudeEvent(event,state))RelayActivity.ingest(state,e);sync();};" +
     "window.mainNarration=()=>Array.from(stream.querySelectorAll('.is-narration')).map(el=>el.textContent).join('\\n');" +
-    "window.row=id=>stream.querySelector('[data-process-id=\"'+id+'\"]');" +
+    "window.agentName=()=>stream.querySelector('.process-subagent-name');" +
     "window.full=(id,text,extra={})=>({type:'assistant',uuid:id,message:{id,content:[{type:'text',text}]},...extra});" +
     "window.delta=(id,text,parent)=>{emit({type:'stream_event',parent_tool_use_id:parent,event:{type:'message_start',message:{id}}});emit({type:'stream_event',parent_tool_use_id:parent,event:{type:'content_block_start',index:0,content_block:{type:'text',text:''}}});emit({type:'stream_event',parent_tool_use_id:parent,event:{type:'content_block_delta',index:0,delta:{type:'text_delta',text}}});};"
   );
@@ -86,9 +89,9 @@ app.whenReady().then(async () => {
   );
   await check('legacy projection reproduces unowned child narration before receipt', 'review.legacyLeak');
   await check('streaming child does not enter main narration', 'mainNarration().includes(review.main)&&!mainNarration().includes(review.first)');
-  await check('streaming child is inspectable before its final frame', 'row("agent-call")?.classList.contains("is-inspectable")');
-  await act('row("agent-call").click();review.taskRow=row("agent-call");');
-  await check('task expansion shows the current streaming text', 'review.taskRow.classList.contains("is-expanded")&&review.taskRow.querySelector(".process-inspector").textContent.includes(review.first)');
+  await check('streaming child is inspectable before its final frame', '!!agentName()');
+  await act('agentName().click();review.taskRow=agentName();');
+  await check('selected record shows the current streaming text', 'review.selection.toolUseId==="agent-call"&&pane.textContent.includes(review.first)');
   await act(
     "emit(full('child-1',review.first+'：第一轮流式内容。',{parent_tool_use_id:'agent-call'}));" +
     "emit({type:'system',subtype:'task_notification',task_id:'agent-fixture',tool_use_id:'agent-call',status:'completed',summary:'第一轮完成'});" +
@@ -99,24 +102,69 @@ app.whenReady().then(async () => {
     "delta('child-2',review.second+'：第二轮流式内容。','agent-call');"
   );
   await check('same agent after SendMessage retains exactly one task row', 'state.items.filter(i=>i.type==="task"&&i.taskId==="agent-fixture").length===1');
-  await check('task DOM and expansion persist while follow-up streams', 'row("agent-call")===review.taskRow&&review.taskRow.classList.contains("is-expanded")');
-  await check('both child rounds remain available under the task', 'review.taskRow.querySelector(".process-inspector").textContent.includes(review.first)&&review.taskRow.querySelector(".process-inspector").textContent.includes(review.second)');
-  await check('SendMessage receipt does not replace original Agent task result', 'review.taskRow.textContent.includes(review.first)&&!review.taskRow.querySelector(".process-inspector").textContent.includes("Message delivered")');
+  await check('task DOM and selected record persist while follow-up streams', 'agentName()===review.taskRow&&review.selection.taskId==="agent-fixture"');
+  await check('both child rounds remain available under the task', 'pane.textContent.includes(review.first)&&pane.textContent.includes(review.second)');
+  await check('SendMessage receipt does not replace original Agent task result', '!pane.textContent.includes("Message delivered")&&pane.textContent.includes(review.first)');
   await check('second child round also stays outside main narration', '!mainNarration().includes(review.first)&&!mainNarration().includes(review.second)');
   await act(
     "review.protocol='<tool_call><function=fakeWrite><parameter=path>fixture.txt</parameter></function></tool_call>\\n<script>window.review.xmlExecuted=true</script>';" +
     "emit(full('child-2',review.second+'：第二轮流式内容。\\n'+review.protocol,{parent_tool_use_id:'agent-call'}));" +
     "emit({type:'system',subtype:'task_notification',task_id:'agent-fixture',tool_use_id:'send-call',status:'completed',summary:'第二轮完成'});"
   );
-  await check('child XML remains inert literal detail without pseudo tool execution', '!review.xmlExecuted&&!stream.querySelector("script,tool_call,function")&&review.actions.length===0&&!state.items.some(i=>i.toolName==="fakeWrite")&&review.taskRow.querySelector(".process-inspector").textContent.includes("<tool_call>")');
+  await check('child XML remains inert literal detail without pseudo tool execution', '!review.xmlExecuted&&!pane.querySelector("script,tool_call,function")&&review.actions.length===0&&!state.items.some(i=>i.toolName==="fakeWrite")&&pane.textContent.includes("<tool_call>")');
   await check('all task rounds finish without promoting child prose to the main stream', 'state.items.find(i=>i.type==="task"&&i.taskId==="agent-fixture").status==="success"&&!mainNarration().includes(review.first)&&!mainNarration().includes(review.second)');
   win.showInactive(); await settle();
   fs.writeFileSync(path.join(output, 'synthetic-expanded-light.png'), (await win.webContents.capturePage()).toPNG());
-  await act('review.savedActivity=RelayActivity.serialize(state);review.savedOutput=RelayAssistantOutput.serialize(outputState);state=RelayActivity.hydrate(review.savedActivity);outputState=RelayAssistantOutput.createState(review.savedOutput);stream.remove();stream=RelayActivity.createElement(state,{collapseOnComplete:false});document.getElementById("host").append(stream);sync();row("agent-call").click();');
-  await check('serialized history preserves two child rounds and main isolation', 'state.items.filter(i=>i.type==="task"&&i.taskId==="agent-fixture").length===1&&row("agent-call").querySelector(".process-inspector").textContent.includes(review.first)&&row("agent-call").querySelector(".process-inspector").textContent.includes(review.second)&&!mainNarration().includes(review.first)&&!mainNarration().includes(review.second)');
+  await act('review.savedActivity=RelayActivity.serialize(state);review.savedOutput=RelayAssistantOutput.serialize(outputState);historyView.close();review.selection=null;state=RelayActivity.hydrate(review.savedActivity);outputState=RelayAssistantOutput.createState(review.savedOutput);stream.remove();stream=RelayActivity.createElement(state,{collapseOnComplete:false});document.getElementById("host").prepend(stream);sync();agentName().click();');
+  await check('serialized history preserves two child rounds and main isolation', 'state.items.filter(i=>i.type==="task"&&i.taskId==="agent-fixture").length===1&&pane.textContent.includes(review.first)&&pane.textContent.includes(review.second)&&!mainNarration().includes(review.first)&&!mainNarration().includes(review.second)');
   await act('document.documentElement.dataset.theme="dark";'); win.setSize(420, 720); await settle();
   await check('expanded child details fit narrow windows', 'document.documentElement.scrollWidth<=innerWidth&&stream.scrollWidth<=stream.clientWidth+1');
   fs.writeFileSync(path.join(output, 'synthetic-expanded-narrow-dark.png'), (await win.webContents.capturePage()).toPNG());
+  for (const fixture of [
+    { name: 'SendMessage', id: 'calendar-send', version: 5, marker: '日程核对完毕。',
+      input: { message: '日程核对完毕。', summary: '日程核对', to: 'calendar-peer' } },
+    { name: 'mcp__calendar__select', id: 'calendar-select', version: 6, marker: '周会安排',
+      input: { label: '周会安排', query: { days: [1, 3], includeDrafts: false } } },
+  ]) {
+    await act(`
+      review.fixture = ${JSON.stringify(fixture)};
+      const {id,name,input} = review.fixture;
+      const messageId = id + '-note';
+      review.echo = JSON.stringify(input);
+      delta(messageId, review.echo.slice(0, 7));
+      review.partialLeak = mainNarration().includes(review.echo.slice(0, 7));
+      emit({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'text_delta',text:review.echo.slice(7)}}});
+      review.pendingLeak = mainNarration().includes(review.echo);
+      const tool = {type:'tool_use',id,name,input};
+      emit({type:'assistant',uuid:id+'-frame',message:{id:messageId,content:[{type:'text',text:review.echo},tool]}});
+      emit({type:'user',uuid:id+'-receipt',message:{content:[{type:'tool_result',tool_use_id:id,content:'完成'}]}});
+      window.echoRow = host => host.querySelector('[data-process-id="' + id + '"]');
+      window.openEcho = host => {
+        if (host.classList.contains('is-collapsed')) host.querySelector('.process-summary').click();
+        const row = echoRow(host);
+        row.closest('.process-tool-group:not(.is-expanded)')?.querySelector('.process-tool-group-summary').click();
+        row.click();
+        return Promise.allSettled(host.getAnimations({subtree:true}).filter(a=>a instanceof CSSTransition).map(a=>a.finished));
+      };
+      return openEcho(stream);
+    `);
+    await check(`streamed ${fixture.name} arguments stay in the expandable tool card`,
+      '!review.partialLeak && !review.pendingLeak && !mainNarration().includes(review.echo) && echoRow(stream).getAttribute("aria-expanded")==="true" && echoRow(stream).querySelector(".process-inspector").innerText.includes(review.fixture.marker)');
+    await act(`
+      const {id,version} = review.fixture;
+      const saved = RelayAssistantOutput.serialize(outputState);
+      saved.version = version;
+      const tool = saved.messages.find(m => m.id === id+'-note').blocks.find(b => b.type === 'tool_use');
+      delete tool.name; delete tool.echoOf; delete tool.inputChecked; delete tool.sendInputChecked;
+      if (version < 6) delete tool.toolUseId;
+      const history = activityStateForTurn({output:saved,activity:RelayActivity.serialize(state)}, {settled:true});
+      review.replayed = RelayActivity.createElement(history,{collapseOnComplete:false});
+      document.getElementById('host').append(review.replayed);
+      return openEcho(review.replayed);
+    `);
+    await check(`legacy v${fixture.version} history retains ${fixture.name} parameters without duplicate narration`,
+      '![...review.replayed.querySelectorAll(".is-narration")].some(row=>row.textContent.includes(review.echo)) && echoRow(review.replayed).getAttribute("aria-expanded")==="true" && echoRow(review.replayed).querySelector(".process-inspector").innerText.includes(review.fixture.marker)');
+  }
   const progressArg = process.argv.find(arg => arg.startsWith('--progress='));
   if (progressArg) {
     const progressPath = progressArg.slice('--progress='.length), bytes = fs.readFileSync(progressPath), progress = JSON.parse(bytes);

@@ -105,7 +105,8 @@ test('continuous registry changes stop preparation without sending an obsolete t
   assert.equal(h.statuses.some(value => value.phase === 'settled'), false);
 });
 
-test('preparation gates all input, then pushes once with the original UUID', async () => {
+test('preparation gates all input, then pushes once with the original UUID', async t => {
+  t.mock.method(Date, 'now', () => 1000);
   const h = harness(), pending = h.dispatch();
   assert.equal(h.session.pendingInput, pending);
   assert.deepEqual(h.pushes, []);
@@ -390,7 +391,9 @@ for (const stage of ['initialization', 'mode', 'input']) {
   });
 }
 
-test('cold Query initialization does not consume the bounded MCP preparation window', async () => {
+test('cold Query initialization does not consume the bounded MCP preparation window', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
   const h = harness(), initialized = deferred(), mode = deferred();
   let modeCalls = 0;
   h.session.child.whenReady = ({ signal }) => {
@@ -402,6 +405,7 @@ test('cold Query initialization does not consume the bounded MCP preparation win
   assert.deepEqual(h.statuses, [{ phase: 'preparing', stage: 'initializing', items: [] }]);
   assert.equal(modeCalls, 0);
   assert.equal(h.preparations.length, 0);
+  now += 20000;
   initialized.resolve();
   await new Promise(setImmediate);
   assert.equal(modeCalls, 1);

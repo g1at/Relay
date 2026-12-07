@@ -9,6 +9,12 @@ const { prepareAttachmentContent, snapshotAttachments, stripAttachmentImageData,
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
 const windowsPath = 'C:\\Users\\fixture\\AppData\\Roaming\\relay\\attachments\\截图 & example.png';
+test('local reference metadata travels in a separate SDK block in native and WSL sessions', async () => {
+  for (const environment of ['native', 'wsl']) {
+    const blocks = await prepareAttachmentContent('用户自己写的问题', [], { environment, referenceManifest: '引用目录' });
+    assert.deepEqual(blocks, [{ type: 'text', text: '用户自己写的问题' }, { type: 'text', text: '引用目录' }]);
+  }
+});
 test('packaged Relay includes the shared attachment SDK input boundary', () => {
   const manifest = require('../package.json');
   assert.ok(manifest.build.files.includes('src/main/**/*.js') && fs.existsSync(path.join(__dirname, '../src/main/sdk/attachment-input.js')));

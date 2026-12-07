@@ -85,39 +85,39 @@ app.whenReady().then(async () => {
   await click('#btnPlugins');
   await waitFor('!!pluginsFixture.pendingOverview&&!!pluginsFixture.pendingConfig');
   await check('skillNavigationFilterAndSearchVisibleBeforeFirstDataOrConfig',
-    "visible('.plugins-skill-navigation')&&document.querySelectorAll('[data-skill-view]').length===3&&visible('#pluginsSkillFilter')&&visible('[data-plugin-search=skill]')&&document.querySelector('[data-skill-view=library]').getAttribute('aria-selected')==='true'&&!visible('#skillSection .plugins-maintenance')&&!visible('#skillSection [data-draft-review]')&&!visible('#pluginsCategory-skill .plugins-search-empty')&&document.getElementById('pluginsRefresh').disabled");
-  await act("pluginsFixture.firstSkillNav=document.querySelector('.plugins-skill-navigation');pluginsFixture.firstSkillSearch=document.querySelector('[data-plugin-search=skill]');pluginsFixture.panelFrames=[];pluginsFixture.watchSkillFrames=true;pluginsFixture.expectedSkillView='library';const watch=()=>{if(!pluginsFixture.watchSkillFrames)return;const selected=document.querySelector('[data-skill-view][aria-selected=true]')?.dataset.skillView;const bad=selected!==pluginsFixture.expectedSkillView||(selected!=='library'&&visible('#skillSection [data-list]'))||(selected!=='updates'&&visible('#skillSection [data-draft-review]'))||(selected!=='maintenance'&&visible('#skillSection .plugins-maintenance'));if(bad)pluginsFixture.panelFrames.push({selected,expected:pluginsFixture.expectedSkillView});requestAnimationFrame(watch);};requestAnimationFrame(watch);");
+    "visible('.plugins-skill-navigation')&&document.querySelectorAll('[data-skill-view]').length===2&&!document.querySelector('[data-skill-update-badge]')&&visible('#pluginsSkillFilter')&&visible('[data-plugin-search=skill]')&&document.querySelector('[data-skill-view=library]').getAttribute('aria-selected')==='true'&&!visible('#skillSection .plugins-maintenance')&&!visible('#skillSection [data-draft-review]')&&!visible('#pluginsCategory-skill .plugins-search-empty')&&document.getElementById('pluginsRefresh').disabled");
+  await act("pluginsFixture.firstSkillNav=document.querySelector('.plugins-skill-navigation');pluginsFixture.firstSkillSearch=document.querySelector('[data-plugin-search=skill]');pluginsFixture.panelFrames=[];pluginsFixture.watchSkillFrames=true;pluginsFixture.expectedSkillView='library';const watch=()=>{if(!pluginsFixture.watchSkillFrames)return;const primary=document.querySelector('[data-skill-view][aria-selected=true]')?.dataset.skillView;const selected=primary==='maintenance'&&visible('#skillSection [data-draft-review]')?'updates':primary;const bad=(!document.querySelector('.plugins-load-error')&&selected!==pluginsFixture.expectedSkillView)||(selected!=='library'&&visible('#skillSection [data-list]'))||(selected!=='updates'&&visible('#skillSection [data-draft-review]'))||(selected!=='maintenance'&&visible('#skillSection .plugins-maintenance'));if(bad)pluginsFixture.panelFrames.push({selected,expected:pluginsFixture.expectedSkillView});requestAnimationFrame(watch);};requestAnimationFrame(watch);");
   await act("document.documentElement.dataset.theme='light';"); await capture('skills-first-frame-light');
   await act("document.documentElement.dataset.theme='dark';"); await capture('skills-first-frame-dark');
   await act("document.documentElement.dataset.theme='light';const e=document.querySelector('[data-plugin-search=skill]');e.value='文档';e.dispatchEvent(new Event('input',{bubbles:true}));");
   await click('#pluginsSkillFilter .cs-trigger'); await click('#pluginsSkillFilter [data-value=protected]');
-  await act("pluginsFixture.expectedSkillView='updates';document.querySelector('[data-skill-view=updates]').click();");
+  await act("pluginsFixture.expectedSkillView='updates';document.querySelector('[data-skill-view=maintenance]').click();document.querySelector('[data-open-skill-records]').click();");
   await check('pendingInitialLoadCanSwitchToUpdatesWithoutShowingOtherPanels',
     "visible('#skillSection [data-draft-review]')&&!visible('#skillSection [data-list]')&&!visible('#skillSection .plugins-maintenance')&&!visible('#pluginsSkillFilter')&&visible('[data-plugin-search=skill]')");
-  await act("pluginsFixture.expectedSkillView='maintenance';document.querySelector('[data-skill-view=maintenance]').click();");
+  await act("pluginsFixture.expectedSkillView='maintenance';document.querySelector('[data-back-skill-maintenance]').click();");
   await check('pendingInitialLoadCanSwitchToMaintenanceWithoutShowingOtherPanels',
     "visible('#skillSection .plugins-maintenance')&&!visible('#skillSection [data-list]')&&!visible('#skillSection [data-draft-review]')&&!visible('[data-plugin-search=skill]')");
   await act("pluginsFixture.expectedSkillView='library';document.querySelector('[data-skill-view=library]').click();pluginsFixture.pendingOverview();");
   await waitFor("document.querySelectorAll('#skillSection [data-list] > .dp-item:not(.skill-list-skeleton)').length===6");
   await check('earlySkillRowsRespectSearchAndFilterWhileConfigIsStillPending',
     "!!pluginsFixture.pendingConfig&&document.getElementById('pluginsRefresh').disabled&&document.querySelector('[data-skill-filter]').dataset.value==='protected'&&document.querySelector('[data-plugin-search=skill]').value==='文档'&&document.querySelectorAll('#skillSection [data-list] > .dp-item:not([hidden])').length===1&&document.querySelector('#skillSection [data-list] > .dp-item:not([hidden]) .dp-item-name').textContent==='文档阅读'&&!visible('#skillSection .plugins-maintenance')&&!visible('#pluginsCategory-skill .plugins-search-empty')");
-  await act("pluginsFixture.expectedSkillView='updates';document.querySelector('[data-skill-view=updates]').click();pluginsFixture.configMode='ok';pluginsFixture.overviewMode='ok';pluginsFixture.pendingConfig();");
+  await act("pluginsFixture.expectedSkillView='updates';document.querySelector('[data-skill-view=maintenance]').click();document.querySelector('[data-open-skill-records]').click();pluginsFixture.configMode='ok';pluginsFixture.overviewMode='ok';pluginsFixture.pendingConfig();");
   await waitFor("!document.getElementById('pluginsRefresh').disabled"); await settleUI();
   await check('lateInitialConfigKeepsUpdatesViewAndOriginalNavigationNodes',
-    "document.querySelector('[data-skill-view=updates]').getAttribute('aria-selected')==='true'&&visible('#skillSection [data-draft-review]')&&!visible('#skillSection [data-list]')&&!visible('#skillSection .plugins-maintenance')&&document.querySelector('.plugins-skill-navigation')===pluginsFixture.firstSkillNav&&document.querySelector('[data-plugin-search=skill]')===pluginsFixture.firstSkillSearch&&pluginsFixture.panelFrames.length===0");
+    "document.querySelector('[data-skill-view=maintenance]').getAttribute('aria-selected')==='true'&&visible('#skillSection [data-draft-review]')&&!visible('#skillSection [data-list]')&&!visible('#skillSection .plugins-maintenance')&&document.querySelector('.plugins-skill-navigation')===pluginsFixture.firstSkillNav&&document.querySelector('[data-plugin-search=skill]')===pluginsFixture.firstSkillSearch&&pluginsFixture.panelFrames.length===0");
 
   await act("pluginsFixture.skillFail=true;pluginsFixture.overviewMode='hold';");
   await click('#pluginsRefresh'); await waitFor('!!pluginsFixture.pendingOverview');
   await act('pluginsFixture.pendingOverview();');
   await waitFor("!!document.querySelector('#skillSection .plugins-load-error')");
   await check('skillLoadFailureRetainsNavigationSearchAndSelectedView',
-    "visible('.plugins-skill-navigation')&&visible('[data-plugin-search=skill]')&&document.querySelector('[data-skill-view=updates]').getAttribute('aria-selected')==='true'&&document.querySelector('[data-plugin-search=skill]').value==='文档'&&document.querySelector('[data-skill-filter]').dataset.value==='protected'&&document.querySelector('.plugins-skill-navigation')===pluginsFixture.firstSkillNav&&!visible('#pluginsCategory-skill .plugins-search-empty')");
+    "visible('.plugins-skill-navigation')&&visible('[data-plugin-search=skill]')&&document.querySelector('[data-skill-view=maintenance]').getAttribute('aria-selected')==='true'&&document.querySelector('[data-plugin-search=skill]').value===''&&document.querySelector('[data-skill-filter]').dataset.value==='protected'&&document.querySelector('.plugins-skill-navigation')===pluginsFixture.firstSkillNav&&!visible('#pluginsCategory-skill .plugins-search-empty')");
   await act("pluginsFixture.skillFail=false;pluginsFixture.configMode='hold';");
   await click('#skillSection .plugins-load-error button');
   await waitFor('!!pluginsFixture.pendingOverview&&!!pluginsFixture.pendingConfig');
   await check('retryKeepsUpdatesViewWhileBothReadsArePending',
-    "document.querySelector('[data-skill-view=updates]').getAttribute('aria-selected')==='true'&&visible('#skillSection [data-draft-review]')&&!visible('#skillSection .plugins-maintenance')&&!visible('#skillSection [data-list]')&&document.querySelector('.plugins-skill-navigation')===pluginsFixture.firstSkillNav");
-  await act("pluginsFixture.expectedSkillView='maintenance';document.querySelector('[data-skill-view=maintenance]').click();pluginsFixture.overviewMode='ok';pluginsFixture.configMode='ok';pluginsFixture.pendingOverview();pluginsFixture.pendingConfig();");
+    "document.querySelector('[data-skill-view=maintenance]').getAttribute('aria-selected')==='true'&&visible('#skillSection [data-draft-review]')&&!visible('#skillSection .plugins-maintenance')&&!visible('#skillSection [data-list]')&&document.querySelector('.plugins-skill-navigation')===pluginsFixture.firstSkillNav");
+  await act("pluginsFixture.expectedSkillView='maintenance';document.querySelector('[data-back-skill-maintenance]').click();pluginsFixture.overviewMode='ok';pluginsFixture.configMode='ok';pluginsFixture.pendingOverview();pluginsFixture.pendingConfig();");
   await waitFor("!document.getElementById('pluginsRefresh').disabled"); await settleUI();
   await check('lateRetryCompletionKeepsMaintenanceWithoutFlashingOtherPanels',
     "document.querySelector('[data-skill-view=maintenance]').getAttribute('aria-selected')==='true'&&visible('#skillSection .plugins-maintenance')&&!visible('#skillSection [data-list]')&&!visible('#skillSection [data-draft-review]')&&!visible('[data-plugin-search=skill]')&&pluginsFixture.panelFrames.length===0");
@@ -160,7 +160,7 @@ app.whenReady().then(async () => {
   await act("const e=document.querySelector('[data-plugin-search=skill]');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));");
   await click('[data-skill-view=maintenance]');
   await check('maintenanceIsAnIndependentViewWithExistingControls', "visible('#skillSection .plugins-maintenance')&&!visible('#skillSection [data-list]')&&!visible('#skillSection [data-draft-review]')&&!visible('[data-plugin-search=skill]')&&!!document.querySelector('#skillSection [data-review-on]')");
-  await click('[data-skill-view=updates]');
+  await click('[data-open-skill-records]');
   await check('updatesViewKeepsCandidatePanelAndHidesMaintenance', "visible('#skillSection [data-draft-review]')&&!visible('#skillSection .plugins-maintenance')&&!visible('#skillSection [data-list]')&&visible('[data-plugin-search=skill]')");
   await click('[data-skill-view=library]');
   await act("document.querySelector('#pluginsSkillFilter .cs-trigger').focus();"); await key('DOWN'); await key('END'); await key('ENTER');

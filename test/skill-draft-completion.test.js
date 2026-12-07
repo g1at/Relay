@@ -56,6 +56,7 @@ function fixture(t) {
     getSkillMaintenanceHost: () => host,
     recordSkillActivity: () => order.push('restore-activity'),
     notifySkillUsageUpdated() {},
+    scheduleSkillCandidateRefresh: name => order.push(`refresh:${name}`),
     broadcastSkillDraftEvent: type => order.push(type),
     reloadSkillsInLiveSessions: async reason => { order.push(`reload:${reason}`); return { ok: true }; },
   });
@@ -101,6 +102,8 @@ for (const operation of ['publish', 'rollback']) {
     assert.deepEqual(h.order.filter(item => item.startsWith('state:')), ['state:active', 'state:archived']);
     const event = operation === 'publish' ? 'skillDraft.published' : 'skillDraft.rolledBack';
     assert.ok(h.order.indexOf(event) < h.order.indexOf('archive-files'), 'The completion event belongs before the next library mutation');
+    assert.deepEqual(h.order.filter(item => item.startsWith('refresh:')), ['refresh:guide']);
+    assert.ok(h.order.indexOf('state:archived') < h.order.indexOf('refresh:guide'));
     assert.equal(h.warnings.length, 0);
 
     const closing = h.client.close();

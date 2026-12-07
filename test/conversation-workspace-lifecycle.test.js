@@ -21,10 +21,12 @@ function harness() {
   let record = null;
   const context = { TaskClock: require('../src/main/tasks/task-clock').TaskClock,
     ...require('../src/main/live/live-prewarm-reuse'),
+    runtimeMetadataWriter: { pending: () => false },
     console: { log() {}, warn() {}, error() {} }, liveSessions, liveTombstones, workspaceKey,
     conversationRuntimeContract: () => ({ fingerprint: 'fixture-contract', policy: { settingSources: ['user'], settings: {} } }),
     requiresFreshContract: require('../src/main/sdk/sdk-runtime-contract').requiresFreshContract,
-    loadConversation: () => record,
+    loadConversation: (_id, options) => record && options?.metadataOnly
+      ? require('../src/main/app/history-record').metadata(record) : record,
     relayModelTier: () => 'opus', activeRelayProviderRuntime: () => runtime, providerSessionRoute: () => route,
     sessionRouteMatchesProvider: (candidate) => candidate && candidate.providerId === route.providerId,
     getConversationWorkspaces: () => ({ acceptsSession: (_id, sessionId) => !rejected.has(sessionId) }),
@@ -92,7 +94,7 @@ test('forced fresh send keeps the matching new prewarm and sends once without re
 });
 
 test('fresh requests replace resumed Queries and prewarms with changed model, effort, cwd, contract or clear generation', () => {
-  for (const change of ['resumed', 'model', 'effort', 'cwd', 'contract', 'clear', 'native-reset', 'rejected']) {
+  for (const change of ['resumed', 'model', 'effort', 'cwd', 'contract', 'clear', 'saved-reset', 'native-reset', 'rejected']) {
     const h = harness();
     const warmed = h.context.prespawnSession({ ...h.options, ...(change === 'resumed' ? { sessionId: 'existing-native' } : {}) });
     const next = { ...h.options, forceFreshSession: true };
@@ -101,6 +103,7 @@ test('fresh requests replace resumed Queries and prewarms with changed model, ef
     if (change === 'cwd') next.cwd = 'other-project';
     if (change === 'contract') next.runtimeContract = { fingerprint: 'new-contract' };
     if (change === 'clear') h.setRecord({ sdkContextBoundary: { turnIndex: 3, afterRunId: 'cleared' } });
+    if (change === 'saved-reset') h.setRecord({ turns: [{ runId: 'reset', output: { contextEpoch: 1 } }] });
     if (change === 'native-reset') warmed.observer.epoch++;
     if (change === 'rejected') { warmed.sessionId = 'old-workspace'; h.rejected.add(warmed.sessionId); }
     h.context.runLiveTurn(next);
@@ -134,6 +137,27 @@ test('prewarming another cwd does not interrupt a busy process', () => {
   assert.equal(h.kills.length, 0); assert.equal(h.starts.length, 1);
   assert.equal(h.context.runLiveTurn(h.options).code, 'CONVERSATION_BUSY');
   assert.equal(h.kills.length, 0);
+});
+
+test('a concurrent send or prewarm cannot use or replace a Query during model control', () => {
+  const h = harness();
+  const live = h.context.spawnLiveSession({ ...h.options, cwd: 'old-home', sessionId: 'old-session' });
+  live.changingModel = true;
+  assert.equal(h.context.prespawnSession(h.options), live);
+  assert.equal(h.context.runLiveTurn(h.options).code, 'MODEL_CHANGE_IN_PROGRESS');
+  assert.equal(h.sends.length, 0);
+  assert.equal(h.kills.length, 0);
+});
+
+test('prewarming picks up changed routes on an otherwise unchanged provider', () => {
+  const h = harness();
+  const live = h.context.prespawnSession(h.options);
+  live.launchSpec.modelRoutingRevision = 'old-model-list';
+  const runtime = h.context.activeRelayProviderRuntime();
+  runtime.modelRoutingRevision = 'new-model-list';
+  assert.notEqual(h.context.prespawnSession(h.options), live);
+  assert.deepEqual(h.kills, [live]);
+  assert.equal(h.starts.at(-1).providerRuntime.modelRoutingRevision, 'new-model-list');
 });
 
 test('actual prespawn and both reset IPC paths use the shared resolved conversation cwd', async () => {

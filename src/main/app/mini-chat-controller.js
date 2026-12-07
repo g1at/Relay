@@ -57,7 +57,13 @@ function createMiniChatController({
   };
   const changed = id => { try { onHistoryChanged(id); } catch (_) {} };
   const failure = (error, code) => ({ ok: false, error: errorText(error), ...(code ? { code } : {}) });
-  const savedConversation = async id => { const record = await loadConversation(id); return record && record.id === id ? clone(record) : null; };
+  const savedConversation = async id => {
+    const record = await loadConversation(id);
+    if (!record || record.id !== id) return null;
+    const saved = clone(record);
+    for (const turn of saved.turns || []) Output.restoreToolInputEchoes(turn.output, turn.activity?.items || turn.activities);
+    return saved;
+  };
 
   async function resolvePermissions(record) {
     if (typeof getPermissions !== 'function') {
@@ -169,6 +175,9 @@ function createMiniChatController({
     if (index < 0) return false; // A deliberately deleted turn must not be resurrected.
     const supplements = new Map((task.turn.supplements || []).map(input => [input.id, input]));
     for (const input of turns[index].supplements || []) supplements.set(input.id, input);
+    if (turns[index].memoryInstruction?.undone && turns[index].memoryInstruction.undoId === task.turn.memoryInstruction?.undoId) {
+      task.turn.memoryInstruction.undone = true;
+    }
     turns[index] = { ...turns[index], ...clone(task.turn), ...(supplements.size ? { supplements: [...supplements.values()] } : {}) };
     delete turns[index].saveError;
     record.updatedAt = timestamp();
@@ -257,6 +266,7 @@ function createMiniChatController({
     if (forgotten(task)) return Promise.resolve();
     if (task.finishPromise) return task.finishPromise;
     task.finished = true;
+    if (event.memoryInstruction && !task.turn.memoryInstruction?.undone) task.turn.memoryInstruction = event.memoryInstruction;
     const terminal = event.finalResult || (task.output.resultRevision === task.output.revision ? task.output.lastResult : null);
     const natural = terminal && terminal.subtype === 'success' && !terminal.is_error
       && !Number(terminal.queued_turn_count || 0)
@@ -488,6 +498,10 @@ function createMiniChatController({
         adoptRuntime(task, result || {});
         task.launchReady.resolve();
         if (task.finished) { await task.finishPromise; return; }
+        if (result?.memoryInstruction && !task.turn.memoryInstruction) {
+          task.turn.memoryInstruction = result.memoryInstruction;
+          notify(true);
+        }
         if (!result || result.error || result.ok === false) {
           await finish(task, { ...result, type: 'job-done', exitCode: -1,
             aborted: task.pauseRequested && result && result.code === 'TURN_CANCELED',
@@ -543,6 +557,24 @@ function createMiniChatController({
       } finally { task.pausePromise = null; notify(true); }
     })();
     return task.pausePromise;
+  }
+
+  function recordMemoryInstructionUndone({ conversationId, runId, turnTs, undoId }) {
+    if (conversation?.id !== conversationId) return;
+    const turn = conversation.turns.find(item => item.runId === runId && item.ts === turnTs);
+    for (const item of [turn, active?.turn, pendingTerminalSave?.turn]) {
+      if (item?.runId === runId && item.ts === turnTs && item.memoryInstruction?.undoId === undoId) item.memoryInstruction.undone = true;
+    }
+    notify(true);
+  }
+
+  function recordSessionWritesLost({ conversationId, runId, turnTs, sdkSessionWritesLost }) {
+    if (!conversation || conversation.id !== conversationId) return;
+    const turn = conversation.turns.find(item => item.runId === runId && item.ts === turnTs);
+    if (!turn) return;
+    turn.sdkSessionWritesLost = sdkSessionWritesLost;
+    if (active?.id === runId && active.turn?.ts === turnTs) active.turn.sdkSessionWritesLost = sdkSessionWritesLost;
+    notify(true);
   }
 
   async function refresh() {
@@ -611,7 +643,7 @@ function createMiniChatController({
     return { ok: true, forgotten: true };
   }
   return {
-    state, submit, pause, newChat, shutdown, flush, refresh, forgetConversation,
+    state, submit, pause, newChat, shutdown, flush, refresh, recordSessionWritesLost, recordMemoryInstructionUndone, forgetConversation,
     getConversationId: () => conversation && conversation.id || null,
     isRunning: () => !!active,
     destroy() { destroyed = true; clearTimeout(stateTimer); stateTimer = null; },

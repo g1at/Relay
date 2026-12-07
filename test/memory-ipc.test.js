@@ -20,13 +20,13 @@ function between(source, start, end) {
   return source.slice(from, to);
 }
 
-function harness(t, { getProjects, getLearningStatus, flushMemoryUsage = () => {}, invalidateMemory, now } = {}) {
+function harness(t, { getProjects, getLearningStatus, flushMemoryUsage = () => {}, invalidateMemory, markInstructionUndone, now } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-memory-ipc-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = new MemoryStore({ dir, now });
   const handlers = new Map(), usage = {}, revealed = [];
   const context = vm.createContext({
-    fs, path, Buffer, console, redactMemoryText, getLearningStatus, invalidateMemory,
+    fs, path, Buffer, console, redactMemoryText, getLearningStatus, invalidateMemory, markInstructionUndone,
     MEMORY_DIR: dir, MEMORY_INDEX: path.join(dir, 'MEMORY.md'), relayMemoryStore: store,
     readMemoryUsage: () => usage, memoryReadStats: () => ({ readCount: 2, lastReadAt: '2026-01-01T00:00:00Z' }),
     memoryEligibility, getProjects, refreshSkillUsageInBackground: () => Promise.resolve(), flushMemoryUsage,
@@ -121,6 +121,79 @@ test('real preload and memory IPC preserve revisions and reject stale saves', as
   assert.equal(listed.items[0].status, 'active');
 });
 
+test('project corrections and undo isolate matching names, facts and pending replacements across real IPC', async t => {
+  const projects = ['a', 'b'].map(id => ({ id, name: '同名项目' }));
+  const { api, store, dir } = harness(t, { getProjects: () => projects });
+  const old = '本项目例会是周四。', edited = '本项目例会是周五。';
+  const text = (projectId, body = old) => serializeMemoryFrontmatter({
+    scope: 'project', projectId, type: 'project', name: '例会', description: old,
+  }, { owner: 'team' }) + '\n' + body;
+  const pending = new Map();
+  for (const id of ['a', 'b']) {
+    const file = id + '.md';
+    const original = await api.write(file, text(id), null);
+    const candidate = store.write(file, '本项目例会是周六。', {
+      actor: 'model', memoryType: 'project', expectedRevision: original.revision, context: { projectId: id },
+    });
+    pending.set(id, candidate);
+  }
+  const rows = async id => (await api.list()).items.filter(item => item.scope === 'project' && item.projectId === id)
+    .map(item => [item.file, item.health.state, item.revision]).sort();
+  const beforeA = await rows('a'), beforeB = await rows('b');
+  assert.equal(beforeA.filter(([, state]) => state === 'draft').length, 1);
+  assert.equal(beforeB.filter(([, state]) => state === 'draft').length, 1);
+  const original = await api.read('a.md');
+  // Older hand-authored global files can retain a project_id and a stray replacement link.
+  const globalDraft = serializeMemoryFrontmatter({ scope: 'global', projectId: 'a', status: 'draft', type: 'project',
+    replaces: [{ file: original.file, revision: original.revision }] }) + '\n本项目例会是周六。';
+  fs.writeFileSync(path.join(dir, 'global.md'), globalDraft);
+  const options = { projectId: 'a', correction: true };
+  const other = await api.read('b.md');
+  assert.equal((await api.write('b.md', text('b', edited), other.revision, options)).code, 'MEMORY_SCOPE');
+  assert.equal((await api.write('a.md', text('b', edited), original.revision, options)).code, 'MEMORY_SCOPE');
+  assert.equal((await api.write('a.md', text('a', edited), undefined, options)).code, 'MEMORY_CONFLICT');
+  assert.deepEqual(await rows('a'), beforeA);
+  const saved = await api.write('a.md', edited, original.revision, options);
+  assert.ok(saved.ok && saved.undoId && saved.undoExpiresAt);
+  assert.equal((await api.read('a.md')).meta.description, edited);
+  assert.match((await api.read('a.md')).content, /owner: team/);
+  assert.equal((await api.read(pending.get('a').file)).meta.status, 'superseded');
+  assert.deepEqual(await rows('b'), beforeB);
+  assert.equal((await api.undo('b.md', saved.undoId, other.revision)).code, 'MEMORY_CONFLICT');
+  assert.equal((await api.read('global.md')).content, globalDraft);
+  assert.equal((await api.write('a.md', text('a', edited), original.revision, options)).code, 'MEMORY_CONFLICT');
+  assert.deepEqual(await rows('b'), beforeB);
+  assert.ok((await api.undo('a.md', saved.undoId, saved.revision)).ok);
+  assert.deepEqual(await rows('a'), beforeA);
+  assert.deepEqual(await rows('b'), beforeB);
+  const candidate = pending.get('b');
+  const approved = await api.setStatus(candidate.file, 'active', candidate.revision);
+  assert.ok(approved.ok && approved.undoId);
+  assert.equal((await rows('b')).filter(([, state]) => state === 'draft').length, 0);
+  assert.deepEqual(await rows('a'), beforeA);
+  assert.ok((await api.undo(candidate.file, approved.undoId, approved.revision)).ok);
+  assert.deepEqual(await rows('b'), beforeB);
+});
+
+test('manual corrections keep a five-minute receipt, and the full-library editor can still change ownership explicitly', async t => {
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  const { api } = harness(t, { now: () => now });
+  const original = await api.write('fact.md', 'Old text.', null);
+  const correction = { correction: true, projectId: null };
+  assert.equal((await api.write('fact.md', 'Old text.', original.revision, correction)).undoId, undefined);
+  const edit = await api.write('fact.md', 'New text.', original.revision, correction);
+  assert.equal(Date.parse(edit.undoExpiresAt), now + 300000);
+  now += 300000;
+  assert.equal((await api.undo('fact.md', edit.undoId, edit.revision)).code, 'MEMORY_UNDO_EXPIRED');
+  assert.equal((await api.read('fact.md')).content, 'New text.');
+  const relocated = serializeMemoryFrontmatter({ scope: 'project', projectId: 'a' }) + '\nNew text.';
+  assert.equal((await api.write('fact.md', relocated, edit.revision, correction)).code, 'MEMORY_SCOPE');
+  const moved = await api.write('fact.md', relocated, edit.revision, { correction: true });
+  assert.ok(moved.ok);
+  assert.equal(moved.undoId, undefined);
+  assert.equal((await api.read('fact.md')).meta.projectId, 'a');
+});
+
 test('removed memory exposes one archive and retains its pin metadata through archive restore', async (t) => {
   const { api, handlers, usage } = harness(t);
   const created = await api.write('removed.md', 'recoverable', null);
@@ -195,6 +268,49 @@ test('permanent removal refuses a restored memory, stale or missing archive ID a
   assert.equal(usage['fact.md'].pinned, true);
   assert.equal((await api.archived()).items[0].archiveId, second.archiveId);
   assert.equal((await api.purge('fact.md', second.archiveId)).ok, true);
+});
+
+test('inactive recycle bin entries can be purged in place using their listed revision', async t => {
+  const { api, usage } = harness(t);
+  const examples = [
+    ['superseded.md', { status: 'superseded' }],
+    ['ignored.md', { status: 'expired', confidence: 'inferred' }],
+    ['dated.md', { expiresAt: '2000-01-01T00:00:00Z' }],
+  ];
+  for (const [file, fields] of examples) {
+    const saved = await api.write(file, serializeMemoryFrontmatter(fields) + '\nOriginal fact.', null);
+    assert.ok(saved.ok);
+    const row = (await api.list()).items.find(item => item.file === file);
+    assert.equal(row.health.state, 'inactive');
+    usage[file] = { readCount: 1 };
+    assert.equal((await api.purgeInactive(file, row.revision)).permanent, true);
+    assert.equal((await api.read(file)).ok, false);
+    assert.equal(Object.hasOwn(usage, file), false);
+  }
+  assert.equal((await api.archived()).items.length, 0);
+});
+
+test('inactive purge rechecks health and revision independently of the open project and archived snapshots', async t => {
+  const { api, store } = harness(t);
+  const write = (file, fields, text, previous = null) =>
+    api.write(file, serializeMemoryFrontmatter(fields) + '\n' + text, previous);
+  const project = await write('project.md', { scope: 'project', projectId: 'a' }, 'Project rule');
+  const draft = await write('draft.md', { status: 'draft' }, 'Proposed rule');
+  for (const [file, revision] of [['project.md', project.revision], ['draft.md', draft.revision]]) {
+    assert.equal((await api.purgeInactive(file, revision)).code, 'MEMORY_CONFLICT');
+    assert.equal((await api.read(file)).revision, revision);
+  }
+  const row = await write('expired.md', { status: 'expired' }, 'Past rule');
+  assert.equal((await api.purgeInactive('expired.md')).code, 'MEMORY_CONFLICT');
+  assert.throws(() => store.purgeInactive('expired.md', { actor: 'model', expectedRevision: row.revision }));
+  const edited = await write('expired.md', { status: 'expired' }, 'Edited rule', row.revision);
+  assert.equal((await api.purgeInactive('expired.md', row.revision)).code, 'MEMORY_CONFLICT');
+  const active = await write('expired.md', { status: 'active' }, 'Edited rule', edited.revision);
+  assert.equal((await api.purgeInactive('expired.md', edited.revision)).code, 'MEMORY_CONFLICT');
+  assert.equal((await api.purgeInactive('expired.md', active.revision)).code, 'MEMORY_CONFLICT');
+  const archive = await api.remove('expired.md', active.revision);
+  assert.equal((await api.purgeInactive('expired.md', active.revision)).code, 'MEMORY_CONFLICT');
+  assert.equal((await api.archived()).items[0].archiveId, archive.archiveId);
 });
 
 test('a statistics refresh error cannot misreport a completed irreversible purge as a failed deletion', async t => {
@@ -409,4 +525,125 @@ test('check forwards read-only mode and reports pending recovery without modifyi
     assert.equal(fs.readFileSync(path.join(dir, 'pending.md'), 'utf8'), 'interrupted content');
   }
   assert.equal(checks, 2);
+});
+
+test('chat undo marks only the issuing turn after the memory change succeeded', async t => {
+  const marked = [];
+  const { api, store } = harness(t, { markInstructionUndone: token => marked.push(token) });
+  const identity = { conversationId: 'chat', runId: 'run', turnTs: 'start' };
+  store.undo = () => ({ file: 'fact.md', revision: null });
+  assert.equal((await api.undo('fact.md', 'receipt', 'head', identity)).ok, true);
+  assert.deepEqual(marked, [{ ...identity, undoId: 'receipt' }]);
+  store.undo = () => { throw Object.assign(new Error('过期'), { code: 'MEMORY_UNDO_EXPIRED' }); };
+  assert.equal((await api.undo('fact.md', 'receipt', 'head', identity)).code, 'MEMORY_UNDO_EXPIRED');
+  assert.equal(marked.length, 1);
+});
+
+test('management derives safe legacy previews once per file and keeps Markdown and captions in detail', async t => {
+  const { api, store, dir } = harness(t);
+  const file = 'reference-synthetic-weekly-format.md';
+  const source = { kind: 'conversation', conversationId: 'synthetic', turnIndex: 1, turnId: 'turn',
+    role: 'user', title: 'Private source caption', quote: 'Private original quote', at: '2026-10-20T01:00:00Z', revision: 'a'.repeat(64) };
+  const body = [
+    '# 周报格式', '', '## 来源', '', 'Private source paragraph', '', '## 格式', '',
+    '> Private quoted line', '', '```text', 'Private code sample', '```', '',
+    '| 定义 | 内容 |', '| --- | --- |', '| A | Private table value |', '',
+    '授权信息：Bearer fixture-secret', '', '每周五提交**汇总报告**。', '', 'Private extra paragraph',
+  ].join('\n');
+  const content = serializeMemoryFrontmatter({ name: file.slice(0, -3), sources: [source] }) + '\n' + body;
+  fs.writeFileSync(path.join(dir, file), content);
+  let reads = 0;
+  const original = store._read.bind(store);
+  store._read = (...args) => { reads++; return original(...args); };
+  const [listed] = (await api.list()).items;
+  assert.equal(reads, 1);
+  assert.equal(listed.name, 'reference-synthetic-weekly-format');
+  assert.equal(listed.displayTitle, '周报格式');
+  assert.equal(listed.displaySummary, '每周五提交汇总报告。');
+  assert.equal(listed.evidenceCount, 1);
+  assert.doesNotMatch(JSON.stringify(listed), /Private |fixture-secret/);
+  assert.equal('content' in listed || 'body' in listed, false);
+  const detail = await api.read(file);
+  assert.equal(detail.displayTitle, listed.displayTitle);
+  assert.equal(detail.displaySummary, listed.displaySummary);
+  assert.equal(detail.meta.sources[0].quote, source.quote);
+  assert.equal(detail.content, content);
+  assert.equal(fs.readFileSync(path.join(dir, file), 'utf8'), content);
+  assert.equal((await api.remove(file, detail.revision)).ok, true);
+  const [archived] = (await api.archived()).items;
+  assert.equal(archived.displayTitle, listed.displayTitle);
+  assert.equal(archived.displaySummary, listed.displaySummary);
+  assert.doesNotMatch(JSON.stringify(archived), /Private |fixture-secret/);
+});
+
+test('format captions in legacy technical memories never replace a useful summary', async t => {
+  const { api, dir } = harness(t);
+  const file = 'reference-sheet-ops.md';
+  const title = '表格批量写入';
+  const summary = '写入前先检查需要更新的单元格范围。';
+  const sample = ['# ' + title, '', '通过 `sheet_ops` 批量写入数据。', '', '**调用格式：**', '',
+    '```json', '{', '  "range": "B2:B5",', '  "token": "sample-value"', '}', '```', ''].join('\n');
+  const document = sample + '\n- ' + summary + '\n';
+  fs.writeFileSync(path.join(dir, file), document);
+  fs.writeFileSync(path.join(dir, 'code-only.md'), sample);
+  for (const items of [(await api.list()).items, (await api.check()).items]) {
+    const row = items.find(item => item.file === file);
+    assert.equal(row.displayTitle, title);
+    assert.equal(row.displaySummary, summary);
+    assert.equal(items.find(item => item.file === 'code-only.md').displaySummary, '');
+    assert.doesNotMatch(JSON.stringify(items), /B2:B5|sheet_ops|调用格式/);
+  }
+  const detail = await api.read(file);
+  assert.equal(detail.displaySummary, summary);
+  assert.equal(detail.content, document);
+  assert.equal((await api.remove(file, detail.revision)).ok, true);
+  assert.equal((await api.archived()).items.find(item => item.file === file).displaySummary, summary);
+});
+
+test('unsafe fallback names, malformed frontmatter and inline code do not become previews', async t => {
+  const { api, dir } = harness(t);
+  const secret = 'sk-' + 'a'.repeat(32);
+  fs.writeFileSync(path.join(dir, secret + '.md'), '---\nname: ' + secret + '\nprivate: keep this within YAML\n');
+  fs.writeFileSync(path.join(dir, 'technical-note.md'), '# Weekly report\n\nUse `private_identifier` for access.\n\n' + '报告'.repeat(200));
+  const result = await api.list();
+  assert.equal(result.ok, true);
+  const invalid = result.items.find(item => item.file === secret + '.md');
+  assert.equal(invalid.displayTitle, '未命名记忆');
+  assert.equal(invalid.displaySummary, '');
+  const row = result.items.find(item => item.file === 'technical-note.md');
+  assert.equal(row.displayTitle, 'Weekly report');
+  assert.equal(Array.from(row.displaySummary).length, 140);
+  assert.ok(row.displaySummary.endsWith('…'));
+  assert.doesNotMatch(row.displaySummary, /private/);
+});
+
+test('ignored labels follow durable decisions, including undo, separately from legacy and date expiry', async t => {
+  const { api, dir } = harness(t);
+  const write = (file, meta, body) => fs.writeFileSync(path.join(dir, file), serializeMemoryFrontmatter(meta) + '\n' + body);
+  write('draft.md', { status: 'draft', confidence: 'inferred' }, '周会定在周五。');
+  write('legacy-expired.md', { status: 'expired', confidence: 'inferred' }, '汇总后复核。');
+  write('dated.md', { expiresAt: '2000-01-01T00:00:00Z' }, '已过时的约定。');
+  const draft = await api.read('draft.md');
+  const decision = await api.setStatus('draft.md', 'expired', draft.revision);
+  assert.equal(decision.ok, true);
+  const items = (await api.check()).items;
+  assert.deepEqual(items.filter(item => item.reviewDisposition === 'ignored').map(item => item.file), ['draft.md']);
+  assert.equal((await api.read('draft.md')).reviewDisposition, 'ignored');
+  for (const file of ['dated.md','legacy-expired.md']) {
+    assert.equal((await api.read(file)).reviewDisposition, undefined);
+  }
+  assert.equal((await api.undo('draft.md', decision.undoId, decision.revision)).ok, true);
+  assert.equal((await api.read('draft.md')).reviewDisposition, undefined);
+  assert.equal((await api.list()).items.some(item => item.reviewDisposition === 'ignored'), false);
+});
+
+test('current fact in an edited memory is visible even when its description still contains the old value', async t => {
+  const { api, dir } = harness(t);
+  const file = 'meeting.md';
+  fs.writeFileSync(path.join(dir, file), serializeMemoryFrontmatter({ name: '例会', description: '例会在周四。' }) + '\n例会在周五。');
+  const [entry] = (await api.list()).items;
+  assert.equal(entry.displayTitle, '例会');
+  assert.equal(entry.displaySummary, '例会在周五。');
+  assert.equal(entry.description, '例会在周四。');
+  assert.equal((await api.read(file)).displaySummary, entry.displaySummary);
 });

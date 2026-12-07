@@ -192,7 +192,7 @@ test('every unpacked application entry keeps its static local dependency closure
 
 test('packaged draft client resolves and runs the unpacked worker with its complete dependency set', async t => {
   const f = fixture(t);
-  const files = ['src/main/skills/skill-draft-client.js', 'src/main/skills/skill-draft-worker.js', 'src/main/skills/skill-draft-service.js', 'src/main/sdk/sdk-native-events.js', 'src/main/app/paths.js'];
+  const files = ['src/main/skills/skill-draft-client.js', 'src/main/skills/skill-draft-worker.js', 'src/main/skills/skill-generation-workspace.js', 'src/main/skills/skill-draft-service.js', 'src/main/skills/skill-learning-evidence.js', 'src/main/sdk/sdk-native-events.js', 'src/main/app/paths.js'];
   for (const file of files) write(path.join(f.root, file), fs.readFileSync(path.join(project, file)));
   await new AsarPackager(f.root, f.resources, { smartUnpack: false }, f.unpackMatcher.createFilter())
     .pack(await f.collect(), f.packager);

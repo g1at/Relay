@@ -46,5 +46,15 @@
       ? '任务执行失败' : '';
   }
 
-  return { forTurn };
+  function sessionWritesLost(turn) {
+    const notice = turn?.sdkSessionWritesLost || turn?.activity?.sdkSessionWritesLost;
+    if (!notice) return '';
+    const reason = notice.error_code === 'ENOSPC' ? '磁盘空间不足' : notice.error_code === 'EDQUOT' ? '磁盘配额已用完' : '写入失败';
+    const affected = [];
+    if (Array.isArray(notice.lost) && notice.lost.includes('transcript')) affected.push('原生会话历史可能不完整');
+    if (Array.isArray(notice.lost) && notice.lost.includes('global_config')) affected.push('Claude Code 的全局配置更改可能未保存');
+    return reason + '，' + (affected.join('，') || '部分 Claude Code 数据未保存') + '。';
+  }
+
+  return { forTurn, sessionWritesLost };
 });

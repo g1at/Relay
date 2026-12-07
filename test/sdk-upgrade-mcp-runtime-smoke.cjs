@@ -145,7 +145,9 @@ async function run() {
       HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl, all_proxy: proxyUrl,
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
     session = relay.createLiveSession({ cwd, model: 'fixture-mcp-model', runtimeEnv, tools: [], includeRelayInstructions: false,
-      mcpServers: {}, mcpServersFactory: sdk => ({ ...hostServers, inline: sdk.createSdkMcpServer({ name: 'inline', version: '1.0.0',
+      mcpServers: { external: { command: process.execPath, args: [hostScript],
+        env: { ELECTRON_RUN_AS_NODE: '1', RELAY_MCP_MARKER: path.join(root, 'external-protocol.jsonl') } } },
+      mcpServersFactory: sdk => ({ ...hostServers, inline: sdk.createSdkMcpServer({ name: 'inline', version: '1.0.0',
         tools: [sdk.tool('echo', 'Local acceptance fixture', {}, async () => {
           report.inlineToolCalls++; return { content: [{ type: 'text', text: 'INLINE_OK' }] };
         })] }) }),
@@ -157,6 +159,8 @@ async function run() {
     });
     session.whenClosed().then(value => { confirmed = value.stopConfirmed === true; report.closed = { ...value, error: value.error ? '[fixture error]' : null }; });
     await session.whenReady({ timeoutMs: 12000 });
+    assert.equal((await session.initializationResult()).mcp_servers_applied, true);
+    report.checks.push('Bundled CLI accepts the external MCP configuration during initialize');
     assert.equal(session.push('Run the two local fixture tools and report completion.', { uuid: randomUUID() }), true);
     const result = await resultPromise;
     assert.equal(result.is_error, false); assert.equal(result.result, 'MCP_READY');
@@ -172,7 +176,7 @@ async function run() {
     report.checks.push('New SDK inline MCP tool and Relay host-stdio bridge each execute exactly once');
     report.checks.push('Host MCP initialize, initialized, list and call all cross the actual SDK transport');
     const statuses = await session.mcpServerStatus();
-    for (const name of ['inline', 'host']) assert.ok(statuses.some(item => item.name === name && item.status === 'connected'));
+    for (const name of ['inline', 'host', 'external']) assert.ok(statuses.some(item => item.name === name && item.status === 'connected'), name);
     report.statuses = statuses.map(item => ({ name: item.name, status: item.status, source: item.source }));
     const closed = await session.kill();
     assert.equal(closed.stopConfirmed, true); assert.ok(Number.isInteger(closed.nativeExitCode));

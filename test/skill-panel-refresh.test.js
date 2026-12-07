@@ -15,7 +15,7 @@ function fixture() {
   vm.createContext(context); vm.runInContext(source.slice(start, end), context);
   let connected = true;
   const queue = context.createSkillPanelRefreshQueue({
-    load: options => new Promise((resolve, reject) => reads.push({ options, resolve, reject })),
+    load: (options, emit, isCurrent) => new Promise((resolve, reject) => reads.push({ options, emit, isCurrent, resolve, reject })),
     render: result => renders.push(result),
     onError: error => errors.push(error),
     isConnected: () => connected,
@@ -90,4 +90,18 @@ test('disconnected panels settle callers without reading or rendering detached D
   assert.equal(f.reads.length, 0); assert.deepEqual(f.renders, []);
   const g = fixture(), pending = g.queue.request(), reading = g.tick(); g.disconnect();
   g.reads[0].resolve('detached'); await reading; await pending; assert.deepEqual(g.renders, []);
+});
+
+test('invalidated or held progressive reads cannot publish late groups', async () => {
+  const f = fixture(), done = f.queue.request(), first = f.tick();
+  assert.equal(f.reads[0].emit('summaries'), true);
+  const release = f.queue.hold();
+  release();
+  assert.equal(f.reads[0].isCurrent(), false);
+  assert.equal(f.reads[0].emit('obsolete group'), false);
+  f.reads[0].resolve('obsolete final'); await first;
+  const last = f.tick();
+  assert.equal(f.reads[1].emit('fresh group'), true);
+  f.reads[1].resolve('complete'); await last; await done;
+  assert.deepEqual(f.renders, ['summaries', 'fresh group', 'complete']);
 });

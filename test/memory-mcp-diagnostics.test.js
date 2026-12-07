@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { MemoryStore } = require('../src/main/memory/memory-store');
 const { createMemoryRuntime } = require('../src/main/memory/memory-runtime');
-const { serializeMemoryFrontmatter } = require('../src/main/memory/memory-schema');
+const { serializeMemoryFrontmatter, MEMORY_FORMAT_GUIDANCE } = require('../src/main/memory/memory-schema');
 
 const sdk = import('@anthropic-ai/claude-agent-sdk');
 const modules = Promise.all([
@@ -77,6 +77,8 @@ test('actual SDK schema rejections retain raw revision diagnostics and strict pr
   const { client } = await connect();
   const tools = await client.listTools();
   const schema = tools.tools.find(tool => tool.name === 'propose').inputSchema;
+  assert.match(schema.properties.content.description, /YAML/);
+  assert.ok(schema.properties.content.description.includes(MEMORY_FORMAT_GUIDANCE));
   assert.ok(schema.required.includes('expectedRevision'));
   assert.ok(schema.required.includes('type'));
   const content = 'Synthetic private body that must never appear in diagnostics.';
@@ -107,13 +109,16 @@ test('actual SDK schema rejections retain raw revision diagnostics and strict pr
       assert.equal(pair[1].targetExists, undefined);
       assert.equal(pair[1].actualRevision, undefined);
     } else {
-      assert.equal(textResult(result).file, entry.file);
+      // Both null spellings request the same scoped fact. Diagnostics retain
+      // the requested filename and report the same stored revision.
+      assert.equal(textResult(result).file, 'created.md');
       assert.equal(pair[1].status, 'draft');
-      assert.equal(pair[1].resultFile, entry.file);
+      assert.equal(pair[1].resultFile, 'created.md');
+      assert.equal(pair[1].deduplicated, entry.kind === 'string-null');
       assert.match(pair[1].revision, /^[a-f0-9]{64}$/);
     }
   }
-  assert.deepEqual(store.list().map(entry => entry.file).sort(), ['created.md', 'string-null.md']);
+  assert.deepEqual(store.list().map(entry => entry.file), ['created.md']);
   const previous = store.read('created.md');
   for (const expectedRevision of [null, 'null']) {
     const offset = records.length;

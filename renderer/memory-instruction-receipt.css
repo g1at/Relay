@@ -1,0 +1,20 @@
+.turn-memory-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  color: var(--text-dim, #666);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.turn-memory-receipt button {
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--accent, #266be7);
+  font: inherit;
+  cursor: pointer;
+}
+.turn-memory-receipt button:hover { text-decoration: underline; }
+.turn-memory-receipt button:disabled { opacity: .6; cursor: default; }

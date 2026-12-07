@@ -21,14 +21,14 @@ async function waitFor(code) {
 }
 async function check(name, code) { step = name; checks[name] = !!await evaluate(code); save(); console.log(name + ': ' + checks[name]); if (!checks[name]) throw Error(name); }
 async function recordGeometry(label) {
-  geometry[label] = await evaluate('deliverableProbe.cardGeometry()');
-  await act(`deliverableProbe.lastGeometryAligned=deliverableProbe.cardsAlignWithComposer();
+  geometry[label] = await evaluate('deliverableProbe.linkGeometry()');
+  await act(`deliverableProbe.lastGeometryFits=deliverableProbe.linksFitColumn();
     deliverableProbe.previousScroll=messagesEl.scrollTop;
     deliverableProbe.scrollSpacer=document.createElement('div');deliverableProbe.scrollSpacer.style.height=(messagesEl.clientHeight+1000)+'px';
     messagesEl.append(deliverableProbe.scrollSpacer);messagesEl.scrollTop=0;`);
   await settle();
-  geometry[label + '-scrolling'] = await evaluate('deliverableProbe.cardGeometry()');
-  await act(`deliverableProbe.lastGeometryAligned=deliverableProbe.lastGeometryAligned&&deliverableProbe.cardsAlignWithComposer();
+  geometry[label + '-scrolling'] = await evaluate('deliverableProbe.linkGeometry()');
+  await act(`deliverableProbe.lastGeometryFits=deliverableProbe.lastGeometryFits&&deliverableProbe.linksFitColumn();
     deliverableProbe.scrollSpacer.remove();messagesEl.scrollTop=deliverableProbe.previousScroll;`);
   await settle(); save();
 }
@@ -36,12 +36,12 @@ async function capture(name) {
   win.showInactive(); await settle(); win.webContents.invalidate(); await settle();
   const file = path.join(output, name + '.png'); fs.writeFileSync(file, (await win.webContents.capturePage()).toPNG()); screenshots.push(file); save();
 }
-async function captureCardDetail() {
+async function captureLinkDetail() {
   await settle(); win.webContents.invalidate(); await settle();
   const rect = await evaluate(`(() => { const box=deliverableProbe.heading.getBoundingClientRect();
     const x=Math.max(0,Math.floor(box.left)-12),y=Math.max(0,Math.floor(box.top)-12);
     return {x,y,width:Math.min(innerWidth-x,Math.ceil(box.right)-x+12),height:Math.min(innerHeight-y,Math.ceil(box.bottom)-y+12)}; })()`);
-  const file = path.join(output, 'file-card-detail.png');
+  const file = path.join(output, 'file-link-detail.png');
   fs.writeFileSync(file, (await win.webContents.capturePage(rect)).toPNG()); screenshots.push(file); save();
 }
 function installFixture() {
@@ -117,12 +117,7 @@ function installFixture() {
     return target[key];
   } });
   probe.card = anchor => anchor?.matches('.relay-file-card') ? anchor : anchor?.closest('.relay-file-card') || anchor?.querySelector('.relay-file-card');
-  probe.fits = node => {
-    if (!node) return false;
-    const rect = node.getBoundingClientRect();
-    return rect.width > 0 && rect.left >= -1 && rect.right <= innerWidth + 1 && node.scrollWidth <= node.clientWidth + 2;
-  };
-  probe.cardGeometry = () => {
+  probe.linkGeometry = () => {
     const rect = node => {
       const box = node.getBoundingClientRect();
       return { left: box.left, right: box.right, width: box.width };
@@ -131,16 +126,12 @@ function installFixture() {
     return { viewportWidth: innerWidth, rightPanelOpen: window.relayWorkspacePanel.getState().open, composer,
       messageViewport: { width: messagesEl.clientWidth, scrollbarWidth: messagesEl.offsetWidth - messagesEl.clientWidth,
         hasVerticalOverflow: messagesEl.scrollHeight > messagesEl.clientHeight },
-      cards: [probe.heading, probe.standalone].map(anchor => {
-        const card = probe.card(anchor), bounds = rect(card);
-        return { ...bounds, fits: probe.fits(card),
-          deltaLeft: bounds.left - composer.left, deltaRight: bounds.right - composer.right, deltaWidth: bounds.width - composer.width };
-      }) };
+      links: [probe.heading, probe.standalone].map(anchor => rect(anchor)) };
   };
-  probe.cardsAlignWithComposer = () => {
-    const measured = probe.cardGeometry();
-    return measured.composer.width > 0 && measured.cards.every(card => card.fits
-      && Math.abs(card.deltaLeft) <= 1 && Math.abs(card.deltaRight) <= 1 && Math.abs(card.deltaWidth) <= 1);
+  probe.linksFitColumn = () => {
+    const { composer, links } = probe.linkGeometry();
+    return composer.width > 0 && links.every(link => link.width > 0 && link.width < composer.width
+      && link.left >= composer.left - 1 && link.right <= composer.right + 1);
   };
 }
 app.whenReady().then(async () => {
@@ -167,19 +158,19 @@ app.whenReady().then(async () => {
     deliverableProbe.inline=[...deliverableProbe.body.querySelectorAll('p a')][1];
     deliverableProbe.web=deliverableProbe.body.querySelector('a[href="https://example.com/docs"]');`);
   await waitFor("deliverableProbe.heading.classList.contains('relay-local-file-link')");
-  await check('StandaloneHeadingAndParagraphBecomeFileCards', "!!deliverableProbe.card(deliverableProbe.heading)&&!!deliverableProbe.card(deliverableProbe.standalone)&&deliverableProbe.body.querySelectorAll('.relay-file-card').length===2");
+  await check('HeadingsAndStandaloneParagraphsKeepAuthoredLinkLabels', "deliverableProbe.heading.textContent==='IMPROVEMENT_BACKLOG.md'&&deliverableProbe.standalone.textContent==='实施步骤'&&!deliverableProbe.body.querySelector('.relay-file-card')");
   await check('InlineReferencesRemainCompactAndHttpsRemainsOrdinary', "!deliverableProbe.card(deliverableProbe.inline)&&deliverableProbe.inline.classList.contains('relay-local-file-link')&&!deliverableProbe.card(deliverableProbe.web)&&!deliverableProbe.web.classList.contains('relay-local-file-link')&&deliverableProbe.web.getAttribute('href')==='https://example.com/docs'");
   await check('StandaloneSourceLineReferenceStaysCompact', "[...deliverableProbe.body.querySelectorAll('a')].some(anchor=>anchor.textContent.includes('main.js:12')&&anchor.classList.contains('relay-local-file-link')&&!deliverableProbe.card(anchor))");
-  await check('HeadingCardKeepsAccessibleNativeLinkAndNormalTextSize', "deliverableProbe.heading.tagName==='A'&&deliverableProbe.heading.tabIndex===0&&deliverableProbe.heading.textContent.includes('IMPROVEMENT_BACKLOG.md')&&parseFloat(getComputedStyle(deliverableProbe.heading).fontSize)<=17");
-  await check('FileCardExposesFileNameLocationTypeAndPreviewAction', "deliverableProbe.heading.querySelector('.relay-file-card-name')?.textContent==='IMPROVEMENT_BACKLOG.md'&&deliverableProbe.heading.querySelector('.relay-file-card-meta')?.textContent.includes('docs')&&deliverableProbe.heading.querySelector('.relay-file-card-action')?.textContent.includes('预览')&&deliverableProbe.heading.querySelectorAll('.relay-file-card-icon .relay-local-file-icon').length===1");
+  await check('HeadingRemainsAnAccessibleNativeLinkWithInheritedHeadingSize', "deliverableProbe.heading.tagName==='A'&&deliverableProbe.heading.tabIndex===0&&getComputedStyle(deliverableProbe.heading).fontSize===getComputedStyle(deliverableProbe.heading.parentElement).fontSize");
+  await check('LocalLinkProvidesPathAndTypeIconWithoutAddingFileMetadataToProse', "deliverableProbe.heading.title===deliverableProbe.DOCUMENT&&deliverableProbe.heading.querySelectorAll('.relay-local-file-icon').length===1&&!deliverableProbe.heading.querySelector('.relay-file-card-action,.relay-file-card-meta')");
   for (const [width, theme] of [[1380, 'light'], [1380, 'dark'], [760, 'light'], [760, 'dark']]) {
     win.setSize(width, 960);
     await act(`document.documentElement.dataset.theme=${JSON.stringify(theme)};document.body.dataset.theme=${JSON.stringify(theme)};messagesEl.scrollTop=0;`);
     await settle();
     await recordGeometry('panel-closed-' + width + '-' + theme);
-    await check('FileCardsAlignWithComposer' + width + theme, "deliverableProbe.lastGeometryAligned&&deliverableProbe.cardsAlignWithComposer()&&document.documentElement.scrollWidth<=innerWidth+1");
-    await capture('file-cards-' + width + '-' + theme);
-    if (width === 1380 && theme === 'light') await captureCardDetail();
+    await check('InlineLinksFitAnswerColumn' + width + theme, "deliverableProbe.lastGeometryFits&&deliverableProbe.linksFitColumn()&&document.documentElement.scrollWidth<=innerWidth+1");
+    await capture('file-links-' + width + '-' + theme);
+    if (width === 1380 && theme === 'light') await captureLinkDetail();
   }
   win.setSize(1380, 960); await act("document.documentElement.dataset.theme='light';document.body.dataset.theme='light';deliverableProbe.heading.focus();"); await settle();
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' }); win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
@@ -188,11 +179,11 @@ app.whenReady().then(async () => {
   await waitFor("$('workspacePreviewBody').querySelector('img')?.naturalWidth===360");
   await check('ExternalMarkdownRelativeImageUsesDocumentParent', "deliverableProbe.reads.some(input=>deliverableProbe.absolute(input)===deliverableProbe.FIGURE&&input.basePath===deliverableProbe.DOCUMENT)&&$('workspacePreviewBody').querySelector('img').src.startsWith('data:image/png;base64,')");
   await settle(); await recordGeometry('panel-open-1380-light');
-  await check('ExternalPreviewKeepsSelectedProjectAndItsFileTree', "deliverableContext.workingDir===deliverableProbe.PROJECT&&deliverableContext.projectId==='synthetic-project'&&$('workspaceRootPath').textContent===deliverableProbe.PROJECT&&deliverableProbe.lists.every(input=>input.context.workingDir===deliverableProbe.PROJECT&&!input.directoryLink)&&deliverableProbe.lastGeometryAligned&&deliverableProbe.cardsAlignWithComposer()");
+  await check('ExternalPreviewKeepsSelectedProjectAndItsFileTree', "deliverableContext.workingDir===deliverableProbe.PROJECT&&deliverableContext.projectId==='synthetic-project'&&$('workspaceRootPath').textContent===deliverableProbe.PROJECT&&deliverableProbe.lists.every(input=>input.context.workingDir===deliverableProbe.PROJECT&&!input.directoryLink)&&deliverableProbe.lastGeometryFits&&deliverableProbe.linksFitColumn()");
   await capture('external-preview-wide-light');
   win.setSize(760, 960); await act("document.documentElement.dataset.theme='dark';document.body.dataset.theme='dark';"); await settle();
   await recordGeometry('panel-open-760-dark');
-  await check('ExternalPreviewRemainsVisibleAndBoundedOnNarrowScreen', "$('workspacePanel').getBoundingClientRect().right<=innerWidth+1&&$('workspacePreviewBody').getBoundingClientRect().width>0&&!$('workspacePanel').inert&&document.documentElement.scrollWidth<=innerWidth+1&&deliverableProbe.lastGeometryAligned&&deliverableProbe.cardsAlignWithComposer()");
+  await check('ExternalPreviewRemainsVisibleAndBoundedOnNarrowScreen', "$('workspacePanel').getBoundingClientRect().right<=innerWidth+1&&$('workspacePreviewBody').getBoundingClientRect().width>0&&!$('workspacePanel').inert&&document.documentElement.scrollWidth<=innerWidth+1&&deliverableProbe.lastGeometryFits&&deliverableProbe.linksFitColumn()");
   await capture('external-preview-narrow-dark');
   await act("[...$('workspacePreviewBody').querySelectorAll('a')].find(node=>node.textContent.includes('相邻文档')).click();");
   await waitFor("$('workspacePreviewBody').querySelector('h1')?.textContent==='相邻文档（合成数据）'");
@@ -212,21 +203,21 @@ app.whenReady().then(async () => {
   await act('deliverableProbe.releaseImages();'); await settle();
   await check('SwitchingToSourcePreventsLateImageFromMounting', "$('workspacePreviewTitle').textContent===deliverableProbe.DOCUMENT&&$('workspacePreviewBody').classList.contains('is-source')&&!$('workspacePreviewBody').querySelector('img')&&$('workspacePreviewBody').textContent.includes('../assets/diagram.png')&&$('workspacePreviewMode').getAttribute('aria-pressed')==='true'");
   await act("relayWorkspacePanel.close();deliverableProbe.standalone.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:260,clientY:260}));");
-  await check('FileCardContextMenuKeepsExactlyThreeLocalActions', "[...document.querySelectorAll('.relay-local-file-menu button')].map(node=>node.textContent).join('|')==='在本地打开|在资源管理器中显示|复制路径'");
+  await check('FileLinkContextMenuKeepsExactlyThreeLocalActions', "[...document.querySelectorAll('.relay-local-file-menu button')].map(node=>node.textContent).join('|')==='在本地打开|在资源管理器中显示|复制路径'");
   await act("document.dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}));document.activeElement.click();");
   await waitFor('deliverableProbe.copied.length===1');
   await check('CopyPathPreservesReservedCharactersAndCapturedContext', "deliverableProbe.copied[0]===deliverableProbe.SECOND&&deliverableProbe.resolutions[0].context.conversationId==='deliverable-fixture'&&!document.querySelector('.relay-local-file-menu')");
   for (const [index, target] of [[0, 'system'], [1, 'reveal']]) {
     await act(`deliverableProbe.standalone.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));document.querySelectorAll('.relay-local-file-menu button')[${index}].click();`);
     await waitFor(`deliverableProbe.opens.at(-1)?.target===${JSON.stringify(target)}`);
-    await check('CardMenu' + target + 'TargetsOriginalExternalFile', "deliverableProbe.absolute(deliverableProbe.opens.at(-1))===deliverableProbe.SECOND&&deliverableProbe.opens.at(-1).context.projectId==='synthetic-project'");
+    await check('LinkMenu' + target + 'TargetsOriginalExternalFile', "deliverableProbe.absolute(deliverableProbe.opens.at(-1))===deliverableProbe.SECOND&&deliverableProbe.opens.at(-1).context.projectId==='synthetic-project'");
   }
   await act(`const handler=RelayLocalFileLinks.install(messagesEl,{context:()=>({...deliverableContext})});
     for(let i=0;i<5;i++)handler.decorate();deliverableProbe.handler=handler;`);
   await settle();
-  await check('RepeatedDecorationDoesNotDuplicateCardsIconsOrLabels', "deliverableProbe.body.querySelectorAll('.relay-file-card').length===2&&deliverableProbe.heading.querySelectorAll('.relay-local-file-icon').length===1&&deliverableProbe.heading.querySelectorAll('.relay-file-card-name').length===1&&deliverableProbe.heading.querySelector('.relay-file-card-name').textContent==='IMPROVEMENT_BACKLOG.md'");
+  await check('RepeatedDecorationPreservesOneIconAndTheOriginalLabel', "!deliverableProbe.body.querySelector('.relay-file-card')&&deliverableProbe.heading.querySelectorAll('.relay-local-file-icon').length===1&&deliverableProbe.heading.textContent==='IMPROVEMENT_BACKLOG.md'");
   await act("deliverableProbe.heading.setAttribute('href',deliverableProbe.href(deliverableProbe.SECOND));"); await settle();
-  await check('ChangedHrefUpdatesCardWithoutDuplicatingDecoration', "deliverableProbe.heading.getAttribute('title').includes('实施步骤 #2 %literal.md')&&deliverableProbe.heading.querySelector('.relay-file-card-name')?.textContent==='实施步骤 #2 %literal.md'&&deliverableProbe.body.querySelectorAll('.relay-file-card').length===2&&deliverableProbe.heading.querySelectorAll('.relay-local-file-icon').length===1");
+  await check('ChangedHrefPreservesTheAuthoredLabelAndUpdatesPreviewTarget', "deliverableProbe.heading.title===deliverableProbe.SECOND&&deliverableProbe.heading.textContent==='IMPROVEMENT_BACKLOG.md'&&!deliverableProbe.body.querySelector('.relay-file-card')&&deliverableProbe.heading.querySelectorAll('.relay-local-file-icon').length===1");
   await act("deliverableProbe.heading.click();"); await waitFor("$('workspacePreviewTitle').textContent===deliverableProbe.SECOND");
   await check('ChangedHrefNavigatesToLatestTarget', 'deliverableProbe.absolute(deliverableProbe.reads.at(-1))===deliverableProbe.SECOND');
   await act("deliverableProbe.heading.setAttribute('href','https://example.com/changed');"); await settle();
@@ -235,11 +226,11 @@ app.whenReady().then(async () => {
     deliverableProbe.streamBody=deliverableProbe.stream.querySelector('.body');
     deliverableProbe.streamText='[流式交付](<'+deliverableProbe.href(deliverableProbe.DOCUMENT)+'>)';
     streamMarkdownRenderer.render(deliverableProbe.streamBody,deliverableProbe.streamText);`); await settle();
-  await check('StreamingCompletedLinkGetsOneCard', "deliverableProbe.streamBody.querySelectorAll('.relay-file-card').length===1");
+  await check('StreamingLinkStaysInlineImmediately', "!deliverableProbe.streamBody.querySelector('.relay-file-card')&&deliverableProbe.streamBody.querySelector('a.relay-local-file-link')?.textContent==='流式交付'");
   await act("streamMarkdownRenderer.render(deliverableProbe.streamBody,deliverableProbe.streamText+'\\n\\n补充说明。');streamMarkdownRenderer.render(deliverableProbe.streamBody,deliverableProbe.streamText+'\\n\\n补充说明。');"); await settle();
-  await check('StreamingRepeatedUpdatesKeepOneCard', "deliverableProbe.streamBody.querySelectorAll('.relay-file-card').length===1&&deliverableProbe.streamBody.querySelectorAll('.relay-local-file-icon').length===1");
+  await check('StreamingRepeatedUpdatesKeepOneInlineIcon', "!deliverableProbe.streamBody.querySelector('.relay-file-card')&&deliverableProbe.streamBody.querySelectorAll('.relay-local-file-icon').length===1");
   await act("streamMarkdownRenderer.render(deliverableProbe.streamBody,deliverableProbe.streamText+' 是本段引用的文件，正文继续。');"); await settle();
-  await check('StreamingSentenceContinuationDowngradesCardToCompactLink', "deliverableProbe.streamBody.querySelectorAll('.relay-file-card').length===0&&deliverableProbe.streamBody.querySelectorAll('.relay-local-file-icon').length===1&&deliverableProbe.streamBody.textContent.includes('正文继续')");
+  await check('StreamingSentenceContinuationKeepsTheInlineLink', "deliverableProbe.streamBody.querySelectorAll('.relay-file-card').length===0&&deliverableProbe.streamBody.querySelectorAll('.relay-local-file-icon').length===1&&deliverableProbe.streamBody.textContent.includes('正文继续')");
   await check('NoRendererErrorsNetworkModelsOrHistoryWrites', "deliverableProbe.errors.length===0&&uiFixture.errors.length===0&&typeof require==='undefined'&&typeof process==='undefined'&&!uiFixture.calls.includes('history.save')&&!uiFixture.calls.includes('runClaude')");
   if (requests.length) throw Error('Unexpected network requests');
   step = 'completed'; save(); clearTimeout(deadline); win.destroy(); app.exit(0);

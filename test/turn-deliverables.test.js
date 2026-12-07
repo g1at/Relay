@@ -47,6 +47,14 @@ test('malformed or remote items cannot become local result actions', () => {
   assert.deepEqual(value.items.map(item => item.id), ['one', 'unc']); assert.equal(value.items[0].size, undefined);
   assert.equal(value.items[0].name, '<script>literal</script>');
 });
+test('a file appears once while equal names from distinct locations remain accessible', () => {
+  const value = normalizeSnapshot(snapshot({ items: [
+    { id: 'first', path: '/project/A/report.md' },
+    { id: 'duplicate', path: '/project/A/report.md' },
+    { id: 'other', path: '/project/a/report.md' },
+  ] }));
+  assert.deepEqual(value.items.map(item => item.id), ['first', 'other']);
+});
 test('later refresh is not allowed to overwrite a changed event', async () => {
   let release, changed;
   const conv = { id: 'a', turns: [turn()] };
@@ -103,8 +111,10 @@ test('history terminal results remain visible after complete failed canceled or 
   for (const status of ['complete', 'failed', 'canceled', 'interrupted']) assert.equal(canRenderSnapshot(turn(), snapshot({ status })), true);
   assert.equal(canRenderSnapshot(turn({ runId: 'other' }), snapshot()), false);
 });
-test('artifact lookup cannot return targets without a mounted owning result view', () => {
-  const controller = createController({ getConversation: () => ({ id: 'a', turns: [turn()] }) });
-  assert.equal(controller.getArtifactTarget({ conversationId: 'a', runId: 'run-1', turnTs: turn().ts, itemId: 'file-1' }), null);
-  controller.destroy(); assert.equal(controller.getArtifactTarget({ conversationId: 'a', runId: 'run-1', turnTs: turn().ts, itemId: 'file-1' }), null);
+test('rendering without an owning message container cannot create a result panel', () => {
+  const own = turn({ deliverables: snapshot() });
+  const controller = createController({ getConversation: () => ({ id: 'a', turns: [own] }) });
+  assert.equal(controller.render(own, { conversationId: 'a', turnIndex: 0 }), null);
+  controller.destroy();
+  assert.equal(controller.render(own, { conversationId: 'a', turnIndex: 0 }), null);
 });

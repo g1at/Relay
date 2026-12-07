@@ -17,7 +17,7 @@ const seed = `(() => {
   const state=window.sessionActionsFixture={a:id(101),b:id(102),forks:[],loads:[],details:[],pages:[],hold:false,sequence:200};
   const makeTurn=(n,agent)=>({runId:id(n),ts:'2026-09-11T00:00:00.000Z',user:'合成请求 '+n,assistant:'# 合成回答 '+n+'\\n\\n完成。',status:'complete',
     sdkAgentIds:agent?['synthetic_agent']:[],activity:{version:6,phase:'complete',startedAt:1,endedAt:2,
-      items:[{id:'tool_'+n,type:'tool',toolUseId:'tool_'+n,toolName:agent?'Agent':'Read',title:agent?'检查文件的子 Agent':'读取文件',
+      items:[{id:'tool_'+n,type:'tool',toolUseId:'tool_'+n,...(agent?{taskId:'synthetic_agent'}:{}),toolName:agent?'Agent':'Read',title:agent?'检查文件的子 Agent':'读取文件',
         input:agent?{description:'合成子 Agent',subagent_type:'general-purpose'}:{file_path:'fixture.txt'},result:'合成工具结果',status:'complete'}]}});
   const docs=new Map([[state.a,{id:state.a,title:'合成源对话',kind:'chat',mode:'plain',model:'opus',effort:'max',turns:[makeTurn(111,false),makeTurn(112,true)]}],
     [state.b,{id:state.b,title:'另一个合成对话',kind:'chat',mode:'plain',model:'opus',effort:'max',turns:[makeTurn(121,false)]}]]);
@@ -38,7 +38,8 @@ const seed = `(() => {
 })();`;
 app.whenReady().then(async () => {
   session.defaultSession.webRequest.onBeforeRequest((details, done) => done({ cancel: /^https?:/i.test(details.url) }));
-  const fixture = fs.readFileSync(path.join(root, 'test/ui-api-fixture.js'), 'utf8');
+  const fixture = ['ui-api-fixture.js', 'workspace-api-fixture.js'].map(file =>
+    fs.readFileSync(path.join(root, 'test', file), 'utf8')).join('\n');
   const page = path.join(out, 'fixture.html');
   fs.writeFileSync(page, fs.readFileSync(path.join(root, 'renderer/index.html'), 'utf8').replace('<head>', '<head><base href="' + pathToFileURL(path.join(root, 'renderer') + path.sep).href + '"><script>' + fixture + seed + '</script>'));
   win = new BrowserWindow({ width: 1200, height: 820, show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
@@ -68,16 +69,23 @@ app.whenReady().then(async () => {
   await evaluate('sessionActionsFixture.loadsBeforeRelease=sessionActionsFixture.loads.length;sessionActionsFixture.releaseFork();sessionActionsFixture.hold=false');
   await waitFor('document.querySelector(".history-item[data-id=\\""+sessionActionsFixture.lastBranch+"\\"]")');
   await check('late branch creation refreshes history without stealing the current conversation', 'currentConv.id===sessionActionsFixture.b&&sessionActionsFixture.loads.length===sessionActionsFixture.loadsBeforeRelease&&sessionActionsFixture.forks[2].runId===sessionActionsFixture.docs.get(sessionActionsFixture.a).turns[1].runId');
-  await check('ordinary tool activity keeps the Agent history action hidden', '[...document.querySelectorAll(".session-subagents")].length>0&&[...document.querySelectorAll(".session-subagents")].every(button=>getComputedStyle(button).display==="none")&&sessionActionsFixture.details.length===0');
+  await check('ordinary tool activity creates no Agent entry or native history requests', '!document.querySelector(".session-subagents,.process-subagent-name")&&sessionActionsFixture.details.length===0');
 
   step='Agent history ownership'; await evaluate('loadConversation(sessionActionsFixture.a)');
-  await check('only the actual Agent turn exposes a history entry', '[...document.querySelectorAll(".session-subagents")].filter(button=>getComputedStyle(button).display!=="none").length===1');
-  await evaluate('document.querySelector(".process-stream.has-subagents .session-subagents").click()');
-  await waitFor('sessionActionsFixture.pages.length===1&&!!document.querySelector(".subagent-history-message")');
-  await check('Agent history button passes its actual conversation and run through both APIs', 'sessionActionsFixture.details[0].convId===sessionActionsFixture.a&&sessionActionsFixture.details[0].runId===sessionActionsFixture.docs.get(sessionActionsFixture.a).turns[1].runId&&sessionActionsFixture.pages[0].convId===sessionActionsFixture.a&&sessionActionsFixture.pages[0].runId===sessionActionsFixture.details[0].runId&&sessionActionsFixture.pages[0].agentId==="synthetic_agent"');
+  await check('historical Agent activity starts collapsed with no standalone history button', '!!document.querySelector(".process-stream.has-subagents.is-collapsed")&&!document.querySelector(".session-subagents")&&sessionActionsFixture.details.length===0');
+  await evaluate('document.querySelector(".process-stream.has-subagents .process-summary").click()');
+  await check('opening the process exposes a single Agent name without an extra history button', 'document.querySelectorAll(".has-subagents .process-subagent-name").length===1&&!document.querySelector(".session-subagents")');
+  await evaluate('document.querySelector(".has-subagents .process-subagent-name").click()');
+  await waitFor('sessionActionsFixture.pages.length===1&&!!document.querySelector("#workspaceSubagent .subagent-history-message")');
+  await check('the selected Agent name resolves its actual conversation, run and native history', 'sessionActionsFixture.details[0].convId===sessionActionsFixture.a&&sessionActionsFixture.details[0].runId===sessionActionsFixture.docs.get(sessionActionsFixture.a).turns[1].runId&&sessionActionsFixture.pages[0].convId===sessionActionsFixture.a&&sessionActionsFixture.pages[0].runId===sessionActionsFixture.details[0].runId&&sessionActionsFixture.pages[0].agentId==="synthetic_agent"');
   fs.writeFileSync(path.join(out, 'agent-history-main-renderer.png'), (await win.webContents.capturePage()).toPNG());
   await evaluate('loadConversation(sessionActionsFixture.b)');
-  await check('navigating away clears the Agent history card immediately', 'document.querySelector(".subagent-history-overlay").hidden&&!document.querySelector(".subagent-history-message")');
+  await check('navigating away clears the Agent history card immediately', '!document.querySelector("#workspaceSubagent .subagent-history-message")&&!relayWorkspacePanel.subagentSelection()');
+  await evaluate('delete sessionActionsFixture.docs.get(sessionActionsFixture.a).turns[1].runId;sessionActionsFixture.docs.get(sessionActionsFixture.a).turns[1].activity.items[0].agentId="synthetic_agent";loadConversation(sessionActionsFixture.a)');
+  await evaluate('sessionActionsFixture.beforeLegacyPages=sessionActionsFixture.pages.length;sessionActionsFixture.beforeLegacyLists=sessionActionsFixture.details.length');
+  await evaluate('document.querySelector(".process-stream.has-subagents .process-summary").click();document.querySelector(".process-subagent-name").click()');
+  await waitFor('document.querySelector("#workspaceSubagent .subagent-history-fallback")?.textContent.includes("合成工具结果")');
+  await check('a historical turn without a run ID opens only its saved work record', 'sessionActionsFixture.pages.length===sessionActionsFixture.beforeLegacyPages&&sessionActionsFixture.details.length===sessionActionsFixture.beforeLegacyLists&&!relayWorkspacePanel.subagentSelection().runId');
   await check('no uncaught renderer errors or real model dispatch', 'uiFixture.errors.length===0&&!uiFixture.calls.includes("runClaude")');
   report.ok = true;
 }).catch(error => { report.ok = false; report.errors.push(error.stack || String(error)); console.error(error); })

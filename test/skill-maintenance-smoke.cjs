@@ -74,10 +74,11 @@ app.whenReady().then(async () => {
         overview:async()=>{const r=await base.skills.overview();return {...r,staleDays:f.staleDays};}
       },
       scheduler:{
-        list:async()=>({ok:true,items:f.task?[f.task]:[]}),
+        list:async()=>f.listError?{ok:false,error:f.listError}:{ok:true,items:f.task?[f.task]:[]},
         create:async body=>{f.writes.push({kind:'schedule',body});f.task={...body,id:'fixture-curator',builtin:'skill-curator'};return {ok:true,task:f.task};},
         toggle:async(id,enabled)=>{f.writes.push({kind:'toggle',enabled});f.task.enabled=enabled;return {ok:true};},
-        runNow:async id=>{f.writes.push({kind:'run',id});return {ok:true};}
+        update:async(id,patch)=>{f.writes.push({kind:'update',patch});Object.assign(f.task,patch);return {ok:true};},
+        runNow:async id=>{f.writes.push({kind:'run',id});return f.startError?{ok:false,error:f.startError}:{ok:true};}
       }
     };
     window.api=new Proxy(base,{get(target,category){if(!methods[category])return target[category];return new Proxy(target[category],{get(original,method){return methods[category][method]||original[method];}});}});
@@ -91,6 +92,7 @@ app.whenReady().then(async () => {
   await click('#btnPlugins');await waitFor('!!document.querySelector("[data-skill-view=maintenance]")&&!document.getElementById("pluginsRefresh").disabled');
   await click('[data-skill-view=maintenance]');await settleUI();
   await check('maintenanceDoesNotAppearInLibrary', 'document.querySelector("#skillSection [data-list]").hidden&&document.querySelector(".plugins-skill-filter").hidden&&!document.querySelector(".skill-maintenance").hidden');
+  await check('improvementRecordsAreReachableOnlyFromMaintenance', 'document.querySelector("[data-open-skill-records]").getBoundingClientRect().width>0&&!document.querySelector("[data-skill-view=updates],[data-skill-update-badge]")');
   await check('idleAndArchiveHaveDifferentExplanationsAndUseSavedArchiveDays', 'document.querySelector("#skill-stale-days").closest(".set-row").textContent.includes("只标记")&&document.querySelector("[data-skill-archive-description]").textContent.includes("120 天")&&document.querySelector("[data-skill-auto-archive]").getAttribute("aria-checked")==="false"');
   for(const theme of ['light','dark']){
     await act('document.documentElement.dataset.theme='+JSON.stringify(theme)+';');await settleUI();
@@ -110,6 +112,16 @@ app.whenReady().then(async () => {
   await check('ScheduledCheckStillPersistsAndUpdatesSwitch', 'maintenanceFixture.task.enabled&&document.querySelector("[data-cur-on]").getAttribute("aria-checked")==="true"');
   await click('[data-cur-run]');await waitFor('maintenanceFixture.writes.some(w=>w.kind==="run")');
   await check('CheckNowUsesExistingTask', 'maintenanceFixture.writes.filter(w=>w.kind==="schedule").length===1&&maintenanceFixture.writes.some(w=>w.kind==="run")');
+  await check('CurrentActionDoesNotNeedAnUpdate', '!maintenanceFixture.writes.some(w=>w.kind==="update")&&maintenanceFixture.task.action.workingDir===null');
+  await act('maintenanceFixture.task.action.workingDir="legacy-directory";maintenanceFixture.startError="任务已在运行";');
+  await click('[data-cur-run]');
+  await waitFor('document.querySelector("#appToast")?.textContent==="任务已在运行"');
+  await check('CheckNowRefreshesLegacyActionAndReportsStartFailure', 'maintenanceFixture.writes.filter(w=>w.kind==="update").length===1&&maintenanceFixture.task.action.workingDir===null&&!document.querySelector("[data-cur-run]").disabled');
+  await act('maintenanceFixture.listError="读取定时任务失败";');
+  await click('[data-cur-run]');
+  await waitFor('document.querySelector("#appToast")?.textContent==="读取定时任务失败"');
+  await check('FailedLookupCannotCreateOrStartAnotherTask', 'maintenanceFixture.writes.filter(w=>w.kind==="schedule").length===1&&maintenanceFixture.writes.filter(w=>w.kind==="run").length===2');
+  await act('delete maintenanceFixture.listError;');
   await act('document.documentElement.dataset.theme="light";');win.setSize(900,760);await waitFor('innerWidth<=900');await settleUI();
   await check('CompactMaintenanceHasNoHorizontalOverflow', '(()=>{const p=document.querySelector(".skill-maintenance");return p.scrollWidth<=p.clientWidth+1&&[...p.querySelectorAll(".set-row")].every(r=>r.scrollWidth<=r.clientWidth+1);})()');
   await check('CompactSwitchesStayBesideTheirLabels', '([...document.querySelectorAll(".skill-maintenance .set-row > button.switch")].every(e=>{const a=e.getBoundingClientRect(),b=e.parentElement.querySelector(".set-label").getBoundingClientRect();return a.top<b.bottom&&a.bottom>b.top&&a.left>b.right;}))');

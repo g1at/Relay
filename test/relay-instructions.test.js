@@ -3,12 +3,47 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), vm = require('node:vm');
 const { createRequire } = require('node:module');
-const { MAX_RELAY_INSTRUCTIONS, normalizeRelayInstructions, validateRelayInstructions, relayInstructionsPrompt } = require('../src/main/sdk/relay-instructions');
+const { MAX_RELAY_INSTRUCTIONS, normalizeRelayInstructions, validateRelayInstructions, relayInstructionsPrompt,
+  windowsLongTaskInstructions } = require('../src/main/sdk/relay-instructions');
 const { normalizePreferences, createGeneralPreferences } = require('../src/main/app/general-preferences');
 const { buildRuntimePolicy } = require('../src/main/sdk/sdk-runtime-policy');
 const { contractFingerprints, requiresFreshContract } = require('../src/main/sdk/sdk-runtime-contract');
 const { buildNativeAgent } = require('../src/main/sdk/native-agent-definition');
 const { _buildOptions } = require('../src/main/sdk/claude-sdk');
+
+test('labelled literal shell placeholders get execution feedback without replacing the result', async () => {
+  const { hooks } = _buildOptions({ onNativeHook: async () => ({}) }, {});
+  const entry = hooks.PostToolUse.find(hook => hook.matcher === 'Bash|PowerShell');
+  for (const tool_name of ['Bash', 'PowerShell']) {
+    for (const command of ['echo "start"', 'echo retry', 'echo x', 'echo tool-emission-test', "echo 'calling doc_fetch now'"]) {
+      const input = { hook_event_name: 'PostToolUse', tool_name, tool_input: { command, description: '占位' },
+        tool_response: { stdout: 'original output' } };
+      const before = structuredClone(input);
+      const feedback = await entry.hooks[0](input);
+      const message = feedback.hookSpecificOutput.additionalContext;
+      assert.match(message, /\[Relay 工具调用提示\]/);
+      assert.deepEqual(feedback, { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: message } });
+      assert.deepEqual(input, before);
+    }
+  }
+});
+
+test('ordinary shell output, scripts and responses quoting a placeholder are left alone', async () => {
+  const { hooks } = _buildOptions({}, {});
+  const hook = hooks.PostToolUse.find(entry => entry.matcher === 'Bash|PowerShell').hooks[0];
+  const input = { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_response: { stdout: 'echo retry' } };
+  for (const [command, description] of [
+    ['echo retry', '测试终端输出'], ['echo retry', undefined], ['echo 占位', '打印文字'],
+    ['echo start > report', '占位'], ['echo start | cat', '占位'], ['echo "$status"', '占位'],
+    ['echo start && pwd', '占位'], ['echo start\npwd', '占位'], ['echo -n start', '占位'],
+    ['echo start 2>&1', '占位'], ['echo "$(date)"', '占位'], ['echo *.txt', '占位'], ['pwd', '占位'],
+  ]) {
+    assert.deepEqual(await hook({ ...input, tool_input: { command, description } }), {});
+  }
+  const tool_input = { command: 'echo start', description: '占位' };
+  assert.deepEqual(await hook({ ...input, tool_name: 'Read', tool_input }), {});
+  assert.deepEqual(await hook({ ...input, hook_event_name: 'PreToolUse', tool_input }), {});
+});
 
 test('guidance defaults empty and saves exact multiline text without truncation or external capability probes', async () => {
   const text = '  请用中文。\r\n优先解释结论。\n  ';
@@ -93,6 +128,35 @@ test('live and scheduled SDK launches carry current guidance; internal title gen
   assert.ok(!h.calls[1].options.systemPrompt.append.includes('Old preference.'));
   assert.equal(await h.sdk.runText({ ...params, prompt: 'Generate a title', timeoutMs: 1000 }), 'fixture answer');
   assert.equal(h.calls[2].options.systemPrompt, undefined);
+  for (const { options } of h.calls.slice(1)) {
+    assert.ok(!options.hooks?.UserPromptSubmit?.some(entry => entry.hooks.includes(windowsLongTaskInstructions)));
+  }
+});
+
+test('native Windows chats deliver current long-task guidance alongside existing hooks on resume', async () => {
+  const h = sdkHarness();
+  const sessionId = 'cb15a96a-9758-49e4-b265-91ef8c65ed70';
+  for (const env of ['native', 'wsl']) {
+    const live = h.sdk.createLiveSession({ cwd: os.tmpdir(), scratchDir: os.tmpdir(), sessionId, model: 'synthetic',
+      runtimeEnv: { RELAY_AGENT_ENVIRONMENT: env }, onNativeHook() {}, onMessage() {}, onExit() {} });
+    await live.whenClosed();
+    const options = h.calls.at(-1).options;
+    assert.equal(options.resume, sessionId);
+    assert.ok(options.hooks.SessionStart.length);
+    const submit = (options.hooks.UserPromptSubmit || []).flatMap(entry => entry.hooks);
+    assert.ok(submit.some(hook => hook !== windowsLongTaskInstructions), 'preserves the task file hook');
+    assert.equal(submit.includes(windowsLongTaskInstructions), process.platform === 'win32' && env === 'native');
+  }
+  for (const source of ['user', 'sdk', undefined]) {
+    const { hookSpecificOutput } = await windowsLongTaskInstructions({ source });
+    assert.equal(hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    assert.match(hookSpecificOutput.additionalContext, /主脚本.*run_in_background: true/);
+    assert.match(hookSpecificOutput.additionalContext, /Monitor 仅读取/);
+    assert.match(hookSpecificOutput.additionalContext, /不要通过 WMI/);
+  }
+  for (const source of ['system', 'poll_event', 'loop_wakeup', 'schedule_wakeup']) {
+    assert.deepEqual(await windowsLongTaskInstructions({ source }), {});
+  }
 });
 
 test('the scheduled main-process resume boundary keeps history but retires a session after guidance edits or removal', () => {

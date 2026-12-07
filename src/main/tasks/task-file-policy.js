@@ -20,10 +20,11 @@ function taskFileInstructions(cwd, scratchDir, outputDir = cwd) {
   ].join('\n');
 }
 
-function outsideLinks(message, cwd, scratchDir) {
+function outsideLinks(message, cwd, outputDir = cwd) {
   try {
+    // Resolve links against the project even when delivery uses a subdirectory.
     return [...new Set(localFileLinkEntries(message, cwd)
-      .filter(link => ![cwd, scratchDir].some(root => isWithinLocation(link.path, root, cwd)))
+      .filter(link => !isWithinLocation(link.path, outputDir))
       .map(link => link.rawPath))].slice(0, 8);
   } catch (_) { return []; } // A malformed answer must never break this reminder.
 }
@@ -61,14 +62,7 @@ function createTaskFilePolicy({ cwd, scratchDir, outputDir = cwd, relayInstructi
           || getExecutionMode().kind === 'plan' || !fileInstructions()) return {};
       const key = input?.prompt_id || 'turn:' + generation;
       if (checkedPrompts.has(key)) return {};
-      let links;
-      try {
-        // Relative Markdown paths resolve against cwd, even when the dedicated
-        // delivery directory is nested inside it. This is still only a reminder.
-        links = [...new Set(localFileLinkEntries(input?.last_assistant_message, locations.cwd)
-          .filter(link => !isWithinLocation(link.path, locations.outputDir))
-          .map(link => link.rawPath))].slice(0, 8);
-      } catch (_) { links = []; }
+      const links = outsideLinks(input?.last_assistant_message, locations.cwd, locations.outputDir);
       if (!links.length) return {};
       checkedPrompts.add(key);
       while (checkedPrompts.size > 64) checkedPrompts.delete(checkedPrompts.values().next().value);

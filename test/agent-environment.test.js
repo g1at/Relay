@@ -240,11 +240,14 @@ test('an isolated query and later MCP reload stay bound to their resource direct
 });
 
 test('Windows-only or missing MCP dependencies cannot disable WSL and bridge instances belong to one Query', async t => {
-  const f = fixture(t, { getMcpServers: () => ({ windows: { command: 'C:\\Tools\\server.exe' }, absent: { command: 'not-installed-anywhere' } }) });
+  const f = fixture(t);
   assert.equal((await f.service.probe()).available, true);
   assert.equal(f.calls.some(call => call.args.includes('/bin/sh')), false);
-  const input = { cwd: 'D:\\Task', mcpServers: { windows: { command: 'cmd.exe', args: ['/c', 'fixture'] } }, env: { RELAY_AGENT_ENVIRONMENT: 'wsl', PATH: 'C:\\Windows' } };
+  const input = { cwd: 'D:\\Task', mcpServers: {
+    windows: { command: 'cmd.exe', args: ['/c', 'fixture'] }, absent: { command: 'not-installed-anywhere' },
+  }, env: { RELAY_AGENT_ENVIRONMENT: 'wsl', PATH: 'C:\\Windows' } };
   const first = await f.service.prepareOptions(input), second = await f.service.prepareOptions(input);
+  assert.ok(hostBridge(first.mcpServers.absent));
   const again = await f.service.prepareMcpServers(input.mcpServers, { environment: 'wsl', prepared: first });
   assert.equal(hostBridge(again.windows), hostBridge(first.mcpServers.windows));
   assert.notEqual(hostBridge(second.mcpServers.windows), hostBridge(first.mcpServers.windows));

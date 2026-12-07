@@ -3,26 +3,11 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const { createConversationScratch, scratchRecord } = require('./conversation-scratch');
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const { UUID, validConversationId, normalizeConversationId, conversationFolder, workspaceKey } = require('./workspace-identity');
 
-function validConversationId(value) {
-  return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(value);
-}
-function normalizeConversationId(value) { return typeof value === 'string' && UUID.test(value) ? value.toLowerCase() : value; }
-function conversationFolder(conversationId) {
-  if (!validConversationId(conversationId)) throw new Error('需要有效的对话标识才能打开工作目录');
-  return UUID.test(conversationId) ? conversationId.toLowerCase()
-    : 'conversation-' + crypto.createHash('sha256').update(conversationId).digest('hex').slice(0, 32);
-}
 function directoryValue(value) {
   return typeof value === 'string' ? value : value && typeof value.path === 'string' ? value.path : null;
-}
-function workspaceKey(value) {
-  if (!value) return '';
-  const resolved = path.resolve(value);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 function allocatedManagedWorkspace(item, conversationId) {
   return !!(item?.managed && item.cwd && path.basename(item.cwd) === conversationFolder(conversationId)
@@ -266,11 +251,17 @@ function createConversationWorkspaces({
   function listFileLocations() {
     return Object.entries(readRecords()).map(([conversationId, item]) => fileLocation(conversationId, item));
   }
+  function listStorageLocations() {
+    return Object.entries(readRecords()).map(([conversationId, item]) => ({
+      conversationId, cwd: item.cwd, managed: !!item.managed, outputDir: item.outputDir,
+      managedRoot: item.managedRoot, browseScope: item.browseScope, ...scratchRecord(item),
+    }));
+  }
   function fileLocations(conversationId) {
     const id = normalizeConversationId(conversationId), item = readRecords()[id];
     return item ? fileLocation(id, item) : null;
   }
-  return { resolveWorkspace, resolveBrowseWorkspace, resolveScratch, fileLocations, listFileLocations,
+  return { resolveWorkspace, resolveBrowseWorkspace, resolveScratch, fileLocations, listFileLocations, listStorageLocations,
     removeScratch: scratch.remove, removeForHistoryDeletion: scratch.removeForHistoryDeletion, migrateScratch: scratch.migrate, listScratch: scratch.list,
     invalidateConversationSession, acceptsSession, markContextCarried,
     get base() { return currentBase(); }, get scratchBase() { return scratch.base; } };

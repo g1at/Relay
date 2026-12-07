@@ -683,7 +683,8 @@ test('live discovery hook handles an empty initial registry and reads later addi
     }
     return texts.join('\n');
   };
-  assert.equal(await contexts(), '');
+  const initialContext = await contexts();
+  assert.doesNotMatch(initialContext, /\[Relay MCP 工具发现\]/);
   await session.setMcpServers({ docs: { command: 'late-fixture-never-executed' } });
   const first = h.calls.sync.at(-1), original = getMcpDiscoveryTools(first)[0].name;
   assert.ok((await contexts()).includes(original));
@@ -695,7 +696,7 @@ test('live discovery hook handles an empty initial registry and reads later addi
   assert.equal(text.includes(original), false);
   assert.equal(next.renamed.instance.childTransport, null);
   await session.setMcpServers({});
-  assert.equal(await contexts(), '');
+  assert.equal(await contexts(), initialContext);
 });
 
 test('explicit managed runtime paths replace case variants inherited from the host only when configured', () => {

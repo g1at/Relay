@@ -13,6 +13,30 @@ const original = () => ({ runId: 'job', ts: currentTs,
   user: 'Original request\n第二行内容', files: [{ path: '/synthetic/input.txt', name: 'input.txt' }],
   skill: { name: 'synthetic-skill' }, assistant: '' });
 
+test('compact completion reuses earlier turns and reads fresh history when a prior turn changed', async () => {
+  for (const reload of [false, true]) {
+    const h = harness(), history = h.context.window.api.history, first = prior();
+    h.conv.turns = [first, original()];
+    h.conv.historyRevision = 'known'; h.run.turnIndex = 1;
+    let loads = 0;
+    history.supportsDelta = true;
+    history.completeTurn = async (id, runId, ts, payload) => {
+      assert.equal(payload.compact, true); assert.equal(payload.knownRevision, 'known');
+      return { id, historyRevision: reload ? 'newer' : 'known', historyTailRevision: 'completed', turnCount: 2, index: 1,
+        metadata: { id, kind: 'create', updatedAt: 'now' }, turn: { ...original(), ...payload.turn }, reload };
+    };
+    history.load = async () => {
+      loads++;
+      return { ...h.conv, historyRevision: 'newer', turns: [{ ...first, assistant: 'concurrent edit' }, { ...original(), assistant: 'completed' }] };
+    };
+    await h.context.finishRunUnsafe('job', { exitCode: 0, finalResult: result('completed') });
+    assert.equal(loads, reload ? 1 : 0);
+    assert.equal(h.context.currentConv.turns[1].assistant, 'completed');
+    if (reload) assert.equal(h.context.currentConv.turns[0].assistant, 'concurrent edit');
+    else assert.equal(h.context.currentConv.turns[0], first);
+  }
+});
+
 function restoreHarness(turns, recoverTurn) {
   const h = harness();
   h.conv.kind = 'chat'; h.conv.turns = clone(turns);

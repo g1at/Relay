@@ -78,4 +78,4 @@ function init(dir, { banner } = {}) {
   } catch (_) { logFile = null; }   // 初始化失败 → 永久静默，不影响应用
 }
 
-module.exports = { init, info, warn, error, getLogPath: () => logFile };
+module.exports = { init, info, warn, error };

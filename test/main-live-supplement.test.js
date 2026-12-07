@@ -33,6 +33,7 @@ function harness() {
   sess.turnRouter.begin(ids.run);liveSessions.set(ids.conv, sess);
   const context = { TaskClock: require('../src/main/tasks/task-clock').TaskClock, ...supplements, observer, withSessionDiagnostics, resourceEntries, mergeResources, routeTimingHistory: new RouteTimingHistory(), sess, convId: ids.conv, liveSessions, jobs, liveTombstones: new Map(),
     readAppSettings: () => ({ followUpMode: 'steer' }),
+    ...require('../src/main/sdk/conversation-reference-tools'),
     liveResultDisposition, observeOwnedBackgroundTasks, console: { log() {}, warn() {}, error() {} },
     taskLedger: { get: id => ledger.get(id) || null }, isTerminalState: value => ['succeeded', 'failed', 'canceled'].includes(value),
     liveTurnControls: { isStopping: () => false }, interactionBroker: { rejectTask: (...args) => rejected.push(args) }, checkpointManager: null,
@@ -47,7 +48,9 @@ function harness() {
   };
   require('./helpers/conversation-permissions-fixture')(context);
   vm.createContext(context);
-  for (const name of ['persistGoalRecovery', 'saveConversation', 'persistLiveSupplementRecord', 'publishLiveSupplement', 'settleLiveSupplements', 'steerLiveTurn', 'finishTurn', 'settleUnsentLiveTurn']) vm.runInContext(declaration(name), context);
+  for (const name of ['persistGoalRecovery', 'preparePresentation', 'saveConversation', 'persistLiveSupplementRecord',
+    'publishLiveSupplement', 'settleLiveSupplements', 'steerLiveTurn', 'finishTurn', 'settleUnsentLiveTurn',
+    'stoppedShellResultForTurn', 'scheduleStoppedShellCompletion', 'finishAfterHostCommandStop']) vm.runInContext(declaration(name), context);
   const start = source.indexOf('  const onMessage = (evt) => {', source.indexOf('function spawnLiveSession'));
   const end = source.indexOf('  const canUseTool = ', start);
   vm.runInContext(source.slice(start, end) + '\nglobalThis.ingest=onMessage;globalThis.exit=onExit;', context);
@@ -61,12 +64,30 @@ const start = id => ({ type: 'stream_event', user_message_uuid: id, event: { typ
 const result = (id=ids.run, extra={}) => ({ type: 'result', subtype: 'success', is_error: false, user_message_uuid: id, queued_turn_count: 0, result: 'final answer', ...extra });
 const lifecycle = (id, state) => ({ type: 'command_lifecycle', command_uuid: id, state });
 
+for (const mode of ['steer', 'queue']) {
+  test('grants a ' + mode + ' reference after consumption and separates its manifest from the supplement prompt', () => {
+    const h = harness(); h.sess.referenceGrants = new Map();
+    const ref = { version: 2, conversationId: 'source', title: '过程资料', scope: 'selected', turns: [{ index: 3, key: 'a'.repeat(64) }] };
+    const request = { ...h.input(), followUpMode: mode, conversationReferences: [ref] };
+    assert.equal(h.steer(request).ok, true);
+    assert.equal(h.sess.referenceGrants.size, 0);
+    assert.match(h.pushes[0].metadata.referenceManifest, /过程资料/);
+    assert.doesNotMatch(h.pushes[0].text, /过程资料|quoted_conversations/);
+    h.ingest(lifecycle(ids.first, 'started'));
+    assert.deepEqual([...h.sess.referenceGrants.values()], [ref]);
+    const refused = { ...ref, turns: [{ index: 4, key: 'b'.repeat(64) }] };
+    assert.equal(h.steer({ ...request, messageId: ids.second, conversationReferences: [refused] }).ok, true);
+    h.ingest(lifecycle(ids.second, 'refused'));
+    assert.deepEqual([...h.sess.referenceGrants.values()], [ref]);
+  });
+}
+
 function foregroundTask(h, { toolUseId = 'manual-bash', taskId = 'native-bash', name = 'Bash' } = {}) {
   h.ingest(start(ids.run));
   h.ingest({ type: 'assistant', user_message_uuid: ids.run, message: { content: [{ type: 'tool_use', id: toolUseId, name, input: {} }] } });
   h.ingest({ type: 'system', subtype: 'task_started', task_id: taskId, tool_use_id: toolUseId,
-    task_type: name === 'Bash' ? 'local_bash' : 'local_agent', is_backgrounded: false });
-  return { toolUseId, taskId };
+    task_type: name === 'Bash' ? 'local_bash' : 'local_agent', run_id: taskId + '-01', is_backgrounded: false });
+  return { toolUseId, taskId, runId: taskId + '-01' };
 }
 function backgroundResult(h, task) {
   h.ingest({ type: 'system', subtype: 'task_updated', task_id: task.taskId, patch: { is_backgrounded: true } });
@@ -90,7 +111,8 @@ test('manual background Bash preserves its owning run through native completion 
   h.ingest(result()); assert.equal(h.final().length, 0);
   h.ingest({ type: 'system', subtype: 'task_notification', task_id: task.taskId, tool_use_id: task.toolUseId, status: 'completed' });
   assert.equal(h.final().length, 0, 'a notification does not reuse an older result');
-  h.ingest(result(undefined, { user_message_uuid: undefined, origin: { kind: 'task-notification' }, result: 'Actual continuation answer' }));
+  h.ingest(result(undefined, { user_message_uuid: undefined, num_turns: 1, origin: { kind: 'task-notification',
+    producer: 'session-task', runId: task.runId }, result: 'Actual continuation answer' }));
   assert.equal(h.final().length, 1); assert.equal(h.final()[0].jobId, ids.run);
   assert.equal(h.final()[0].finalResult.result, 'Actual continuation answer'); assert.equal(h.kills.length, 0);
 });
@@ -124,7 +146,10 @@ test('background ownership survives follow-up input but never postpones real fai
       h.steer(); h.ingest(result()); assert.equal(h.final().length, 0);
       h.ingest({ type: 'system', subtype: 'task_notification', task_id: task.taskId, tool_use_id: task.toolUseId, status: 'completed' });
       h.ingest(result()); assert.equal(h.final().length, 0, 'pending new input still owns completion');
-      h.ingest(lifecycle(ids.first, 'started')); h.ingest(result()); assert.equal(h.final().length, 1); assert.equal(h.kills.length, 0);
+      h.ingest(lifecycle(ids.first, 'started'));
+      h.ingest(result(ids.first, { num_turns: 1, user_message_uuids: [ids.first],
+        origin: { kind: 'task-notification', producer: 'session-task', runId: task.runId } }));
+      assert.equal(h.final().length, 1); assert.equal(h.kills.length, 0);
     } else {
       if (mode === 'pause') h.sess.turnRouter.interrupt();
       h.ingest(result(undefined, mode === 'pause' ? { terminal_reason: 'aborted_tools' } : { is_error: true }));
@@ -133,9 +158,15 @@ test('background ownership survives follow-up input but never postpones real fai
   }
 });
 
-test('normal background commands and reset-old manual requests cannot claim a new run', async () => {
-  const ordinary = harness(), task = foregroundTask(ordinary); backgroundResult(ordinary, task); ordinary.ingest(result());
-  assert.equal(ordinary.final().length, 1); assert.equal(ordinary.kills.length, 1, 'legacy unsolicited background cleanup remains bounded');
+test('automatically backgrounded commands keep their run and a session reset retires old manual requests', async () => {
+  const ordinary = harness(), task = foregroundTask(ordinary);
+  backgroundResult(ordinary, task); ordinary.ingest(result());
+  assert.equal(ordinary.final().length, 0); assert.equal(ordinary.kills.length, 0);
+  ordinary.ingest({ type: 'system', subtype: 'task_notification', task_id: task.taskId,
+    run_id: task.runId, tool_use_id: task.toolUseId, status: 'completed' });
+  ordinary.ingest(result(undefined, { user_message_uuid: undefined, num_turns: 1,
+    origin: { kind: 'task-notification', producer: 'session-task', runId: task.runId } }));
+  assert.equal(ordinary.final().length, 1); assert.equal(ordinary.kills.length, 0);
   const h = harness(); h.ingest({ type: 'system', subtype: 'init', session_id: 'before' });
   const manual = foregroundTask(h); h.sess.child.backgroundTasks = async () => true; await backgroundRequest(h, manual);
   backgroundResult(h, manual);
@@ -434,7 +465,8 @@ test('success with a denied tool waits for a user-backgrounded task already in p
   assert.equal(h.sess.busy, true); assert.equal(h.final().length, 0);
   assert.equal(h.kills.length, 0); assert.equal(h.pushes.length, 0);
   h.ingest({ type: 'system', subtype: 'task_notification', task_id: task.taskId, tool_use_id: task.toolUseId, status: 'completed' });
-  h.ingest(result(undefined, { ...denial, user_message_uuid: undefined, origin: { kind: 'task-notification' }, result: 'completed reply' }));
+  h.ingest(result(undefined, { ...denial, user_message_uuid: undefined, num_turns: 1, origin: { kind: 'task-notification',
+    producer: 'session-task', runId: task.runId }, result: 'completed reply' }));
   assert.equal(h.final().length, 1); assert.equal(h.pushes.length, 0);
 });
 
@@ -450,6 +482,7 @@ test('native task resources and provenance share one latest-record write and ide
     tool_use_id: task.toolUseId, status: 'completed', output_file: '/synthetic/result.txt' };
   h.ingest(notification);
   assert.equal(h.reads.length, 1); assert.equal(h.writes.length, 1);
+  assert.deepEqual(h.context.historySelections.at(-1), [0]);
   assert.equal(h.saved().sdkSessionContext.sessionId, ids.other);
   assert.deepEqual(h.saved().turns[0].sdkAgentIds, [task.taskId]);
   assert.equal(h.saved().sdkTaskResources[0].uri, '/synthetic/result.txt');
@@ -474,5 +507,6 @@ test('persisted tool-output paths without a task notification also deduplicate f
   h.ingest(event);
   assert.equal(h.reads.length, 1); assert.equal(h.writes.length, 1);
   assert.equal(h.saved().sdkTaskResources[0].uri, '/synthetic/large-output.txt');
+  assert.deepEqual(h.context.historySelections.at(-1), [], 'resource-only events must not load a turn body');
   h.ingest(event); assert.equal(h.writes.length, 1);
 });

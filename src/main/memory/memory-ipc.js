@@ -4,10 +4,14 @@ const fs = require('fs');
 const path = require('path');
 const { memoryHealth, memoryHealthSummary } = require('./memory-health');
 
+function sourceRefs(sources = []) {
+  return sources.map(({ quote, title, ...ref }) => ref);
+}
+
 function registerMemoryIpc({
   ipcMain, shell, relayMemoryStore, MEMORY_DIR, MEMORY_INDEX,
   refreshSkillUsageInBackground, readMemoryUsage, memoryReadStats, flushMemoryUsage, rebuildMemoryIndex,
-  getProjects, getLearningStatus, invalidateMemory,
+  getProjects, getLearningStatus, invalidateMemory, markInstructionUndone,
 }) {
 
   function memoryIpcError(error, extra = {}) {
@@ -36,7 +40,7 @@ function registerMemoryIpc({
       const checkedAt = new Date().toISOString();
       const { knownProjectIds, projectCheck } = projectCatalog();
       const sidecar = readMemoryUsage();
-      const readOptions = readOnly ? { readOnly: true } : {};
+      const readOptions = { readOnly, presentation: true };
       const entries = archived ? relayMemoryStore.archived(readOptions) : relayMemoryStore.list({}, readOptions);
       const items = entries.map((entry) => {
         const { file, meta } = entry;
@@ -46,13 +50,17 @@ function registerMemoryIpc({
           file,
           name: meta.name || file.replace(/\.md$/i, ''),
           description: meta.description,
+          displayTitle: entry.displayTitle,
+          displaySummary: entry.displaySummary,
+          ...(entry.reviewDisposition && { reviewDisposition: entry.reviewDisposition }),
           type: meta.type,
           scope: meta.scope,
           projectId: meta.projectId,
           status: archived ? 'archived' : meta.status,
           confidence: meta.confidence,
           sourceRef: meta.sourceRef,
-          sources: meta.sources || [],
+          sources: sourceRefs(meta.sources),
+          evidenceCount: entry.evidenceCount ?? meta.sources?.length ?? 0,
           replaces: meta.replaces || [],
           expiresAt: meta.expiresAt,
           supersedes: meta.supersedes,
@@ -84,7 +92,12 @@ function registerMemoryIpc({
   });
 
   ipcMain.handle('memory:archived', () => {
-    try { return { ok: true, items: relayMemoryStore.archived() }; }
+    try {
+      const items = relayMemoryStore.archived({ presentation: true }).map(entry => ({
+        ...entry, meta: { ...entry.meta, sources: sourceRefs(entry.meta.sources) },
+      }));
+      return { ok: true, items };
+    }
     catch (error) { return memoryIpcError(error, { items: [] }); }
   });
 
@@ -117,18 +130,24 @@ function registerMemoryIpc({
         const { indexLines } = rebuildMemoryIndex();
         return { ok: true, file: 'MEMORY.md', content: indexLines.length ? indexLines.join('\n') + '\n' : '', revision: null, generated: true };
       }
-      const entry = relayMemoryStore.read(file, { actor: 'user' });
+      const entry = relayMemoryStore.read(file, { actor: 'user', presentation: true });
       const { knownProjectIds, projectCheck } = projectCatalog();
       return { ok: true, ...entry, content: entry.content.replace(/^\uFEFF/, ''),
         health: memoryHealth(entry, { knownProjectIds }), projectCheck };
     } catch (error) { return memoryIpcError(error); }
   });
 
-  ipcMain.handle('memory:write', (_event, { file, content, expectedRevision } = {}) => {
+  ipcMain.handle('memory:write', (_event, { file, content, expectedRevision, options } = {}) => {
     try {
-      const result = relayMemoryStore.write(file, content, { actor: 'user', expectedRevision });
-      rebuildMemoryIndex();
-      return { ok: true, file: result.file, revision: result.revision };
+      const result = relayMemoryStore.write(file, content, { actor: 'user', expectedRevision,
+        correction: options?.correction === true, expectedProjectId: options?.projectId });
+      let warning;
+      try {
+        if (result.undoId) invalidateMemory?.(result.file);
+        rebuildMemoryIndex();
+      } catch (_) { warning = '已保存，请刷新查看最新记录。'; }
+      return { ok: true, file: result.file, revision: result.revision, ...(warning && { warning }),
+        ...(result.undoId && { undoId: result.undoId, undoExpiresAt: result.undoExpiresAt }) };
     } catch (error) { return memoryIpcError(error); }
   });
 
@@ -142,11 +161,13 @@ function registerMemoryIpc({
     } catch (error) { return memoryIpcError(error); }
   });
 
-  ipcMain.handle('memory:purge', (_event, request) => {
-    const { file, expectedArchiveId } = request || {};
+  function purgeResult(request, inactive) {
+    const { file, expectedArchiveId, expectedRevision } = request || {};
     let result;
-    try { result = relayMemoryStore.purgeArchived(file, { actor: 'user', expectedArchiveId }); }
-    catch (error) { return memoryIpcError(error); }
+    try {
+      result = inactive ? relayMemoryStore.purgeInactive(file, { actor: 'user', expectedRevision })
+        : relayMemoryStore.purgeArchived(file, { actor: 'user', expectedArchiveId });
+    } catch (error) { return memoryIpcError(error); }
     let warning;
     try {
       invalidateMemory?.(result.file);
@@ -158,13 +179,22 @@ function registerMemoryIpc({
       rebuildMemoryIndex({}, { strict: true });
     } catch (_) { warning = '记忆已永久删除，统计或索引刷新失败，请重新打开记忆页。'; }
     return { ok: true, ...result, ...(warning ? { warning } : {}) };
-  });
+  }
+  ipcMain.handle('memory:purge', (_event, request) => purgeResult(request, false));
+  ipcMain.handle('memory:purgeInactive', (_event, request) => purgeResult(request, true));
 
-  ipcMain.handle('memory:undo', (_event, { file, undoId, expectedRevision } = {}) => {
+  ipcMain.handle('memory:undo', (_event, { file, undoId, expectedRevision, turn } = {}) => {
     try {
       const result = relayMemoryStore.undo(file, undoId, { actor: 'user', expectedRevision });
-      rebuildMemoryIndex();
-      return { ok: true, file: result.file, revision: result.revision };
+      let warning;
+      try {
+        for (const restored of result.restoredFiles || [result.file]) invalidateMemory?.(restored);
+        if (turn?.conversationId && turn.runId && turn.turnTs) markInstructionUndone?.({
+          conversationId: turn.conversationId, runId: turn.runId, turnTs: turn.turnTs, undoId,
+        });
+        rebuildMemoryIndex();
+      } catch (_) { warning = '已撤销，请刷新查看最新记录。'; }
+      return { ok: true, file: result.file, revision: result.revision, ...(warning ? { warning } : {}) };
     } catch (error) { return memoryIpcError(error); }
   });
 

@@ -23,12 +23,14 @@ const { createConversationWorkspaces, workspaceKey, directoryValue, conversation
 const { createProjectStore } = require('./projects/project-store');
 const { normalizeExecutionMode, prepareExecutionRequest } = require('./projects/execution-modes');
 const { protectGoalRecovery, previousConversationGoal, condition: goalConditionValue } = require('./projects/conversation-goals');
+const ReferenceContent = require('../../renderer/reference-content');
+const { createReferenceToolFactory, referenceManifest, historyGrants, addReferences } = require('./sdk/conversation-reference-tools');
 const { registerWorkspaceTools } = require('./workspace/workspace-tools');
 const { createGeneralPreferences, registerGeneralPreferencesIpc, normalizePreferences, DEFAULTS: GENERAL_PREFERENCE_DEFAULTS } = require('./app/general-preferences');
-const { createAgentEnvironment, toWslPath } = require('./sdk/agent-environment');
+const { createAgentEnvironment, toWslPath, supportsSkillWriteCapture } = require('./sdk/agent-environment');
 const { buildRuntimePolicy, createRuntimeDiagnostics } = require('./sdk/sdk-runtime-policy');
 const { loadNativeAgent } = require('./sdk/native-agent-definition');
-const { requiresFreshContract, contractFingerprints, migrateLegacyRuntimeContract, RUNTIME_FINGERPRINT_VERSION } = require('./sdk/sdk-runtime-contract');
+const { requiresFreshContract, contractFingerprints, matchesLegacyRuntimeContract, migrateLegacyRuntimeContract, RUNTIME_FINGERPRINT_VERSION } = require('./sdk/sdk-runtime-contract');
 const { SUPPORTED_DIALOG_KINDS, createUserDialogHandler } = require('./sdk/sdk-user-dialog');
 const { safeFindings, nativeWorkingDirectory } = require('./sdk/sdk-native-events');
 const { createHistoryManagement } = require('./sdk/sdk-history-management');
@@ -42,6 +44,7 @@ const { withSessionDiagnostics } = require('./sdk/sdk-session-diagnostic-event')
 const { resourceEntries, mergeResources, ownedResource, resourceTarget } = require('./sdk/sdk-task-resources');
 const { createMcpPermissions } = require('./sdk/sdk-mcp-permissions');
 const { observeProvenance, applyProvenance, protectSdkMetadata, resolveStoredScope, pendingForkOptions } = require('./sdk/sdk-session-provenance');
+const { requiresTopLevelToolDefinitions } = require('./sdk/sdk-tool-compatibility');
 const { createSessionForkService } = require('./sdk/sdk-session-forks');
 const { createSessionHistoryService, executeSessionOperation } = require('./sdk/sdk-session-history');
 const { registerNativeAttachmentDialog } = require('./app/native-attachment-dialog');
@@ -63,7 +66,21 @@ const historyStore = require('./app/history-store').createHistoryStore({
   recoverLegacyOutput: (...args) => recoverLegacyOutput(...args),
   canWrite: id => getConversationDeletion().canWrite(id),
 });
-const { getHistoryDir, convFilePath, writeJsonAtomic, readHistoryIndex, loadConversation, persistConversationRecord, migrateHistoryV1 } = historyStore;
+const { getHistoryDir, convFilePath, readHistoryIndex, loadConversation, migrateHistoryV1 } = historyStore;
+const { createBackgroundTurnHistory, protectBackgroundTurnHistory } = require('./app/background-turn-history');
+const backgroundTurnHistory = createBackgroundTurnHistory({
+  load: loadConversation, persist: historyStore.persistConversationRecord,
+  edit: editHistoryTurns,
+  canWrite: id => getConversationDeletion().canWrite(id),
+  emit: snapshot => {
+    if (snapshot.sdkSessionWritesLost) miniChat?.recordSessionWritesLost(snapshot);
+    const win = applicationWindows.mainWindow;
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+    try { win.webContents.send('history:backgroundTurnChanged', snapshot); }
+    catch (error) { console.warn('[monitor] 后台记录已保存，窗口通知失败', error.code || error.name); }
+  },
+});
+const persistConversationRecord = backgroundTurnHistory.persist;
 const { createRuntimeMetadataWriter, completeConversationTurn } = require('./app/conversation-mutations');
 const { createTurnDeliveryService, protectTurnDeliverables } = require('./app/turn-delivery-service');
 const { createTurnDeliveryHooks } = require('./app/turn-delivery-hooks');
@@ -106,10 +123,14 @@ const {
 const { createConversationPermissions, isConversationPermissionMode } = require('./projects/conversation-permissions');
 const { CheckpointManager } = require('./tasks/checkpoint-manager');
 const { SkillDraftClient } = require('./skills/skill-draft-client');
-const { prepareSkillGenerationWorkspace } = require('./skills/skill-generation-workspace');
+const { createSkillPresentationReceipts, refreshAfterSkillPublication } = require('./skills/skill-use-reminder');
+const { explicitSkillInstructionForTurn } = require('./skills/skill-explicit-instruction');
+const skillPresentationReceipts = createSkillPresentationReceipts();
+const { withSkillValidationFeedback, reportGeneratedDrafts } = require('./skills/skill-draft-feedback');
+const { prepareSkillGenerationWorkspace, releaseSkillGenerationWorkspace, recoverSkillGenerationWorkspaces } = require('./skills/skill-generation-workspace');
 const { SkillMaintenanceHost } = require('./skills/skill-maintenance-host');
 const { normalizeMaintenancePolicy, evaluateMaintenanceRun } = require('./skills/skill-maintenance-policy');
-const { memoryEligibility, MEMORY_TYPE_GUIDANCE } = require('./memory/memory-schema');
+const { memoryEligibility, MEMORY_TYPE_GUIDANCE, MEMORY_FORMAT_GUIDANCE } = require('./memory/memory-schema');
 const {
   RUN_STATES,
   RUN_EVENT_SCHEMA_VERSION,
@@ -123,6 +144,11 @@ const {
   liveResultDisposition,
 } = require('./live/live-async-agent-tracker');
 const { dispatchLiveInput, cancelPendingLiveInput } = require('./live/live-mcp-dispatch');
+const { MonitorTurnPresentation } = require('./live/monitor-turn-presentation');
+const recoverMonitorHistory = require('./live/monitor-history-output').createMonitorHistoryRecovery({
+  configDir: () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
+  update: patch => backgroundTurnHistory.update(patch),
+});
 
 const IS_DEV = process.argv.includes('--dev');
 // 开机自启唤起:--autostart 时不弹主窗,静默建托盘 + 起调度器在后台跑定时任务。
@@ -168,6 +194,7 @@ const MEMORY_DIR = path.join(os.homedir(), '.claude', 'relay-memory');
 const MEMORY_INDEX = path.join(MEMORY_DIR, 'MEMORY.md');
 const { MemoryStore } = require('./memory/memory-store');
 const { createMemoryRuntime, MEMORY_CONSOLIDATION_PROMPT } = require('./memory/memory-runtime');
+const { processMemoryTurnInstruction, instructionHint } = require('./memory/memory-turn-instruction');
 const { createMemoryRetriever, redactMemoryText } = require('./memory/memory-retrieval');
 const { MemoryLearningService } = require('./memory/memory-learning');
 const relayMemoryStore = new MemoryStore({ dir: MEMORY_DIR, isCore: isMemoryPinned });
@@ -251,13 +278,17 @@ function rebuildMemoryIndex(context = {}, { strict = false } = {}) {
   let allEntries = [];
   const usage = readMemoryUsage();
   try {
-    allEntries = relayMemoryStore.list().map(({ file, meta, mtime, revision }) => ({
+    allEntries = relayMemoryStore.catalog().map(({ file, meta, mtime, revision }) => ({
       file, meta, mtime, revision,
       title: (meta.name || file.replace(/\.md$/i, '')).replace(/\r?\n/g, ' ').trim(),
       desc: meta.description.replace(/\r?\n/g, ' ').trim(),
       pinned: meta.core || !!(usage[file] && usage[file].pinned),
     }));
-  } catch (error) { if (strict) throw error; console.warn('[memory] 读取记忆库失败: %s', error.message); }
+  } catch (error) {
+    if (strict) throw error;
+    console.warn('[memory] 读取记忆库失败: %s', error.message);
+    return { count: 0, totalCount: 0, bytes: 0, lines: [], entries: [], allEntries: [], indexLines: [] };
+  }
   allEntries.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.mtime - a.mtime || a.file.localeCompare(b.file));
   const activeIndexEntries = allEntries.filter((entry) => memoryEligibility(entry.meta, {
     projectId: entry.meta.projectId, now: context.now,
@@ -286,7 +317,7 @@ const MEMORY_INDEX_HEAD = 40;   // 降级时保留核心记忆 + 与当前任务
 function buildMemoryHint(mode = 'full', query = '', context = {}) {
   if (mode === 'off') return '';
   const { entries } = rebuildMemoryIndex(context);
-  const hits = memoryRetriever.search(query, { context, limit: 100, includeCore: true });
+  const hits = memoryRetriever.search(query, { context, limit: 100, includeCore: true, catalog: entries });
   const byFile = new Map(hits.map((hit, index) => [hit.file, { ...hit, rank: index }]));
   const ranked = entries.map(entry => ({ entry, hit: byFile.get(entry.file) }))
     .filter(item => item.entry.pinned || item.hit)
@@ -303,11 +334,14 @@ function buildMemoryHint(mode = 'full', query = '', context = {}) {
   recordMemoryExposures(selected.map(item => item.entry.file));
   const scope = context.projectId ? '当前项目与全局' : '全局';
   const rules = mode === 'read' ? '此任务只读记忆，不保存或改写。'
-    : '稳定的用户事实、偏好进入记忆；复用流程进入技能，临时过程留在当前对话。发现新事实可调用 mcp__relay-memory__propose，正文使用 Markdown；宿主记录项目、来源和审核状态。已有条目先 read 并传 expectedRevision，新条目传 expectedRevision:null。模型推断与已有事实修订会成为待确认候选，批准前不影响已确认记忆；不要伪造用户确认、核心标记或项目。';
-  return '\n\n---\n[长期记忆] Relay 管理' + scope + '记忆。\n'
+    : '稳定的用户事实、偏好进入记忆，复用流程进入技能，临时过程留在当前对话。模型自行推断的新增或修订可以通过 mcp__relay-memory__propose 提交候选，正文使用 Markdown。已有条目先 read 并传 expectedRevision，新条目传 expectedRevision:null。候选须经确认才生效。用户明确指定的单条保存、更正与撤销由宿主处理。';
+  return '\n\n---\n[长期记忆] Relay 管理' + scope + '记忆。以下是本轮重新读取的已生效条目，已计入用户的更正与撤销。\n'
     + selected.map(item => item.line).join('\n')
+    + (context.projectId ? '\n当前项目' + (context.projectName ? ' ' + JSON.stringify(context.projectName) : '') + ' 的记忆标识为 ' + JSON.stringify(context.projectId) + '。' : '')
+    + (context.hasPriorUndo ? '\n用户已通过 Relay 撤销过本对话中的记忆变更。下面的查询工具和上方有效条目均已反映撤销操作。' : '')
+    + '\n查询当前值时，优先采用当前项目的同主题事实。当前有效条目给出唯一值时，直接回答该值，即使早先的用户消息或助手答复写了不同的值。历史对话可能早于更正或撤销。检索后仍缺乏适用证据时，请说明未知。'
     + '\n使用 mcp__relay-memory__list 查询、mcp__relay-memory__read 读取正文。完整索引和版本由宿主管理，不通过文件或 Shell 直接读写记忆目录。\n'
-    + rules + (mode === 'read' || mode === 'maintenance' ? '' : '\n' + MEMORY_TYPE_GUIDANCE)
+    + rules + (mode === 'read' || mode === 'maintenance' ? '' : '\n' + MEMORY_TYPE_GUIDANCE + MEMORY_FORMAT_GUIDANCE)
     + (mode === 'maintenance' ? '\n' + MEMORY_CONSOLIDATION_PROMPT : '');
 }
 
@@ -1038,13 +1072,17 @@ function requestShadowTaskCancel(runId) {
 
 function startScheduledShadowRun({ task, trigger, scheduledFor, startedAt, runId = crypto.randomUUID() } = {}) {
   const action = task && task.action || {};
-  const scheduledWorkspace = resolveExecutionWorkspace({
-    conversationId: task.workspaceConversationId || task.lastConvId || `scheduled-${task.id}`,
+  // The curator gets a fresh staging directory after admission. Its previous
+  // report is a delivery destination and does not own the execution lease.
+  const curator = task.builtin === 'skill-curator';
+  const conversationId = curator ? null : task.workspaceConversationId || task.lastConvId || null;
+  const scheduledWorkspace = curator ? null : resolveExecutionWorkspace({
+    conversationId: conversationId || `scheduled-${task.id}`,
     workingDir: action.workingDir, ignoreProjects: true,
     useAgent: action.mode === 'agent',
     agentName: action.agentName || null,
   });
-  const actionType = action.type || 'chat';
+  const actionType = curator ? 'chat' : action.type || 'chat';
   const media = ['image', 'video'].includes(actionType)
     ? resolveMediaRequest({ model: action.mediaModel || action.imageModel, mediaKind: actionType }) : null;
   const kind = media ? `scheduled_${media.mediaKind}`
@@ -1062,7 +1100,7 @@ function startScheduledShadowRun({ task, trigger, scheduledFor, startedAt, runId
     source: {
       type: 'schedule',
       scheduleId: task && task.id || null,
-      conversationId: task.workspaceConversationId || task.lastConvId || null,
+      conversationId,
       builtin: task && task.builtin || null,
       scheduledFor: scheduledFor || null,
     },
@@ -1071,7 +1109,7 @@ function startScheduledShadowRun({ task, trigger, scheduledFor, startedAt, runId
       actionType,
       model: media?.model || action.model || action.mediaModel || action.imageModel || null,
       ...(media ? { mediaKind: media.mediaKind } : {}),
-      workingDir: scheduledWorkspace.cwd,
+      workingDir: scheduledWorkspace?.cwd || null,
     },
   });
   return run && run.runId || null;
@@ -1217,18 +1255,36 @@ function getConversationPermissions() {
 function conversationPermissionSnapshot(id) {
   return getConversationPermissions().get(id && fs.existsSync(convFilePath(id)) ? id : null);
 }
+function editHistoryTurns(id, select, operation) {
+  if (!id) return null;
+  try {
+    return historyStore.withTurnChanges(id, select, (record, old, commit) => ({ value: operation(record, commit) })).value;
+  } catch (error) {
+    // An idle Query may initialize before its first history record, or emit a
+    // final native notification while its conversation is being removed.
+    if (['CONVERSATION_NOT_FOUND', 'CONVERSATION_DELETING'].includes(error.code)) return null;
+    throw error;
+  }
+}
+function withLiveHistory(id, runId, operation) {
+  return editHistoryTurns(id, turn => !!runId && turn?.runId === runId, (record, commit) =>
+    operation(record, () => backgroundTurnHistory.persist(record, commit)));
+}
 function persistGoalRecovery(id, value) {
-  const record = id && loadConversation(id);
-  if (!record) return;
   const condition = goalConditionValue(value);
-  if (Object.hasOwn(record, 'goalRecovery') && (record.goalRecovery?.condition || null) === condition) return;
-  record.goalRecovery = condition ? { condition } : null;
-  // Goal bookkeeping must not change the conversation's history ordering.
-  persistConversationRecord(record);
+  withLiveHistory(id, null, (record, save) => {
+    if (Object.hasOwn(record, 'goalRecovery') && (record.goalRecovery?.condition || null) === condition) return;
+    record.goalRecovery = condition ? { condition } : null;
+    save();
+  });
 }
 function saveConversation(conv) {
   if (!getConversationDeletion().canWrite(conv?.id)) return false;
   const saved = conv.id && fs.existsSync(convFilePath(conv.id)) ? loadConversation(conv.id) : null;
+  preparePresentation(conv, saved);
+  return persistConversationRecord(conv);
+}
+function preparePresentation(conv, saved) {
   const runtime = liveSessions.get(conv.id);
   if (saved) mergeSupplementHistory(conv, saved, runtime);
   // The contract belongs to the persisted native identity. An empty prewarm
@@ -1238,18 +1294,20 @@ function saveConversation(conv) {
   if (saved?.sdkRuntimeFingerprint) conv.sdkRuntimeFingerprint = saved.sdkRuntimeFingerprint;
   else delete conv.sdkRuntimeFingerprint;
   const fingerprintVersion = saved?.sdkRuntimeFingerprintVersion;
+  if (saved?.memoryLearningBoundary) conv.memoryLearningBoundary = saved.memoryLearningBoundary;
+  else delete conv.memoryLearningBoundary;
   if (fingerprintVersion) conv.sdkRuntimeFingerprintVersion = fingerprintVersion;
   else delete conv.sdkRuntimeFingerprintVersion;
   if (saved?.sdkTaskResources) conv.sdkTaskResources = saved.sdkTaskResources;
   if (saved?.sdkReviewFindings) conv.sdkReviewFindings = saved.sdkReviewFindings;
   protectSdkMetadata(conv, saved);
   protectTurnDeliverables(conv, saved);
+  protectBackgroundTurnHistory(conv, saved);
   protectGoalRecovery(conv, saved);
   getConversationPermissions().protectSave(conv, saved);
   // 标题统一收口:所有内容写路径(渲染层占位/AI 摘要/手动重命名/定时任务)都经这里落盘,
   //   一处截断即全局生效;超长的旧标题也会在下次保存时自动收口。
   if (conv.title) conv.title = truncateByWidth(String(conv.title), TITLE_MAX_W);
-  persistConversationRecord(conv);
 }
 // 上下文占用是会话的派生快照：单独写回正文，不能刷新 updatedAt，
 // 否则仅仅打开一条历史对话就会把它错误顶到“最近对话”最前面。
@@ -1257,14 +1315,15 @@ function persistConversationContextUsage(id, raw) {
   if (!getConversationDeletion().canWrite(id)) return null;
   const context = compactContextUsage(raw);
   if (!id || !context || (!context.rawMaxTokens && !context.maxTokens)) return null;
-  const conv = loadConversation(id);
-  if (!conv) return null;
   const cached = { ...context, cachedAt: new Date().toISOString() };
-  conv.contextUsage = cached;
   try {
-    writeJsonAtomic(convFilePath(id), conv);
+    historyStore.withTurnChanges(id, () => false, (record, old, commit) => {
+      record.contextUsage = cached;
+      commit(record);
+    });
     return cached;
   } catch (e) {
+    if (e.code === 'CONVERSATION_NOT_FOUND') return null;
     console.warn('[history] 保存上下文占用失败 id=%s: %s', id, e.message);
     return context;
   }
@@ -1637,7 +1696,7 @@ function relayModelTier(value = '') {
   return matched ? matched.tier : providerStore.getRoutingView().defaultModel;
 }
 
-function activeRelayProviderRuntime({ required = true, tier = '', fallback = false } = {}) {
+function activeRelayProviderRuntime({ required = true, tier = '', fallback = false, environment } = {}) {
   const requestedTier = relayModelTier(tier);
   let runtime = providerStore.getChatRuntime(requestedTier);
   if (!runtime && fallback) runtime = providerStore.getActiveRuntime();
@@ -1651,7 +1710,7 @@ function activeRelayProviderRuntime({ required = true, tier = '', fallback = fal
   const env = { ...runtime.env };
   const gitBash = relayGitBashPath();
   if (gitBash) env.CLAUDE_CODE_GIT_BASH_PATH = gitBash;
-  const agentEnvironment = readAppSettings().agentEnvironment === 'wsl' ? 'wsl' : 'native';
+  const agentEnvironment = (environment ?? readAppSettings().agentEnvironment) === 'wsl' ? 'wsl' : 'native';
   env.RELAY_AGENT_ENVIRONMENT = agentEnvironment;
   return { ...runtime, env, agentEnvironment };
 }
@@ -1674,6 +1733,36 @@ function sessionRouteMatchesProvider(candidate, target) {
     && Number(candidate.providerRevision || 0) === Number(target.providerRevision || 0)
     && candidate.routeTier === target.routeTier
     && (candidate.agentEnvironment || 'native') === (target.agentEnvironment || 'native'));
+}
+
+function storedModelSwitchContinuity(record, target, { opening = false } = {}) {
+  if (!record?.sessionId || record.carryContextOnNextTurn || record.sdkResumeRejected) return null;
+  const scope = record.sdkSessionContext?.sessionId === record.sessionId ? record.sdkSessionContext : null;
+  const origin = scope?.routing;
+  const baseUrl = target.env.ANTHROPIC_BASE_URL;
+  const needsTopLevel = model => requiresTopLevelToolDefinitions(baseUrl, model);
+  if (opening) {
+    // Opening existing history must not reinterpret a foreign tier. Native
+    // provenance can supply a missing header on a configured Mify profile.
+    const sourceTier = record.sessionRouteTier || record.sessionModel || origin?.routeTier;
+    if (!origin || sourceTier !== target.tier || ![target.modelId, origin.model, ...(target.selectableModelIds || [])].some(needsTopLevel)) return null;
+  } else if (!needsTopLevel(target.modelId) && !needsTopLevel(origin?.model)) {
+    // Two cold selections may occur before the next turn updates native provenance.
+    if (!record.sessionRouteTier || !target.selectableModelIds?.some(needsTopLevel)) return null;
+    let previous;
+    try { previous = providerStore.getChatRuntime(record.sessionRouteTier); } catch { return null; }
+    if (previous?.id !== target.id || previous.revision !== target.revision
+        || !needsTopLevel(previous.modelId)) return null;
+  }
+  // Older histories may only have the native provenance. Never let one source
+  // override a conflicting provider, revision, or execution environment.
+  const ids = [record.sessionProviderId, origin?.providerId].filter(value => value != null);
+  const revisions = [record.sessionProviderRevision, origin?.providerRevision].filter(value => value != null);
+  const environments = [record.sessionAgentEnvironment, origin?.agentEnvironment, scope?.agentEnvironment].filter(value => value != null);
+  if (!ids.length || !revisions.length || ids.some(id => id !== target.id)
+      || revisions.some(revision => Number(revision) !== Number(target.revision))
+      || (environments.length ? environments.some(env => env !== target.agentEnvironment) : target.agentEnvironment !== 'native')) return 'reset';
+  return 'resume';
 }
 
 function publishProviderChange(reason, { runtimeChanged = false } = {}) {
@@ -1775,7 +1864,7 @@ function conversationRuntimeContract({ convId, cwd, mode, agentName, model, effo
     agentName, selectedModel: model, effort, modelMap: agentRoute?.models || {},
     allowedModels: Object.values(agentRoute?.models || {}).filter(Boolean),
     modelCapabilities: typeof getProviderModelCatalog === 'function' ? getProviderModelCatalog(agentRoute) : [],
-    mcpServerNames: [...Object.keys(readClaudeMcpRegistry().enabled || {}), ...(convId ? ['relay-browser'] : [])],
+    mcpServerNames: [...Object.keys(readClaudeMcpRegistry().enabled || {}), ...(convId ? ['relay-browser', 'relay-references'] : [])],
     inheritedDisallowedTools: policy.options?.disallowedTools || [],
     resourceRoot: agentProjectRoot && normalizePreferences(settings).agentEnvironment === 'wsl' ? toWslPath(agentProjectRoot) : agentProjectRoot,
     parentInstructions: '遵循 Relay 当前会话的权限与计划模式限制；用户在执行过程中补充的要求属于同一任务。'
@@ -1788,11 +1877,13 @@ function conversationRuntimeContract({ convId, cwd, mode, agentName, model, effo
     + ':relay-memory-v2:file-locations-v3:relay-browser-v4').digest('hex');
   const fingerprints = contractFingerprints(policy, nativeAgent, { cwd,
     configDir: path.join(os.homedir(), '.claude'), settingSources: policy.settingSources });
-  const contract = { policy, nativeAgent, ...fingerprints, scratchDir, outputDir, plugins: pluginRuntime.plugins, projectId: project?.id || null };
+  const contract = { policy, nativeAgent, ...fingerprints, scratchDir, outputDir, plugins: pluginRuntime.plugins,
+    projectId: project?.id || null, projectName: project?.name || null };
   if (convId) migrateConversationRuntimeContract(convId, cwd, contract);
   return contract;
 }
 function migrateConversationRuntimeContract(convId, cwd, contract) {
+  if (!matchesLegacyRuntimeContract(loadConversation(convId, { metadataOnly: true }), contract)) return false;
   const saved = loadConversation(convId), migrated = migrateLegacyRuntimeContract(saved, contract);
   if (!migrated) return false;
   // Persist the exact proof before updating resident bookkeeping. This never
@@ -1861,7 +1952,7 @@ function liveBrowserContext(sess) {
 function buildSdkParams({
   cwd, validWorkingDir, agentProjectRoot, conversationId, model, effort, sessionId, attachCronMcp,
   canUseTool, background = false, permissionMode = null, enableFileCheckpointing = false,
-  includeMemoryDirectory = true, memoryContext, browserContext, tools, providerRuntime = null, runtimeContract = null, onElicitation, onInstructionsLoaded, stderr, onUserDialog, supportedDialogKinds, onNativeHook,
+  includeMemoryDirectory = true, memoryContext, browserContext, referenceContext, tools, providerRuntime = null, runtimeContract = null, onElicitation, onInstructionsLoaded, stderr, onUserDialog, supportedDialogKinds, onNativeHook,
 }) {
   // Relay 的受控记忆工具负责文件管理，不再把目录作为 SDK 原始读写授权。
   try { fs.mkdirSync(MEMORY_DIR, { recursive: true }); } catch (_) {}
@@ -1881,6 +1972,10 @@ function buildSdkParams({
       usage[file] = rec; flushMemoryUsage(); },
   });
   const cron = attachCronMcp ? cronMcpFactory() : null;
+  const referenceTools = !background && conversationId && referenceContext && !(Array.isArray(tools) && tools.length === 0)
+    ? createReferenceToolFactory({ getGrants: referenceContext,
+      readReference: (ref, query) => historyIpcService.readReference(ref, query),
+      searchReference: (ref, query) => historyIpcService.searchReference(ref, query) }) : null;
   const browser = !background && conversationId && typeof browserContext === 'function'
     && !(Array.isArray(tools) && tools.length === 0)
     ? createBrowserToolFactory({ getContext: browserContext,
@@ -1907,6 +2002,7 @@ function buildSdkParams({
     scratchDir: conversationId ? getConversationWorkspaces().resolveScratch(conversationId) : runtimeContract?.scratchDir || null,
     outputDir: conversationId ? getConversationWorkspaces().fileLocations?.(conversationId)?.outputDir || cwd : runtimeContract?.outputDir || cwd,
     runtimeEnv: getSdkRuntimeStorage().apply(runtime.env),
+    auxiliaryRuntime: runtime.auxiliaryRuntime,
     runtimePolicy: runtimeContract?.policy || buildRuntimePolicy({ settings: readAppSettings(), cwd: validWorkingDir, memoryDir: MEMORY_DIR,
       environment: runtime.agentEnvironment || 'native', mapPath: toWslPath }),
     nativeAgent: runtimeContract?.nativeAgent,
@@ -1917,19 +2013,29 @@ function buildSdkParams({
     mcpPermissionOverrides: Array.isArray(tools) && tools.length === 0 ? {} : (readAppSettings().mcpPermissionOverrides || {}),
     mcpServersFactory: sdk => ({ ...(cron ? cron(sdk) : {}),
       ...(includeMemoryDirectory && !(Array.isArray(tools) && tools.length === 0) ? memory.factory(sdk) : {}),
-      ...(browser ? browser(sdk) : {}) }),
+      ...(browser ? browser(sdk) : {}), ...(referenceTools ? referenceTools(sdk) : {}) }),
   };
 }
 
 function runRelayText(options) {
-  const runtime = activeRelayProviderRuntime({ tier: options && options.model, fallback: true });
+  const runtime = activeRelayProviderRuntime({ tier: options && options.model, fallback: true, environment: options?.skillGenerationEnvironment });
   return claudeSdk.runText({ tools: [], ...options, model: runtime.modelId, runtimeEnv: getSdkRuntimeStorage().apply(runtime.env),
+    auxiliaryRuntime: runtime.auxiliaryRuntime,
     runtimePolicy: buildRuntimePolicy({ settings: readAppSettings(), memoryDir: MEMORY_DIR,
       environment: runtime.agentEnvironment || 'native', mapPath: toWslPath }),
     onUsage: record => recordRelayUsage(record, 'background') });
 }
 
 let memoryLearningService = null;
+function memoryLearningScope(conversation) {
+  if (!conversation) return null;
+  const binding = getProjectStore().binding(conversation.id);
+  if (binding === undefined || binding === (conversation.projectId || null)) return conversation;
+  // A crash can leave a new registry binding ahead of the history write.
+  const turns = conversation.turns || [];
+  return { ...conversation, projectId: binding,
+    memoryLearningBoundary: { projectId: binding, turnCount: turns.length, afterRunId: turns.at(-1)?.runId || null } };
+}
 function getMemoryLearningService() {
   if (memoryLearningService) return memoryLearningService;
   const isCore = isMemoryPinned;
@@ -1940,13 +2046,15 @@ function getMemoryLearningService() {
       const binding = getProjectStore().binding(meta.id);
       return binding === undefined ? meta : { ...meta, projectId: binding };
     }),
-    loadConversation: id => {
-      const conversation = loadConversation(id);
-      if (!conversation) return null;
-      // Project membership is host-owned and can change without rewriting a transcript.
-      const binding = getProjectStore().binding(id);
-      return { ...conversation, projectId: binding === undefined ? conversation.projectId || null : binding };
+    loadConversation: id => memoryLearningScope(loadConversation(id)),
+    getConversationVersion: id => {
+      const version = historyStore.learningVersion(id);
+      return version && JSON.stringify([version, getProjectStore().binding(id) || null]);
     },
+    loadConversationTurns: (id, select) => memoryLearningScope(historyStore.readLearningTurns(id, select)),
+    getMemoryVersions: () => relayMemoryStore.catalog(),
+    isForegroundActive: () => [...liveSessions.values()].some(session => session.busy || session.asyncAgentTracker?.size)
+      || !!taskLedger?.list({ terminal: false }).some(run => ['mini', 'conversation'].includes(run.source?.type)),
     isConversationActive: id => !!(liveSessions.get(id)?.busy || liveSessions.get(id)?.asyncAgentTracker?.size
       || taskLedger?.list({ terminal: false }).some(run => run.source?.conversationId === id)),
     getProjects: () => getProjectStore().list(),
@@ -1956,6 +2064,7 @@ function getMemoryLearningService() {
       return claudeSdk.runStructured({ prompt, schema, validate: value => ({ success: true, data: validate(value) }), signal, maxTurns: 6,
         cwd: os.homedir(), model: runtime.modelId, timeoutMs: 60000,
         runtimeEnv: getSdkRuntimeStorage().apply(runtime.env),
+        auxiliaryRuntime: runtime.auxiliaryRuntime,
         runtimePolicy: buildRuntimePolicy({ settings: readAppSettings(), memoryDir: MEMORY_DIR,
           environment: runtime.agentEnvironment || 'native', mapPath: toWslPath }),
         onUsage: record => recordRelayUsage(record, 'background') });
@@ -1966,7 +2075,7 @@ function getMemoryLearningService() {
 
 async function runMemoryMaintenance({ model, signal } = {}) {
   const result = await getMemoryLearningService().run({ model, signal });
-  rebuildMemoryIndex();
+  if (result.candidates || result.merged || result.compacted) rebuildMemoryIndex();
   return result;
 }
 
@@ -1980,9 +2089,9 @@ async function runMemoryMaintenance({ model, signal } = {}) {
 //   完成由 onEvent 的 'job-done' 事件通知（不等 Promise）。
 // ─────────────────────────────────────────
 function runClaudeJob({
-  prompt, files, cwd, validWorkingDir, agentProjectRoot, model, effort, sessionId, onEvent,
+  prompt, files, referenceGrants, manifest, cwd, validWorkingDir, agentProjectRoot, model, effort, sessionId, onEvent,
   attachCronMcp, runId, background = false, conversationId = null, userMessageId = null,
-  includeMemoryDirectory = true, memoryMode, memoryContext, tools, canUseTool: suppliedCanUseTool = null,
+  includeMemoryDirectory = true, memoryMode, memoryContext, tools, canUseTool: suppliedCanUseTool = null, beforeSkillWrite, skillGenerationEnvironment,
   permissionMode = null, sessionRoute = null, runtimeContract = null,
   taskStartedAt, taskRun,
 }) {
@@ -1995,7 +2104,7 @@ function runClaudeJob({
   const storedFork = conversationId && loadConversation(conversationId);
   if (sessionId && storedFork?.forkedFrom) sessionId = storedFork.sessionId || null;
   // 一次性任务在启动时固定供应商快照；执行中修改设置不会改变它。
-  const providerRuntime = activeRelayProviderRuntime({ tier: model });
+  const providerRuntime = activeRelayProviderRuntime({ tier: model, environment: skillGenerationEnvironment });
   runtimeContract ||= conversationRuntimeContract({ convId: conversationId, cwd, model: providerRuntime.modelId, effort,
     agentProjectRoot, providerRuntime });
   const targetSessionRoute = providerSessionRoute(providerRuntime, providerRuntime.tier || model);
@@ -2037,7 +2146,7 @@ function runClaudeJob({
     }) : null;
 
   const { handle } = claudeSdk.runOneShot({
-    prompt, files,
+    prompt, files, referenceManifest: manifest, beforeSkillWrite, skillGenerationEnvironment,
     taskStartedAt: taskClock.startedAt, taskRun,
     cwd,
     ...nativeFork,
@@ -2050,7 +2159,8 @@ function runClaudeJob({
       includeMemoryDirectory, tools, providerRuntime, runtimeContract,
       onNativeHook: deliveryHooks ? (input, toolUseId) => deliveryHooks.observe(input, toolUseId, { runId: jobId, conversationId }) : undefined,
       browserContext: browserScope ? () => browserScope.getContext() : undefined,
-      memoryContext: { ...memoryRequestContexts.get(jobId), projectId: sdkProjectContext({ conversationId })?.id || null,
+      referenceContext: referenceGrants && browserScope ? () => browserScope.getContext().isCurrent() ? referenceGrants : null : undefined,
+      memoryContext: { projectId: sdkProjectContext({ conversationId })?.id || null, ...memoryRequestContexts.get(jobId),
         sourceRef: 'conversation:' + (conversationId || 'background') + '/run:' + jobId,
         mode: memoryMode || (includeMemoryDirectory ? (background ? 'read' : 'full') : 'off'), ...(memoryContext || {}) },
       onElicitation: background ? undefined : interactionBroker.createOnElicitation(() => ({ runId: jobId, conversationId,
@@ -2062,9 +2172,10 @@ function runClaudeJob({
         if (evt.type === 'conversation_reset') provenance.sessionId = evt.new_conversation_id;
         observeProvenance(provenance, evt);
         if (evt.type === 'result' || evt.type === 'system' && evt.subtype === 'init') {
-          const record = loadConversation(conversationId);
-          if (applyProvenance(record, provenance, process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
-            { complete: evt.type === 'result' && !evt.is_error && evt.subtype === 'success' })) persistConversationRecord(record);
+          withLiveHistory(conversationId, jobId, (record, save) => {
+            if (applyProvenance(record, provenance, process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
+              { complete: evt.type === 'result' && !evt.is_error && evt.subtype === 'success' })) save();
+          });
         }
       }
       if (evt?.subtype === 'elicitation_complete') interactionBroker.completeElicitation(evt, { runId: jobId, conversationId, windowId: miniInteractionWindowId(jobId) });
@@ -2086,9 +2197,8 @@ function runClaudeJob({
     handle.kill = (...args) => { browserScope?.stop('run-stopped'); deliveryHooks?.dispose(); return kill(...args); };
   }
 
-  console.log('[claude] run jobId=%s cwd=%s model=%s sessionId=%s cronMcp=%s prompt=%s',
-    jobId, cwd, model || '(default)', safeSessionId || '(new)', !!attachCronMcp,
-    (prompt || '').slice(0, 120).replace(/\n/g, '↵'));
+  console.log('[claude] run jobId=%s cwd=%s model=%s sessionId=%s cronMcp=%s promptLen=%d',
+    jobId, cwd, model || '(default)', safeSessionId || '(new)', !!attachCronMcp, prompt?.length || 0);
   jobs.set(jobId, handle);
   conversationRuntimes.track(conversationId, handle);
   refreshTrayMenu();
@@ -2152,7 +2262,7 @@ function withLiveControlTimeout(promise, label, timeoutMs = LIVE_CONTROL_TIMEOUT
   return Promise.race([
     Promise.resolve(promise),
     new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label}超时`)), timeoutMs);
+      timer = setTimeout(() => reject(Object.assign(new Error(`${label}超时`), { code: 'LIVE_CONTROL_TIMEOUT' })), timeoutMs);
       if (timer.unref) timer.unref();
     }),
   ]).finally(() => clearTimeout(timer));
@@ -2176,14 +2286,18 @@ async function refreshLivePluginCatalog(sess) {
   await readSupportedModels(sess).catch(() => {});
   return { ok: !result.error_count, errorCount: result.error_count || 0 };
 }
+async function reloadSessionSkillCatalog(sess) {
+  await withLiveControlTimeout(sess.child.reloadSkills(), '刷新技能');
+  return refreshLivePluginCatalog(sess);
+}
+
 async function reloadSkillsInLiveSessions(reason) {
   const sessions = [...liveSessions.values()].filter(sess => sess && !sess.dead && sess.child);
-  const settled = await Promise.allSettled(sessions.map(async sess => {
-    await withLiveControlTimeout(sess.child.reloadSkills(), '刷新技能');
-    return refreshLivePluginCatalog(sess);
-  }));
+  const settled = await Promise.allSettled(sessions.map(sess =>
+    refreshAfterSkillPublication(sess, reason, reloadSessionSkillCatalog)));
   const failed = settled.filter(item => item.status === 'rejected' || item.value?.ok === false).length;
-  return { requested: sessions.length, applied: sessions.length - failed, failed };
+  const deferred = settled.filter(item => item.value?.deferred).length;
+  return { requested: sessions.length, applied: sessions.length - failed - deferred, failed, ...(deferred && { deferred }) };
 }
 
 
@@ -2296,12 +2410,13 @@ async function readLiveContextUsage(sess, { persist = true } = {}) {
 // 本轮 spawn 时定死、变了就必须重启进程的参数。模型档/工作目录/agent 都在此列。
 function sessionFingerprint({
   cwd, validWorkingDir, agentProjectRoot, model, effort, attachCronMcp,
-  providerRuntime = null, providerId = null, providerRevision = null, agentEnvironment = 'native', runtimeFingerprint = null,
+  providerRuntime = null, providerId = null, providerRevision = null, routeRevision = '', agentEnvironment = 'native', runtimeFingerprint = null,
 }) {
   return JSON.stringify([
     cwd || '', validWorkingDir || '', agentProjectRoot || '', model || '', effort || '', !!attachCronMcp,
     providerRuntime ? providerRuntime.id : (providerId || ''),
     providerRuntime ? providerRuntime.revision : (Number(providerRevision) || 0),
+    providerRuntime ? providerRuntime.routeRevision || '' : routeRevision,
     providerRuntime ? providerRuntime.agentEnvironment || 'native' : agentEnvironment, runtimeFingerprint || '',
   ]);
 }
@@ -2357,6 +2472,7 @@ function mcpTreeIntact(sess) {
 
 function killLiveSession(sess, why) {
   if (!sess) return Promise.resolve({ exitCode: null, error: null });
+  sess.recycleReason = why || '执行进程已关闭';
   sess.browserAutomation?.stop('session-closed');
   cancelPendingLiveInput(sess);
   sess.dead = true;
@@ -2376,7 +2492,10 @@ function killLiveSession(sess, why) {
   let closed = Promise.resolve({ exitCode: null, error: null, stopConfirmed: !sess.child });
   let stopConfirmed = !sess.child;
   try {
-    const pending = sess.child && sess.child.kill();
+    const pending = sess.child && sess.child.kill({
+      drainSessionWrites: !sess.busy && !!sess.writeLossOwners?.size
+        && !sess.backgroundTaskTracker?.size && !sess.asyncAgentTracker?.size,
+    });
     if (pending && typeof pending.then === 'function') { closed = pending; stopConfirmed = true; }
     else if (sess.child && typeof sess.child.whenClosed === 'function') {
       closed = sess.child.whenClosed();
@@ -2395,8 +2514,14 @@ function killLiveSession(sess, why) {
   if (sess.idleTimer) { clearTimeout(sess.idleTimer); sess.idleTimer = null; }
   if (liveSessions.get(sess.convId) === sess) liveSessions.delete(sess.convId);
   refreshTrayMenu();
-  return Promise.resolve(closed).then((result) => ({ ...(result || {}),
-    stopConfirmed: stopConfirmed && result?.stopConfirmed === true }));
+  return Promise.resolve(closed).then(result => {
+    const confirmed = stopConfirmed && result?.stopConfirmed === true;
+    if (confirmed) {
+      sess.monitorPresentation?.recycled(sess.recycleReason);
+      sess.monitorPresentation?.reset();
+    }
+    return { ...(result || {}), stopConfirmed: confirmed };
+  });
 }
 
 // 只回收闲置会话；降低上限后在跑的会话可以暂时超额，后续启动等待腾位。
@@ -2495,23 +2620,26 @@ function retryMissingOrchestrateAgents(sess, resultEvt) {
 // Supplemental input is authoritative in the main process. Always reload the
 // latest conversation so a delayed renderer snapshot cannot erase accepted input.
 function persistLiveSupplementRecord(conversationId, jobId, input) {
-  const conversation = loadConversation(conversationId);
-  const turn = conversation && Array.isArray(conversation.turns)
-    && conversation.turns.find(item => item && item.runId === jobId);
-  if (!turn) throw new Error('当前任务记录不可用，补充内容已保留');
-  const inputs = Array.isArray(turn.supplements) ? turn.supplements : [];
-  const index = inputs.findIndex(item => item && item.id === input.id);
-  const record = JSON.parse(JSON.stringify(input));
-  if (index < 0) {
-    inputs.push(record);
-    conversation.updatedAt = record.ts;
-  } else inputs[index] = record;
-  turn.supplements = inputs;
-  persistConversationRecord(conversation);
-  return record;
+  const saved = withLiveHistory(conversationId, jobId, (conversation, save) => {
+    const matches = conversation.turns.filter(item => item?.runId === jobId);
+    if (matches.length !== 1) return null;
+    const turn = matches[0], inputs = Array.isArray(turn.supplements) ? turn.supplements : [];
+    const index = inputs.findIndex(item => item && item.id === input.id);
+    const record = JSON.parse(JSON.stringify(input));
+    if (index < 0) {
+      inputs.push(record);
+      conversation.updatedAt = record.ts;
+    } else inputs[index] = record;
+    turn.supplements = inputs;
+    save();
+    return record;
+  });
+  if (!saved) throw new Error('当前任务记录不可用，补充内容已保留');
+  return saved;
 }
 
 function publishLiveSupplement(sess, input, jobId = sess.jobId, onEvent = sess.onEvent) {
+  if (input.status === 'applied' && jobId === sess.jobId && sess.referenceGrants) addReferences(sess.referenceGrants, input.conversationReferences);
   let persisted = true;
   try { persistLiveSupplementRecord(sess.convId, jobId, input); }
   catch (error) { persisted = false; console.warn('[live] 补充状态保存失败 jobId=%s: %s', jobId, error.message); }
@@ -2548,9 +2676,10 @@ function steerLiveTurn(request = {}) {
     const selectedFollowUp = request.followUpMode === undefined ? configuredFollowUp : request.followUpMode;
     const input = normalizeSupplement({ ...request, followUpMode: selectedFollowUp });
     if (request.reverseFollowUp) input.followUpMode = input.followUpMode === 'queue' ? 'steer' : 'queue';
-    const conversation = loadConversation(conversationId);
-    const turn = conversation && Array.isArray(conversation.turns)
-      && conversation.turns.find(item => item && item.runId === jobId);
+    const turn = withLiveHistory(conversationId, jobId, conversation => {
+      const matches = conversation.turns.filter(item => item?.runId === jobId);
+      return matches.length === 1 ? matches[0] : null;
+    });
     if (!turn) return { ok: false, code: 'HISTORY_MISSING', message: '当前任务记录不可用，补充内容已保留' };
     const existing = (Array.isArray(turn.supplements) ? turn.supplements : []).find(item => item && item.id === input.id);
     // Retries after a lost IPC response remain idempotent even after this run ended.
@@ -2593,6 +2722,7 @@ function spawnLiveSession({
   const nativeFork = pendingForkOptions(storedConversation, sessionId);
   const sess = {
     convId, child: null, observer, diagnostics,
+    monitorPresentation: new MonitorTurnPresentation({ update: patch => backgroundTurnHistory.update({ conversationId: convId, ...patch }) }),
     runtimeContract,
     prewarm: createPrewarmState(storedConversation, { resumed: !!sessionId, forked: !!nativeFork.forkSession, epoch: observer.epoch }),
     // Reserving a fresh Query does not mean its history-bearing input reached
@@ -2606,6 +2736,7 @@ function spawnLiveSession({
       runtimeFingerprintVersion: runtimeContract.fingerprintVersion,
       projectId: runtimeContract.projectId || null,
       providerId: runtime.id, providerRevision: runtime.revision, agentEnvironment: runtime.agentEnvironment || 'native',
+      routeRevision: runtime.routeRevision, modelRoutingRevision: runtime.modelRoutingRevision,
     },
     sessionId: sessionId || null,   // claude 的 session_id,首轮从 init 事件学到
     permissionMode: permissions.executionMode.kind === 'plan' ? 'plan' : permissions.permissionMode,
@@ -2625,6 +2756,7 @@ function spawnLiveSession({
     asyncAgentTracker: new LiveAsyncAgentTracker(),
     backgroundTaskTracker: new LiveBackgroundTaskTracker(),
     turnRouter: new LiveTurnRouter(),
+    writeLossOwners: new Map(),
     orchRepairAttempts: 0,
     checkpointRunIds: new Set(),
     supplementInputs: new Map(),
@@ -2633,6 +2765,12 @@ function spawnLiveSession({
   // SDK 会话级状态先对账，再将本轮事件交给 Relay 的归并/持久化管线。
   const onMessage = (evt) => {
     evt = TaskClock.normalizeEvent(evt);
+    if (evt?.type === 'system' && evt.subtype === 'session_writes_lost') {
+      if (TaskClock.isRootEvent(evt) && evt.session_id && evt.session_id === sess.sessionId) {
+        backgroundTurnHistory.recordSessionWritesLost(convId, evt, sess.writeLossOwners);
+      }
+      return;
+    }
     if (sess.dead || (liveSessions.has(convId) && liveSessions.get(convId) !== sess)) return;
     if (TaskClock.isRootEvent(evt) && evt.type === 'result' && evt.relay_error_category === 'resume_guard_rejected') {
       const saved = loadConversation(convId);
@@ -2659,6 +2797,7 @@ function spawnLiveSession({
         && evt.context_epoch !== observer.epoch) return;
     if (!observed && (evt.type === 'conversation_reset' || evt.type === 'system' && ['init', 'status', 'session_state_changed'].includes(evt.subtype))) return;
     if (evt.type === 'conversation_reset' && observed) {
+      sess.monitorPresentation?.reset();
       sess.sessionId = evt.new_conversation_id;
       sess.nativeContextReady = true;
       sess.contextUsage = null; sess.contextUsageKey = null;
@@ -2694,21 +2833,33 @@ function spawnLiveSession({
     // Otherwise recycling it would later resume an empty transcript as current.
     if (evt.type === 'conversation_reset' || evt.type === 'system' && evt.subtype === 'init') {
       if (evt.type === 'conversation_reset') observeProvenance(sess, evt);
-      const record = loadConversation(convId);
-      if (applyProvenance(record, sess, process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'))) persistConversationRecord(record);
+      withLiveHistory(convId, sess.jobId, (record, save) => {
+        if (applyProvenance(record, sess, process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'))) save();
+      });
     }
     // 恢复 session 会先送出旧后台命令的内部通知/零轮 result；它们没有回答
     // 本轮用户发送。先按发送 UUID 和已归属的 Agent 分流，再挂当前 jobId。
+    // Idle and old-turn frames may already be in the transcript. Read only
+    // for display; leave SDK admission, tool handling and event routing intact.
+    if (!childEvent && (evt.type === 'assistant' || evt.type === 'result' || evt.type === 'user'
+        || evt.type === 'system' && evt.subtype === 'task_notification')) sess.monitorPresentation?.refresh();
+    if (!childEvent) sess.monitorPresentation?.observeFinishedTask(evt);
     evt = sess.turnRouter.accept(evt);
     if (!evt) return;
+    // Native stop controls can emit results before all owned tasks have
+    // acknowledged cancellation. Only confirmed Query closure ends this run.
+    if (sess.jobId && sess.stoppingCommandTurn === sess.jobId) return;
+    if (sess.busy && !childEvent) sess.monitorPresentation?.observe(sess.jobId, evt);
     if (!sessionEvent) observer.observe(evt);
     if (evt.type === 'result') evt = withSessionDiagnostics(evt, observer.snapshot());
-    const contextBecameReady = sess.nativeContextReady === false && TaskClock.isRootEvent(evt)
-      && (evt.type === 'command_lifecycle' && evt.state === 'started' && evt.command_uuid === sess.jobId
-        || evt.type === 'assistant' && !evt.error
-        || evt.type === 'stream_event' && evt.event?.type === 'message_start'
-        || evt.type === 'result' && evt.subtype === 'success' && !evt.is_error && Number(evt.num_turns) > 0);
+    const observedInput = !childEvent && (evt.type === 'command_lifecycle' && evt.state === 'started' && evt.command_uuid === sess.jobId
+      || evt.type === 'assistant' && !evt.error
+      || evt.type === 'stream_event' && evt.event?.type === 'message_start'
+      || evt.type === 'result' && evt.subtype === 'success' && !evt.is_error && Number(evt.num_turns) > 0);
+    const contextBecameReady = sess.nativeContextReady === false && observedInput;
     if (contextBecameReady) sess.nativeContextReady = true;
+    if (sess.busy && sess.jobId && evt.session_id && evt.session_id === sess.sessionId
+        && (observedInput || !childEvent && evt.type === 'result')) sess.writeLossOwners?.set(evt.session_id, sess.jobId);
     observeProvenance(sess, evt);
     if (sess.busy && !sess.firstResponseLogged && TaskClock.isRootEvent(evt) &&
       (evt.type === 'stream_event' && evt.event?.type === 'message_start' || evt.type === 'assistant' && !evt.error)) {
@@ -2721,12 +2872,11 @@ function spawnLiveSession({
       wslDistribution: sess.launchSpec.wslDistribution });
     if (resources.length) sess.taskResources = mergeResources(sess.taskResources, resources);
     const persistProvenance = contextBecameReady || evt.type === 'result'
-      || evt.type === 'system' && ['init', 'task_notification'].includes(evt.subtype);
+      || evt.type === 'system' && evt.subtype === 'task_notification';
     if (persistProvenance || resources.length) {
       // One synchronous read/patch/write against the latest history preserves
       // turn ownership while coalescing metadata from the same native event.
-      const saved = loadConversation(convId);
-      if (saved) {
+      withLiveHistory(convId, persistProvenance ? sess.jobId : null, (saved, save) => {
         let changed = persistProvenance && applyProvenance(saved, sess, process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
         if (resources.length) {
           const merged = mergeResources(saved.sdkTaskResources, resources);
@@ -2734,8 +2884,8 @@ function spawnLiveSession({
             saved.sdkTaskResources = merged; changed = true;
           }
         }
-        if (changed) persistConversationRecord(saved);
-      }
+        if (changed) save();
+      });
     }
     observeSupplement(sess, evt, input => publishLiveSupplement(sess, input));
     sess.backgroundTaskTracker.ingest(evt);
@@ -2756,32 +2906,51 @@ function spawnLiveSession({
         }
       }
     }
+    // Manual requests can overlap native tasks. A finished Agent may also
+    // still have a notification for the parent after it leaves the task list.
+    const pendingBackgroundTasks = !childEvent && evt.type === 'result'
+      ? Math.max(pendingManualTasks, sess.turnRouter.ownedCommands.size,
+        sess.keepAliveForAsyncAgents && sess.turnRouter.hasPendingAgentResult() ? 1 : 0) : 0;
     let resultDisposition = TaskClock.isRootEvent(evt) ? liveResultDisposition(evt, sess.asyncAgentTracker) : null;
     const pendingInputs = sess.turnRouter.resultPendingSupplementCount(evt);
     const failedResult = evt.type === 'result' && (evt.is_error === true || evt.subtype !== 'success'
       || /^aborted_/.test(String(evt.terminal_reason || '')) || sess.turnRouter.interruptRequested);
     // A result can precede the CLI consuming newly pushed input. Only evaluate
     // a new result here; a later started/echo must never reuse that old result.
-    if (resultDisposition === 'finish' && (pendingInputs > 0 || pendingManualTasks > 0) && !failedResult) resultDisposition = 'wait';
+    if (resultDisposition === 'finish' && (pendingInputs > 0 || pendingBackgroundTasks > 0) && !failedResult) {
+      // A host stop can leave the CLI idle after this real result. Save it
+      // only when local commands are the sole reason the normal path waits.
+      if (!pendingInputs && !sess.orchestrateMode && sess.executionMode?.kind !== 'goal'
+          && !sess.turnRouter.hasUnconsumedAgentNotification()) {
+        sess.turnRouter.ownedCommands.holdResultForCommands(evt);
+      }
+      resultDisposition = 'wait';
+    }
     if (evt.type === 'result' && pendingInputs > 0) evt = { ...evt, relay_pending_inputs: pendingInputs };
-    if (evt.type === 'result' && pendingManualTasks > 0) evt = { ...evt, relay_pending_background_tasks: pendingManualTasks };
-    if (resultDisposition) sess.turnRouter.noteResult(resultDisposition, sess.asyncAgentTracker.size + pendingManualTasks);
+    if (!childEvent && evt.type === 'result' && pendingBackgroundTasks > 0) evt = { ...evt, relay_pending_background_tasks: pendingBackgroundTasks };
+    if (resultDisposition) sess.turnRouter.noteResult(resultDisposition, sess.asyncAgentTracker.size + pendingBackgroundTasks);
     if (sess.onEvent) {
       try { sess.onEvent({ jobId: sess.jobId, ...evt }); }
       catch (e) { console.error('[live] emit 失败: %s type=%s', e.message, evt && evt.type); }
+    }
+    if (!childEvent && evt.type === 'system' && evt.subtype === 'task_notification' && evt.status === 'stopped') {
+      finishAfterHostCommandStop(sess);
+    }
+    if (!childEvent && sess.turnRouter.ownedCommands.heldResult && (evt.type === 'result'
+        || evt.type === 'system' && ['task_updated', 'task_notification', 'background_tasks_changed'].includes(evt.subtype))) {
+      scheduleStoppedShellCompletion(sess);
     }
     // 关键:前端只认 job-done 收尾(result 只记状态,见 renderer/app.js 的事件分发)。
     //   一次性 job 的 job-done 是进程结束时发的 —— 但常驻进程【永远不结束】,
     //   不在这里补发就是每轮永远转圈。
     // result.origin 不能用于区分中间态/最终态：2.1.220 在消费完成通知后，
     // PM 整轮输出的 result 仍带 origin.kind=task-notification。
-    // 唯一可靠的收尾依据是实际 Agent 调用 Set：仍有后台 Agent 就继续等；归零后，
-    // 若 PM 虚假声称还在等待则内部纠偏，否则本轮正常结束。
+    // 后台命令及 Monitor 的阶段性回复、进度通知和最终回执也归到发起任务的这一轮。
     if (resultDisposition) {
       if (resultDisposition === 'wait') {
         console.log('[live] 阶段性 result，继续等待本轮任务或补充输入 convId=%s mode=%s pending=%d',
           convId, sess.orchestrateMode ? 'orchestrate' : 'interactive',
-          sess.asyncAgentTracker.size + pendingManualTasks);
+          sess.asyncAgentTracker.size + pendingBackgroundTasks);
       } else if (!retryMissingOrchestrateAgents(sess, evt)) {
         finishTurn(sess, evt);
         if (sess.resumeGuardRejected) { killLiveSession(sess, 'SDK 重做边界校验未通过'); liveTombstones.delete(convId); }
@@ -2791,6 +2960,14 @@ function spawnLiveSession({
 
   const onExit = (code, err) => {
     sess.browserAutomation?.stop('session-closed');
+    if (sess.monitorPresentation) {
+      const presentation = sess.monitorPresentation;
+      void Promise.resolve(sess.child?.whenClosed?.()).then(receipt => {
+        if (receipt?.stopConfirmed) presentation.recycled(sess.recycleReason || '执行进程已关闭');
+        if (receipt?.stopConfirmed) presentation.reset();
+        else presentation.stopReading();
+      }).catch(() => presentation.stopReading());
+    }
     const wasBusy = sess.busy;
     const exitingJobId = sess.jobId;
     const unappliedInputs = wasBusy ? settleLiveSupplements(sess, sess.turnRouter.interruptRequested ? 'canceled' : 'rejected') : [];
@@ -2812,11 +2989,12 @@ function spawnLiveSession({
     if (wasBusy && sess.onEvent) {
       // 正常收尾已由 finishTurn 清掉 busy。走到这里就没有本轮权威结果，
       // 即使进程自身以 0 退出也只能记未完成，不能制造成功但正文为空的任务。
-      const unfinishedError = err || 'Claude 会话在返回本轮最终结果前结束';
+      const aborted = sess.turnRouter.interruptRequested;
+      const unfinishedError = aborted ? '已停止' : err || 'Claude 会话在返回本轮最终结果前结束';
       try {
         sess.onEvent({
           jobId: sess.jobId, type: 'job-done',
-          exitCode: code == null || code === 0 ? -1 : code, error: unfinishedError,
+          exitCode: code == null || code === 0 ? -1 : code, error: unfinishedError, ...(aborted ? { aborted: true } : {}),
           ...(unappliedInputs.length ? { relay_unapplied_inputs: unappliedInputs } : {}),
         });
       } catch (_) {}
@@ -2849,6 +3027,8 @@ function spawnLiveSession({
     sess.deliveryHooks.observe(input, toolUseId, { runId: sess.jobId, conversationId: convId });
     observer.native.hook(input);
     const childHook = !!input.agent_id;
+    if (!childHook && input.transcript_path) sess.monitorPresentation?.setTranscript(input, sess.launchSpec,
+      process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
     const reportedCwd = nativeWorkingDirectory(input);
     if (reportedCwd) {
       // This is the live executor's cwd, never a new project binding.
@@ -2867,20 +3047,27 @@ function spawnLiveSession({
       }
       if (input.tool_name === 'ReportFindings') {
         const findings = safeFindings(input.tool_response?.findings ? input.tool_response : input.tool_input);
-        const saved = loadConversation(convId);
-        if (saved) { saved.sdkReviewFindings = { runId: sess.jobId, findings, cwd: sess.launchSpec.runtimeCwd || cwd, at: new Date().toISOString() }; persistConversationRecord(saved); }
+        withLiveHistory(convId, null, (saved, save) => {
+          saved.sdkReviewFindings = { runId: sess.jobId, findings, cwd: sess.launchSpec.runtimeCwd || cwd, at: new Date().toISOString() };
+          save();
+        });
       }
-      if (input.tool_name === 'ProposeSkills') {
+      if (input.tool_name === 'ProposeSkills' && sess.busy && sess.jobId && !memoryRequestContexts.get(sess.jobId)?.instructionOwner) {
         try {
           const drafts = await skillDraftService.stageProposals(input.tool_input, {
             sourceRef: { type: 'sdk-proposal', conversationId: convId, runId: sess.jobId, toolUseId: input.tool_use_id },
           });
-          for (const draft of drafts) broadcastSkillDraftEvent(draft.deduplicated ? 'skillDraft.updated' : 'skillDraft.created', { draft });
+          reportGeneratedDrafts(drafts, broadcastSkillDraftEvent);
+          const invalid = drafts.filter(draft => !draft.ignored && draft.validation?.ok === false);
+          if (invalid.length) return { skillValidation: invalid.map(draft => ({
+            skillName: draft.skillName, issues: draft.validation.errors.slice(0, 3).map(issue => String(issue.message).slice(0, 180)),
+          })) };
         } catch (error) {
-          for (const draft of error.drafts || []) broadcastSkillDraftEvent(draft.deduplicated ? 'skillDraft.updated' : 'skillDraft.created', { draft });
-          observer.native.put('skill-proposal-failure', { kind: 'skill_proposal', status: 'error', reason: '技能建议未能保存，请检查技能格式及原技能是否仍存在。' });
+          reportGeneratedDrafts(error.drafts || [], broadcastSkillDraftEvent);
+          const reason = ['SKILL_EDIT_CONFLICT', 'BASE_CONFLICT'].includes(error.code) ? error.message : '请检查技能格式及原技能是否仍存在。';
+          observer.native.put('skill-proposal-failure', { kind: 'skill_proposal', status: 'error', reason });
           sess.onEvent?.({ jobId: sess.jobId, type: 'system', subtype: 'notification', level: 'warning',
-            title: '技能建议未能保存', message: '请检查技能格式及原技能是否仍存在；已有技能未被覆盖。' });
+            title: '技能建议未能保存', message: reason });
         }
       }
     }
@@ -2895,15 +3082,19 @@ function spawnLiveSession({
   };
   sess.child = claudeSdk.createLiveSession({
     cwd,
+    selectableModelIds: runtime.selectableModelIds,
+    auxiliaryFollowsPrimary: runtime.auxiliaryFollowsPrimary,
     onUsage: record => recordRelayUsage(record, 'conversation', convId),
     ...buildSdkParams({
       cwd, validWorkingDir, agentProjectRoot, conversationId: convId, model: runtimeModel, effort, sessionId, attachCronMcp,
       canUseTool, permissionMode: permissions.executionMode.kind === 'plan' ? 'plan' : permissions.permissionMode,
       enableFileCheckpointing: true, providerRuntime: runtime, runtimeContract,
-      memoryContext: () => ({ ...memoryRequestContexts.get(sess.jobId), projectId: sess.runtimeContract?.projectId || runtimeContract?.projectId || null,
+      memoryContext: () => ({ projectId: sess.runtimeContract?.projectId || runtimeContract?.projectId || null, ...memoryRequestContexts.get(sess.jobId),
         sourceRef: 'conversation:' + convId + '/run:' + (sess.jobId || 'idle'),
         mode: sess.dead || !sess.busy || !sess.jobId ? 'off' : 'full', plan: sess.executionMode?.kind === 'plan' }),
       browserContext: () => liveBrowserContext(sess),
+      referenceContext: () => !sess.dead && sess.busy && !sess.pendingInput && !sess.turnRouter.interruptRequested
+        && liveSessions.get(convId) === sess && !liveTurnControls.isStopping(convId) ? sess.referenceGrants : null,
       stderr: chunk => observer.stderr(chunk), onInstructionsLoaded: input => diagnostics.recordInstructions(input),
       onNativeHook,
       supportedDialogKinds: SUPPORTED_DIALOG_KINDS,
@@ -2930,6 +3121,7 @@ function spawnLiveSession({
       sess.launchSpec.wslDistribution = context.wslDistribution || null;
     },
     onInitialized: result => observer.initialized(result),
+    onPromptSubmit: input => sess.turnRouter.ownedCommands.observeSubmittedPrompt(input),
     executionMode: permissions.executionMode,
     onMessage,
     onExit,
@@ -2960,6 +3152,7 @@ function finishTurn(sess, resultEvt) {
   sess.browserAutomation?.stop('run-finished');
   const onEvent = sess.onEvent;
   const jobId = sess.jobId;
+  const backgroundActivity = sess.monitorPresentation?.finish(jobId, sess.sdkProvenance?.lastMessageUuid);
   routeTimingHistory.add(sess.launchSpec || {}, sess.observer?.snapshot().timing);
   const pendingInputs = sess.turnRouter.pendingSupplementCount;
   const paused = sess.turnRouter.interruptRequested || /^aborted_/.test(String(resultEvt && resultEvt.terminal_reason || ''));
@@ -2981,8 +3174,9 @@ function finishTurn(sess, resultEvt) {
   );
   if (!failed && resultEvt?.subtype === 'success') {
     try {
-      const record = loadConversation(sess.convId);
-      if (applyProvenance(record, sess, process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), { complete: true })) persistConversationRecord(record);
+      withLiveHistory(sess.convId, jobId, (record, save) => {
+        if (applyProvenance(record, sess, process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), { complete: true })) save();
+      });
     } catch (error) { console.warn('[live] 完成轮次来源保存失败: %s', error.message); }
   }
   sess.busy = false;
@@ -3030,7 +3224,8 @@ function finishTurn(sess, resultEvt) {
     } catch (_) {}
   }
   if (onEvent) {
-    try { onEvent({ jobId, type: 'job-done', exitCode: 0, finalResult: resultEvt, ...(unappliedInputs.length ? { relay_unapplied_inputs: unappliedInputs } : {}) }); }
+    try { onEvent({ jobId, type: 'job-done', exitCode: 0, finalResult: resultEvt,
+      ...(backgroundActivity ? { backgroundActivity } : {}), ...(unappliedInputs.length ? { relay_unapplied_inputs: unappliedInputs } : {}) }); }
     catch (e) { console.error('[live] job-done 发送失败: %s', e.message); }
   }
   // Query 仍存活时立刻做 dry-run，并记录完成时文件哈希。用户之后点击回退时会再次
@@ -3050,14 +3245,14 @@ function finishTurn(sess, resultEvt) {
   } else if (releaseCheckpointScope) {
     releaseCheckpointScope();
   }
-  // 最终回复已经交付时，后台 Bash 不再阻塞 UI；但也不能继续挂在可复用 query 上。
-  // 回收进程会终止残留命令，并把 session_id 留进墓碑，下一轮用 --resume 无缝接回。
+  // 已归属本轮的命令及其续做在进入 finishTurn 前完成。错误、停止或未归属任务
+  // 仍可能留下活动进程，不能把这样的 Query 交给下一轮复用。
   if (recycleQueuedInputs) {
     killLiveSession(sess, '任务结束后仍有未消费的补充输入');
     return true;
   }
   if (residualBackgroundTasks > 0) {
-    killLiveSession(sess, `最终 result 后仍有 ${residualBackgroundTasks} 个后台任务`);
+    killLiveSession(sess, `本轮回复结束时仍有 ${residualBackgroundTasks} 个后台任务`);
     return true;
   }
   sess.backgroundTaskTracker.reset();
@@ -3069,10 +3264,51 @@ function finishTurn(sess, resultEvt) {
   return true;
 }
 
+function finishAfterHostCommandStop(sess) {
+  if (!sess.busy || sess.dead || sess.turnRouter.interruptRequested || sess.turnRouter.resultPendingSupplementCount()
+      || sess.asyncAgentTracker.size || sess.turnRouter.hasUnconsumedAgentNotification() || observeOwnedBackgroundTasks(sess, null)) return;
+  const result = sess.turnRouter.ownedCommands.takeHostStoppedResult();
+  if (result) finishTurn(sess, result);
+  else if (sess.turnRouter.ownedCommands.heldResult) scheduleStoppedShellCompletion(sess);
+}
+
+function stoppedShellResultForTurn(sess) {
+  if (!sess.busy || sess.dead || sess.stoppingCommandTurn === sess.jobId || sess.turnRouter.interruptRequested
+      || sess.orchestrateMode || sess.executionMode?.kind === 'goal' || sess.backgroundTaskTracker.size
+      || sess.asyncAgentTracker.size || sess.turnRouter.resultPendingSupplementCount()
+      || sess.turnRouter.hasUnconsumedAgentNotification() || observeOwnedBackgroundTasks(sess, null)) return null;
+  const result = sess.turnRouter.ownedCommands.stoppedShellResult();
+  if (!result) return null;
+  return sess.turnRouter.sentIds.has(result.user_message_uuid)
+    || result.user_message_uuids?.some(id => sess.turnRouter.sentIds.has(id)) ? result : null;
+}
+
+function scheduleStoppedShellCompletion(sess) {
+  const result = stoppedShellResultForTurn(sess);
+  if (!result || sess.stoppedShellCandidate === result) return;
+  if (sess.stoppedShellTimer) clearTimeout(sess.stoppedShellTimer);
+  const jobId = sess.jobId;
+  sess.stoppedShellCandidate = result;
+  // Let an already-dispatched notification start its own model turn before
+  // releasing the original result. A quiet interval alone is never sufficient.
+  sess.stoppedShellTimer = setTimeout(() => {
+    sess.stoppedShellTimer = null;
+    sess.stoppedShellCandidate = null;
+    if (sess.jobId !== jobId || stoppedShellResultForTurn(sess) !== result) return;
+    if (finishTurn(sess, result) && !sess.busy && !sess.dead) {
+      // The stopped command's undelivered notification belongs to this Query.
+      // Resume from the saved session for the next user input.
+      killLiveSession(sess, '后台命令已终止，释放等待通知的执行会话');
+    }
+  }, 1500);
+  sess.stoppedShellTimer.unref?.();
+}
+
 // 预启动:对话打开/切换时调用。此刻起进程 → MCP 在用户打字的几秒里连好 → 首轮 init 也是零延迟。
 //   这才是原 warmUpFeishuMcp 想做却做不到的事:焐的是真正会服务这一轮的那个进程。
 function prespawnSession(opts) {
   if (!opts || !opts.convId) return null;
+  if (runtimeMetadataWriter.pending(opts.convId) || liveTombstones.get(opts.convId)?.pendingModelClose) return null;
   assertConversationAvailable(opts.convId);
   const routeTier = relayModelTier(opts.routeTier || opts.model);
   const providerRuntime = activeRelayProviderRuntime({ tier: routeTier });
@@ -3084,11 +3320,12 @@ function prespawnSession(opts) {
   const exist = liveSessions.get(opts.convId);
   if (exist && !exist.dead) {
     if (exist.launchSpec.runtimeFingerprint === runtimeContract.fingerprint && sessionRouteMatchesProvider(exist.launchSpec, targetRoute)
+        && exist.launchSpec.modelRoutingRevision === providerRuntime.modelRoutingRevision
         && workspaceKey(exist.launchSpec.cwd) === workspaceKey(opts.cwd)
         && workspaceKey(exist.launchSpec.agentProjectRoot) === workspaceKey(opts.agentProjectRoot)
         && getConversationWorkspaces().acceptsSession(opts.convId, exist.sessionId)) return exist;
     // 正在执行的旧路由不能由预启动打断；真正发送时会按 busy 规则安全处理。
-    if (exist.busy) return exist;
+    if (exist.busy || exist.changingModel) return exist;
     killLiveSession(exist, '预启动时模型路由已切换');
     // kill 会写入旧路由墓碑；必须立即移除，禁止新服务商恢复旧 session_id。
     liveTombstones.delete(opts.convId);
@@ -3119,10 +3356,12 @@ function prespawnSession(opts) {
 // 跑一轮。能复用常驻进程就复用(仅写 stdin);否则(不存在/已死/参数变了/MCP 树塌了)重启一个,
 //   并用已知 session_id --resume 接回上下文。返回 jobId + 运行时已学到的 sessionId;
 //   拿不到常驻位则返回 null 让调用方回退。
-function runLiveTurn({ convId, prompt, files, executionRequest, cwd, validWorkingDir, agentProjectRoot, model, effort, sessionId, sessionRoute, attachCronMcp, forceFreshSession, keepAliveForAsyncAgents, orchestrateMode, onEvent, runId, runtimeContract, mode, agentName, taskStartedAt, taskRun }) {
+function runLiveTurn({ convId, prompt, files, executionRequest, referenceGrants, manifest, cwd, validWorkingDir, agentProjectRoot, model, effort, sessionId, sessionRoute, attachCronMcp, forceFreshSession, keepAliveForAsyncAgents, orchestrateMode, onEvent, runId, runtimeContract, mode, agentName, taskStartedAt, taskRun }) {
   try { assertConversationAvailable(convId); } catch (error) { return { error: error.message, code: error.code }; }
+  if (runtimeMetadataWriter.pending(convId)) return { error: '当前对话正在切换模型，请稍后发送', code: 'MODEL_CHANGE_IN_PROGRESS' };
+  if (liveTombstones.get(convId)?.pendingModelClose) return { error: '原模型进程尚未确认退出，请重试切换模型', code: 'MODEL_CLOSE_UNCONFIRMED' };
   const taskClock = new TaskClock({ startedAt: taskStartedAt, taskRun });
-  const storedFork = loadConversation(convId);
+  const storedFork = loadConversation(convId, { metadataOnly: true });
   if (!forceFreshSession && storedFork?.forkedFrom) sessionId = storedFork.sessionId || null;
   const routeTier = relayModelTier(model);
   const providerRuntime = activeRelayProviderRuntime({ tier: routeTier });
@@ -3133,13 +3372,14 @@ function runLiveTurn({ convId, prompt, files, executionRequest, cwd, validWorkin
   const incomingRouteKnown = !!(sessionRoute && sessionRoute.providerId);
   const incomingRouteMatches = !incomingRouteKnown || routeMatches(sessionRoute);
   const currentSession = liveSessions.get(convId);
+  if (currentSession?.changingModel) return { error: '当前对话正在切换模型，请稍后发送', code: 'MODEL_CHANGE_IN_PROGRESS' };
   const workspaceMismatch = currentSession && workspaceKey(currentSession.launchSpec && currentSession.launchSpec.cwd) !== workspaceKey(cwd);
   const freshRequested = !!forceFreshSession || !incomingRouteMatches || !!workspaceMismatch
     || !!currentSession && currentSession.launchSpec?.runtimeFingerprint !== runtimeContract.fingerprint
     || !getConversationWorkspaces().acceptsSession(convId, sessionId);
   const fp = sessionFingerprint({ cwd, validWorkingDir, agentProjectRoot, model: runtimeModel, effort, attachCronMcp, providerRuntime, runtimeFingerprint: runtimeContract.fingerprint });
-  const reuseFreshPrewarm = freshRequested && canReuseFreshPrewarm(currentSession, {
-    conversationId: convId, fingerprint: fp, record: storedFork,
+  const reuseFreshPrewarm = freshRequested && !!currentSession?.prewarm && canReuseFreshPrewarm(currentSession, {
+    conversationId: convId, fingerprint: fp, record: loadConversation(convId),
     routeMatches: routeMatches(currentSession?.launchSpec),
     workspaceAccepts: getConversationWorkspaces().acceptsSession(convId, currentSession?.sessionId),
   });
@@ -3215,6 +3455,7 @@ function runLiveTurn({ convId, prompt, files, executionRequest, cwd, validWorkin
   sess.busy = true;
   sess.turnRouter.begin(jobId);
   sess.supplementInputs = new Map();
+  sess.referenceGrants = referenceGrants;
   sess.backgroundRequests = new Map();
   sess.keepAliveForAsyncAgents = !!keepAliveForAsyncAgents;
   sess.orchestrateMode = !!orchestrateMode;
@@ -3241,16 +3482,25 @@ function runLiveTurn({ convId, prompt, files, executionRequest, cwd, validWorkin
         sess.checkpointRunIds.add(jobId);
       } catch (e) { console.warn('[checkpoint] 开始跟踪失败 runId=%s: %s', jobId, e.message); }
     }
+    const reloadSkillCatalog = sess.reloadSkillCatalogOnNextTurn;
+    if (reloadSkillCatalog) sess.reloadSkillCatalogOnNextTurn = false;
     dispatchLiveInput({
-      session: sess, jobId, prompt, files: executionRequest && executionRequest.executionMode.kind === 'goal' ? undefined : files,
+      session: sess, jobId, prompt, referenceManifest: manifest, files: executionRequest && executionRequest.executionMode.kind === 'goal' ? undefined : files,
       prepareInput: async signal => {
+        if (reloadSkillCatalog) {
+          try { await reloadSessionSkillCatalog(sess); }
+          catch (error) {
+            sess.reloadSkillCatalogOnNextTurn = true;
+            console.warn('[skill] 下轮重试刷新技能：%s', error.message);
+          }
+        }
         if (Object.keys(readAppSettings().mcpPermissionOverrides || {}).length) await reconcileMcpPermissions();
         if (!executionRequest && typeof sess.child.prepareExecutionMode !== 'function') return;
         const request = executionRequest || { executionMode: { kind: 'default' } };
         return getConversationPermissions().withSnapshot(convId, async permissions => {
           const executionMode = permissions.executionMode;
           const ready = await sess.child.prepareExecutionMode(executionMode, {
-            permissionMode: permissions.permissionMode, contextPrompt: request.contextPrompt, contextFiles: files,
+            permissionMode: permissions.permissionMode, contextPrompt: request.contextPrompt, contextFiles: files, referenceManifest: manifest,
             goalCondition: request.goalCondition, goalExplicit: request.goalExplicit,
             previousGoal: executionMode.kind === 'goal' ? previousConversationGoal(loadConversation(convId), jobId) : null, signal,
           });
@@ -3352,12 +3602,15 @@ function projectConversation(conversation) {
 function updateConversationProject(id, projectId) {
   const conversation = loadConversation(id); if (!conversation) throw Error('对话不存在');
   const store = getProjectStore(); store.adopt(conversation);
-  if (store.binding(id) === (projectId || null) && !conversation.sdkForkWorkspace) return store.decorate(conversation);
+  const changed = store.binding(id) !== (projectId || null);
+  if (!changed && !conversation.sdkForkWorkspace) return store.decorate(conversation);
   store.bind(id, projectId || null, { rebind: !!conversation.sdkForkWorkspace,
     beforeCommit: () => getConversationWorkspaces().invalidateConversationSession(id, conversation.sessionId) });
   delete conversation.sdkForkWorkspace;
   delete conversation.pendingSdkFork;
   const updated = { ...store.decorate(conversation), sessionId: null, carryContextOnNextTurn: 'workspace' };
+  if (changed) updated.memoryLearningBoundary = { projectId: projectId || null, turnCount: conversation.turns?.length || 0,
+    afterRunId: conversation.turns?.at(-1)?.runId || null };
   persistConversationRecord(updated);
   const sess = liveSessions.get(id); if (sess) killLiveSession(sess, '对话项目已切换');
   liveTombstones.delete(id);
@@ -3383,7 +3636,8 @@ ipcMain.handle('projects:remove', (_event, id) => projectAction(() => {
   for (const conversationId of affected) {
     const conversation = loadConversation(conversationId);
     if (!conversation) continue;
-    persistConversationRecord({ ...getProjectStore().decorate(conversation), sessionId: null, carryContextOnNextTurn: 'workspace' });
+    persistConversationRecord({ ...getProjectStore().decorate(conversation), sessionId: null, carryContextOnNextTurn: 'workspace',
+      memoryLearningBoundary: { projectId: null, turnCount: conversation.turns?.length || 0, afterRunId: conversation.turns?.at(-1)?.runId || null } });
     const sess = liveSessions.get(conversationId); if (sess) killLiveSession(sess, '项目已移除');
     liveTombstones.delete(conversationId);
   }
@@ -3399,7 +3653,6 @@ ipcMain.handle('projects:open', async (_event, id) => {
 let conversationWorkspaceService = null;
 const agentEnvironmentService = createAgentEnvironment({
   getEnvironment: () => normalizePreferences(readAppSettings()).agentEnvironment,
-  getMcpServers: () => readClaudeMcpRegistry().enabled || {},
 });
 const generalPreferences = createGeneralPreferences({
   userDataDir: app.getPath('userData'),
@@ -3457,7 +3710,7 @@ function resolveExecutionWorkspace({ conversationId, workingDir, projectId, useA
   assertConversationAvailable(conversationId);
   if (ignoreProjects) return getConversationWorkspaces().resolveWorkspace({ conversationId, workingDir, agentName, mode: mode || (useAgent ? 'agent' : 'plain') });
   const store = getProjectStore();
-  const saved = fs.existsSync(convFilePath(conversationId)) ? loadConversation(conversationId) : null;
+  const saved = fs.existsSync(convFilePath(conversationId)) ? loadConversation(conversationId, { metadataOnly: true }) : null;
   if (saved) store.adopt(saved);
   const project = store.resolve(conversationId, projectId);
   const bound = store.binding(conversationId) !== undefined;
@@ -3634,13 +3887,14 @@ async function runClaudeRequest(event, { prompt, sessionId, sessionRoute, mode, 
   let { cwd, validWorkingDir, agentProjectRoot } = resolvedWorkspace;
   let runtimeContract;
   try {
+    const providerRuntime = activeRelayProviderRuntime({ tier: model });
     runtimeContract = conversationRuntimeContract({ convId: taskConversationId, cwd, mode, agentName,
-      model: activeRelayProviderRuntime({ tier: model }).modelId, effort, agentProjectRoot, providerRuntime: activeRelayProviderRuntime({ tier: model }) });
-    const saved = loadConversation(taskConversationId);
+      model: providerRuntime.modelId, effort, agentProjectRoot, providerRuntime });
+    const saved = loadConversation(taskConversationId, { metadataOnly: true });
     if (requiresFreshContract(saved, runtimeContract.fingerprint)) {
       sessionId = null; forceFreshSession = true;
       if (!String(prompt || '').includes('以下是我们之前的对话记录，供你参考延续：')) {
-        const context = conversationContext(saved, { turnIndex }); if (context) prompt = `${context}\n\n${prompt || ''}`;
+        const context = conversationContext(loadConversation(taskConversationId), { turnIndex }); if (context) prompt = `${context}\n\n${prompt || ''}`;
       }
     }
   } catch (error) { return { ...taskClock.finish(), error: error.message, code: error.code || 'RUNTIME_POLICY_INVALID' }; }
@@ -3655,22 +3909,47 @@ async function runClaudeRequest(event, { prompt, sessionId, sessionRoute, mode, 
   if (!await waitForCheckpointUnlock(cwd, taskConversationId)) {
     return { ...taskClock.finish(), error: '正在核验或回退这个工作区的文件检查点，请稍后再启动新任务。' };
   }
-  try { assertConversationAvailable(taskConversationId); }
-  catch (error) { return { ...taskClock.finish(), error: error.message, code: error.code }; }
-  let runTitle = compactText(originalPrompt, 80);
   try {
-    const existingConv = taskConversationId ? loadConversation(taskConversationId) : null;
-    if (existingConv && existingConv.title) runTitle = existingConv.title;
-  } catch (_) {}
+    assertConversationAvailable(taskConversationId);
+    // A checkpoint wait can outlive the original project binding. Once the
+    // queued run is registered the project store prevents further rebinds.
+    if (taskConversationId && resolvedWorkspace.projectId !== undefined
+        && (getProjectStore().binding(taskConversationId) || null) !== resolvedWorkspace.projectId) {
+      return { ...taskClock.finish(), error: '等待期间对话已切换项目，请在当前项目重新发送。', code: 'CONVERSATION_PROJECT_CHANGED' };
+    }
+  }
+  catch (error) { return { ...taskClock.finish(), error: error.message, code: error.code }; }
   try {
     const existing = taskLedger && taskLedger.get(runId);
     if (existing) return { ...taskClock.finish(), error: '任务标识重复，请重新发送。' };
   } catch (e) { console.warn('[task-ledger] 任务去重检查失败（继续原流程）: %s', e.message); }
   // Keep the exact accepted presentation input with its task, so recovery does
   // not depend on a renderer snapshot or on parsing a transformed model prompt.
-  const originalTurn = loadConversation(taskConversationId)?.turns?.find(turn => turn.runId === runId && turn.ts === turnTs);
+  let runTitle, originalTurn, hasPriorUndo, referenceGrants;
+  {
+    const record = loadConversation(taskConversationId);
+    const turns = record?.turns || [];
+    runTitle = record?.title || compactText(originalPrompt, 80);
+    originalTurn = turns.find(turn => turn.runId === runId && turn.ts === turnTs);
+    referenceGrants = !convId || convId === taskConversationId
+      ? historyGrants(turns, originalTurn ? turns.indexOf(originalTurn) : turnIndex ?? turns.length, record?.sdkContextBoundary) : new Map();
+    const projectId = runtimeContract?.projectId || resolvedWorkspace.projectId || null;
+    hasPriorUndo = turns.some(turn => turn?.memoryInstruction?.undone
+      && (!turn.memoryInstruction.projectId || turn.memoryInstruction.projectId === projectId));
+  }
+  // Bind this turn to exactly the selection shown on its sent message.
+  const referenceInput = originalTurn ? originalTurn.conversationReferences : suppliedTaskContext.conversationReferences;
+  let references;
+  if (referenceInput != null) {
+    try { references = ReferenceContent.normalize(referenceInput); }
+    catch (error) { return { ...taskClock.finish(), error: error.message, code: 'INVALID_CONVERSATION_REFERENCES' }; }
+  }
+  if (references?.some(ref => ref.version === 2) && (!taskConversationId || (convId && convId !== taskConversationId))) {
+    return { ...taskClock.finish(), error: '引用未绑定到当前对话，请重新选择。', code: 'INVALID_CONVERSATION_REFERENCES' };
+  }
+  addReferences(referenceGrants, references);
   const recoveryTurn = originalTurn ? Object.fromEntries(
-    ['user', 'files', 'skill', 'ts', 'runId', 'taskRun', 'inputKind', 'executionMode']
+    ['user', 'files', 'skill', 'ts', 'runId', 'taskRun', 'inputKind', 'executionMode', 'conversationReferences']
       .filter(key => Object.hasOwn(originalTurn, key)).map(key => [key, originalTurn[key]]),
   ) : null;
   createShadowTaskRun({
@@ -3791,13 +4070,11 @@ ${prompt}`;
   // 每轮都追加交互须知：优先使用 AskUserQuestion。Relay 会把提问与权限请求
   //   显示为输入框上方的专属决策卡，并在用户答复后继续同一轮。
   prompt = `${prompt}${ASK_HINT}${IMAGE_HINT}`;
-  // 宿主固定项目、来源和明确记住的请求；模型不能通过工具参数自行升级确认状态。
   const memoryContext = { projectId: runtimeContract?.projectId || resolvedWorkspace.projectId || null,
-    sourceRef: 'conversation:' + (taskConversationId || 'legacy') + '/run:' + runId,
-    userConfirmed: /^(?:请|帮我)?(?:记住|记一下|记下)|^remember\b/i.test(String(originalPrompt || '').trim()) };
-  memoryRequestContexts.set(runId, memoryContext);
-  while (memoryRequestContexts.size > 256) memoryRequestContexts.delete(memoryRequestContexts.keys().next().value);
-  prompt = `${prompt}${buildMemoryHint(selectedExecutionMode.kind === 'plan' ? 'read' : 'full', originalPrompt, memoryContext)}`;
+    projectName: runtimeContract?.projectName || null,
+    sourceRef: 'conversation:' + (taskConversationId || 'legacy') + '/run:' + runId };
+  memoryContext.hasPriorUndo = hasPriorUndo;
+  let memoryInstruction = null;
 
   // 防御:用户输入以 - 开头时,CLI 参数解析器会把它当成命令行选项(如 -i / -u / -P),
   //   导致 "error: unknown option" 后静默退出、回复为空。加一句安全前缀消除歧义。
@@ -3823,6 +4100,8 @@ ${prompt}`;
       // an ordinary abort/SDK error must not erase it or invent it.
       evt = { ...evt };
       delete evt.relay_app_interruption;
+      delete evt.memoryInstruction;
+      if (memoryInstruction) evt.memoryInstruction = memoryInstruction;
       try {
         const terminal = taskLedger?.get(runId);
         if (terminal?.state === RUN_STATES.INTERRUPTED && terminal.result?.error?.code === 'APP_EXIT') {
@@ -3847,6 +4126,7 @@ ${prompt}`;
       // 先把 job-done 同步落成终态，再释放租约；否则旧 active 状态会继续占池且无人再触发补位。
       flushShadowTaskEvents(runId);
       releaseTaskResource(runId);
+      memoryRequestContexts.delete(runId);
     }
   };
 
@@ -3863,9 +4143,9 @@ ${prompt}`;
   try {
     const targetRuntime = activeRelayProviderRuntime({ tier: model });
     const targetRoute = providerSessionRoute(targetRuntime, model);
-    const stored = loadConversation(taskConversationId);
+    const stored = !safeSessionId && !safeForceFreshSession ? loadConversation(taskConversationId, { metadataOnly: true }) : null;
     const storedRoute = stored?.sdkSessionContext?.routing;
-    if (!safeSessionId && !safeForceFreshSession && stored?.sessionId
+    if (stored?.sessionId
         && stored.sdkSessionContext?.sessionId === stored.sessionId
         && workspaceKey(stored.sdkSessionContext.hostCwd || stored.sdkSessionContext.cwd) === workspaceKey(cwd)
         && stored.sdkRuntimeFingerprint === runtimeContract.fingerprint
@@ -3879,10 +4159,6 @@ ${prompt}`;
     if (safeSessionId && !sessionRouteMatchesProvider(sessionRoute, targetRoute)) {
       safeSessionId = null;
       safeForceFreshSession = true;
-      if (!String(prompt || '').includes('以下是我们之前的对话记录，供你参考延续：')) {
-        const context = conversationContext(loadConversation(taskConversationId), { turnIndex });
-        if (context) prompt = `${context}\n\n${prompt || ''}`;
-      }
     }
   } catch (_) {}
 
@@ -3892,6 +4168,10 @@ ${prompt}`;
     if (context) prompt = `${context}\n\n${prompt || ''}`;
   }
 
+  // Only this run's tool receipts and bounded output-directory deltas are
+  // collected. A chat completion never scans the project or other histories.
+  await getTurnDeliveryService().begin({ conversationId: taskConversationId, runId, turnTs, cwd,
+    outputDir: runtimeContract?.outputDir || cwd, scratchDir: runtimeContract?.scratchDir || null });
   try {
     await getConversationPermissions().withSnapshot(taskConversationId || null, permissions => {
       selectedExecutionMode = permissions.executionMode;
@@ -3905,19 +4185,38 @@ ${prompt}`;
     releaseStartSlot(); finishShadowTaskRun(runId, false, { error: error.message });
     return { ...taskClock.finish(), error: error.message, code: error.code };
   }
+  const readOnly = selectedExecutionMode.kind === 'plan';
+  const replayed = continuity.resumed || continuity.retrying;
+  memoryInstruction = processMemoryTurnInstruction({ turn: originalTurn, rawInput, context: memoryContext, store: relayMemoryStore,
+    conversationId: taskConversationId, runId, turnIndex, readOnly, replayed, retryReceipt: continuity.retryReceipt,
+    projects: () => getProjectStore().list(), skills: () => listSkillNames() });
+  const receipt = memoryInstruction ? { memoryInstruction } : {};
+  if (memoryInstruction) {
+    memoryContext.instructionOwner = memoryInstruction.owner;
+    memoryContext.skillDirectory = SKILLS_DIR;
+    if (memoryInstruction.file) {
+      memoryRetriever.invalidate(memoryInstruction.file);
+      notifySkillUsageUpdated({ reason: 'memory-updated' });
+    }
+    if (originalTurn) withLiveHistory(taskConversationId, runId, (record, save) => {
+      const turn = record.turns.find(item => item?.runId === runId && item.ts === turnTs);
+      if (turn && !turn.memoryInstruction) { turn.memoryInstruction = memoryInstruction; save(); }
+    });
+  }
+  prompt += buildMemoryHint(readOnly || memoryInstruction ? 'read' : 'full', originalTurn?.user ?? rawInput, memoryContext);
+  if (memoryInstruction) prompt += instructionHint(memoryInstruction, replayed);
+  if (references?.length) prompt = ReferenceContent.withReferences(prompt, references);
+  const manifest = referenceManifest(references) || ((!safeSessionId || safeForceFreshSession) && referenceGrants.size
+    ? '本对话已引用的本地记录：mcp__relay-references__list。' : '');
   const executionRequest = prepareExecutionRequest(rawUserPrompt, prompt, selectedExecutionMode);
   if (continuity.resumed) executionRequest.goalExplicit = false;
   prompt = executionRequest.prompt;
-
-  // Only this run's tool receipts and bounded output-directory deltas are
-  // collected. A chat completion never scans the project or other histories.
-  await getTurnDeliveryService().begin({ conversationId: taskConversationId, runId, turnTs, cwd,
-    outputDir: runtimeContract?.outputDir || cwd, scratchDir: runtimeContract?.scratchDir || null });
+  memoryRequestContexts.set(runId, memoryContext);
 
   // 主路径:常驻会话(需要 convId 做稳定的池 key)。复用上下文，发送前同步并核对 MCP 状态。
   if (convId) {
     const liveRun = runLiveTurn({
-      convId, prompt, files, executionRequest, cwd, validWorkingDir, agentProjectRoot, model, effort, runtimeContract, mode, agentName,
+      convId, prompt, files, executionRequest, referenceGrants, manifest, cwd, validWorkingDir, agentProjectRoot, model, effort, runtimeContract, mode, agentName,
       sessionId: safeSessionId, sessionRoute,
       attachCronMcp: cronOk, forceFreshSession: safeForceFreshSession,
       // 普通对话、指定 Agent 和协奏都可能在运行中自主派遣后台 Agent。
@@ -3927,10 +4226,11 @@ ${prompt}`;
     });
     if (liveRun) {
       if (liveRun.error) {
+        memoryRequestContexts.delete(runId);
         releaseStartSlot();
         finishShadowTaskRun(runId, false, { error: liveRun.error });
       }
-      return { ...liveRun, ...(liveRun.error ? taskClock.finish() : taskClock.snapshot()), ...(event.miniChat ? { workingDir: cwd } : {}) };
+      return { ...liveRun, ...receipt, ...(liveRun.error ? taskClock.finish() : taskClock.snapshot()), ...(event.miniChat ? { workingDir: cwd } : {}) };
     }
     console.warn('[claude:run] 常驻会话不可用,本轮回退一次性 job convId=%s', convId);
   }
@@ -3940,12 +4240,13 @@ ${prompt}`;
   if (selectedExecutionMode.kind !== 'default' || safeSessionId) {
     const error = '当前会话暂时无法完成模式准备，请稍后重试';
     releaseStartSlot(); finishShadowTaskRun(runId, false, { error });
-    return { ...taskClock.finish(), error, code: 'MODE_REQUIRES_LIVE_SESSION' };
+    memoryRequestContexts.delete(runId);
+    return { ...taskClock.finish(), ...receipt, error, code: 'MODE_REQUIRES_LIVE_SESSION' };
   }
   // 回退:没有 convId(旧前端/边缘路径)或常驻位全忙 —— 行为与改造前完全一致。
   try {
     const launched = runClaudeJob({
-      prompt, files, cwd, validWorkingDir, agentProjectRoot, model, effort, sessionId: safeSessionId,
+      prompt, files, referenceGrants, manifest, cwd, validWorkingDir, agentProjectRoot, model, effort, sessionId: safeSessionId,
       sessionRoute, runtimeContract,
       attachCronMcp: cronOk && promptMaybeCron(prompt),
       onEvent, runId, conversationId: taskConversationId || convId || null, userMessageId: runId,
@@ -3955,6 +4256,7 @@ ${prompt}`;
     return {
       ...(event.miniChat ? { workingDir: cwd } : {}),
       jobId: launched.jobId,
+      ...receipt,
       ...taskClock.snapshot(),
       providerId: launched.providerId,
       providerRevision: launched.providerRevision,
@@ -3966,7 +4268,8 @@ ${prompt}`;
     releaseStartSlot();
     console.error('[claude:run] 启动失败: %s', e.message);
     finishShadowTaskRun(runId, false, { error: e.message || 'Claude Code 启动失败' });
-    return { ...taskClock.finish(), error: e.message || 'Claude Code 启动失败' };
+    memoryRequestContexts.delete(runId);
+    return { ...taskClock.finish(), ...receipt, error: e.message || 'Claude Code 启动失败' };
   }
 }
 // IPC: 丢弃某对话的常驻会话 + 墓碑。
@@ -4119,7 +4422,7 @@ ipcMain.handle('claude:commands', async (event, convId) => {
 ipcMain.handle('claude:stopTask', (event, input = {}) => {
   if (!permissionCaller(event)) return { ok: false, code: 'FORBIDDEN' };
   return stopOwnedTask({ session: liveSessions.get(input.convId), convId: input.convId, jobId: input.jobId, taskId: input.taskId,
-    isCurrent: sess => liveSessions.get(sess.convId) === sess });
+    isCurrent: sess => liveSessions.get(sess.convId) === sess, onConfirmed: finishAfterHostCommandStop });
 });
 ipcMain.handle('claude:backgroundTask', (event, input = {}) => {
   if (!permissionCaller(event)) return { ok: false, code: 'FORBIDDEN' };
@@ -4232,15 +4535,24 @@ ipcMain.handle('claude:setRuntime', async (_e, { convId, model, effort } = {}) =
   catch (error) { return { ok: false, message: error.message }; }
   const finishMetadata = result => runtimeMetadataWriter.finish(metadataRequest, result,
     { tier: targetTier, effort, agentEnvironment: targetRuntime.agentEnvironment || 'native' });
+  const targetNeedsTopLevel = requiresTopLevelToolDefinitions(targetRuntime.env.ANTHROPIC_BASE_URL, targetRuntime.modelId);
   const sess = convId ? liveSessions.get(convId) : null;
   if (!sess || sess.dead) {
-    // 已被 LRU/闲置回收时不能在下一轮偷偷从旧墓碑恢复成旧模型；renderer 会按既有
-    // 跨模型逻辑把 Relay 历史作为文字上下文带进新 session。
+    const pendingClose = liveTombstones.get(convId)?.pendingModelClose;
+    if (pendingClose) {
+      let stopped;
+      try { stopped = await pendingClose.kill(); } catch (_) { /* The same handle remains available for another attempt. */ }
+      if (!stopped?.stopConfirmed) return { ok: false, message: '原模型进程尚未确认退出，请重试切换模型' };
+      if (!runtimeMetadataWriter.current(metadataRequest)) return { ok: true, stale: true };
+    }
+    const continuity = storedModelSwitchContinuity(loadConversation(convId, { metadataOnly: true }), targetRuntime);
     if (convId) liveTombstones.delete(convId);
     return finishMetadata({
       ok: true,
       applied: false,
       deferred: true,
+      resumeOnNextTurn: continuity === 'resume',
+      restartRequired: continuity === 'reset',
       routeTier: targetTier,
       model: targetRuntime.modelId,
       providerId: targetRuntime.id,
@@ -4250,13 +4562,18 @@ ipcMain.handle('claude:setRuntime', async (_e, { convId, model, effort } = {}) =
   if (sess.busy) return { ok: false, busy: true, message: '当前对话仍在回复中，请结束后再切换模型' };
   const cleanModel = targetRuntime.modelId;
   const cleanEffort = SDK_EFFORT_LEVELS.has(effort) ? effort : null;
+  const previousModel = sess.launchSpec?.model;
+  const previousEffort = sess.launchSpec?.effort || null;
+  let restoreModel = false;
+  let restoreEffort = false;
   try {
-    const sameProvider = sess.launchSpec
+    const compatibleRoute = sess.launchSpec
       && sess.launchSpec.providerId === targetRuntime.id
       && Number(sess.launchSpec.providerRevision || 0) === Number(targetRuntime.revision || 0)
+      && sess.launchSpec.modelRoutingRevision === targetRuntime.modelRoutingRevision
       && (sess.launchSpec.agentEnvironment || 'native') === (targetRuntime.agentEnvironment || 'native');
-    if (!sameProvider) {
-      await killLiveSession(sess, '跨服务商切换模型');
+    if (!compatibleRoute) {
+      await killLiveSession(sess, '模型路由配置已变化');
       if (!runtimeMetadataWriter.current(metadataRequest)) return { ok: true, stale: true };
       // 不把旧上游生成的 Claude session_id 交给另一个 Base URL。下一轮由 renderer
       // 携带 Relay 历史文本进入全新 session，避免认证和 thinking 签名串线。
@@ -4288,42 +4605,81 @@ ipcMain.handle('claude:setRuntime', async (_e, { convId, model, effort } = {}) =
       return { ok: false, message: `${info.displayName} 不支持 ${cleanEffort} effort` };
     }
 
-    if (cleanModel && cleanModel !== sess.launchSpec.model) {
+    const recycleForTools = targetNeedsTopLevel && !sess.child.usesTopLevelToolDefinitions;
+    const hasBackgroundWork = () => sess.backgroundTaskTracker?.size || sess.asyncAgentTracker?.size
+      || sess.monitorPresentation?.turn?.status === 'running';
+    if (recycleForTools && hasBackgroundWork()) return { ok: false, busy: true, message: '当前对话仍有后台任务，请结束后再切换模型' };
+    sess.changingModel = true;
+    if (cleanModel && cleanModel !== previousModel) {
       await withLiveControlTimeout(sess.child.setModel(cleanModel), '切换模型');
-      sess.launchSpec.model = cleanModel;
+      restoreModel = true;
     }
     if (!runtimeMetadataWriter.current(metadataRequest)) return { ok: true, stale: true };
-    const previousEffort = sess.launchSpec.effort || null;
     if (cleanEffort !== previousEffort) {
       await withLiveControlTimeout(
         sess.child.applyFlagSettings({ effortLevel: cleanEffort }), '切换推理强度',
       );
-      sess.launchSpec.effort = cleanEffort;
+      restoreEffort = true;
     }
     if (!runtimeMetadataWriter.current(metadataRequest)) return { ok: true, stale: true };
     if (sess.dead || liveSessions.get(convId) !== sess || sess.busy) {
       return { ok: false, message: '会话已重新连接，请重试切换模型' };
     }
-    sess.launchSpec.model = cleanModel || sess.launchSpec.model || null;
-    sess.launchSpec.routeTier = targetTier;
-    sess.launchSpec.providerId = targetRuntime.id;
-    sess.launchSpec.providerRevision = targetRuntime.revision;
-    sess.launchSpec.effort = cleanEffort;
-    sess.effort = cleanEffort;
-    sess.fingerprint = sessionFingerprint(sess.launchSpec);
-    return finishMetadata({
+    if (recycleForTools) {
+      if (hasBackgroundWork()) return { ok: false, busy: true, message: '当前对话仍有后台任务，请结束后再切换模型' };
+      // This CLI setting is read once at startup. Resume its native transcript
+      // on the next send so tool results and their IDs survive the process change.
+      const stopped = await killLiveSession(sess, '切换模型工具定义格式');
+      if (!stopped.stopConfirmed) {
+        // Do not open a second writer on the same native transcript after a
+        // bounded stop has timed out. A later selection retries this handle.
+        liveTombstones.set(convId, { ...liveTombstones.get(convId), pendingModelClose: sess.child });
+        return { ok: false, message: '原模型进程尚未确认退出，请重试切换模型' };
+      }
+      if (!runtimeMetadataWriter.current(metadataRequest)) return { ok: true, stale: true };
+      liveTombstones.delete(convId);
+      return finishMetadata({ ok: true, applied: false, deferred: true, resumeOnNextTurn: true,
+        resumeSessionId: sess.nativeContextReady ? sess.sessionId : null, routeTier: targetTier,
+        model: cleanModel, effort: cleanEffort, providerId: targetRuntime.id, providerRevision: targetRuntime.revision, models });
+    }
+    const result = finishMetadata({
       ok: true,
       applied: true,
-      model: sess.launchSpec.model,
+      model: cleanModel,
       routeTier: targetTier,
       providerId: targetRuntime.id,
       providerRevision: targetRuntime.revision,
       effort: cleanEffort,
       models,
     });
+    if (result.stale) return result;
+    sess.launchSpec.model = cleanModel;
+    sess.launchSpec.routeTier = targetTier;
+    sess.launchSpec.providerId = targetRuntime.id;
+    sess.launchSpec.providerRevision = targetRuntime.revision;
+    sess.launchSpec.routeRevision = targetRuntime.routeRevision;
+    sess.launchSpec.effort = cleanEffort;
+    sess.effort = cleanEffort;
+    sess.fingerprint = sessionFingerprint(sess.launchSpec);
+    restoreModel = restoreEffort = false;
+    return result;
   } catch (e) {
+    // A timed-out native control can still apply after this IPC returns.
+    if (e.code === 'LIVE_CONTROL_TIMEOUT' && !sess.dead && liveSessions.get(convId) === sess) {
+      await killLiveSession(sess, '运行时切换未确认');
+    }
     console.warn('[live] 运行时切换失败 convId=%s: %s', convId, e.message);
     return { ok: false, message: e.message || '运行时切换失败' };
+  } finally {
+    if ((restoreModel || restoreEffort) && !sess.dead && liveSessions.get(convId) === sess) {
+      try {
+        if (restoreModel) await withLiveControlTimeout(sess.child.setModel(previousModel), '恢复模型');
+        if (restoreEffort) await withLiveControlTimeout(sess.child.applyFlagSettings({ effortLevel: previousEffort }), '恢复推理强度');
+      } catch (_) {
+        await killLiveSession(sess, '模型切换未能恢复');
+      }
+    }
+    delete sess.changingModel;
   }
   });
 });
@@ -4747,8 +5103,37 @@ function broadcastSkillDraftEvent(type, payload) {
 function withSkillLibraryWrite(write) {
   return skillDraftService ? skillDraftService.runExclusive(write) : Promise.resolve().then(write);
 }
+
+// Imports may update several skills together. Read pending metadata once and
+// enqueue only their candidates after the live filesystem transaction finishes.
+const changedSkillPackages = new Set();
+let skillCandidateRefreshQueued = false;
+function scheduleSkillCandidateRefresh(skillName) {
+  if (!skillDraftService || applicationWindows.isQuitting || !skillName) return;
+  changedSkillPackages.add(skillName);
+  if (skillCandidateRefreshQueued) return;
+  skillCandidateRefreshQueued = true;
+  setImmediate(async () => {
+    try {
+      while (changedSkillPackages.size && !applicationWindows.isQuitting) {
+        const changed = new Set(changedSkillPackages);
+        changedSkillPackages.clear();
+        try {
+          const pending = await skillDraftService.listSummaries({ status: 'draft' });
+          const ids = pending.filter(item => changed.has(item.skillName)).map(item => item.id);
+          if (ids.length) await skillDraftService.reconcileCandidates(ids);
+        } catch (error) { console.warn('[skill-draft] 正式技能变更后的候选整理失败: %s', error.message); }
+        broadcastSkillDraftEvent('skillDraft.libraryChanged', { skillNames: [...changed] });
+      }
+    } finally { skillCandidateRefreshQueued = false; }
+  });
+}
 require('./skills/skill-draft-ipc').registerSkillDraftIpc({
-  ipcMain, getSkillDraftService: () => skillDraftService, broadcastSkillDraftEvent,
+  ipcMain, getSkillDraftService: () => skillDraftService, broadcastSkillDraftEvent, skillPresentationReceipts,
+  getExplicitSkillInstruction: (context, senderId) => getReviewConfig().enabled
+    ? explicitSkillInstructionForTurn(context, (id, runId, turnIndex) =>
+      editHistoryTurns(id, (ref, index) => ref?.runId === runId || index === turnIndex - 1, saved => saved),
+      listSkillNames, skillPresentationReceipts, senderId) : null,
   readSkillUsage, writeSkillUsage, getSkillMaintenanceHost, notifySkillUsageUpdated,
   reloadSkillsInLiveSessions, recordSkillActivity,
 });
@@ -5287,9 +5672,15 @@ ipcMain.handle('dialog:openFolder', async () => {
 // ─────────────────────────────────────────
 const historyIpcService = require('./app/history-ipc').registerHistoryIpc({
   ipcMain, history: historyStore, saveConversation, deleteConversation, genId, protectSdkMetadata,
+  preparePresentation, persistTurnChanges: backgroundTurnHistory.persist, isHistoryWriter: permissionCaller,
   completionState: conversationCompletionState,
   assertConversationAvailable: id => getConversationDeletion().assertAvailable(id),
-  hydrateConversation: record => getTurnDeliveryService().hydrate(record),
+  hydrateConversation: record => {
+    // Opening an old chat must remain responsive while its SDK transcript is
+    // scanned. Verified entries reach the original turn via the history event.
+    void recoverMonitorHistory(record).catch(error => console.warn('[monitor] 历史补记失败', error?.code || 'READ_FAILED'));
+    return getTurnDeliveryService().hydrate(record);
+  },
   projects: { initialize: initializeProjectHistory, getStore: getProjectStore, projectConversation },
   nativeHistory: { getManagement: getSdkHistoryManagement },
   isMiniChatActive: id => !!(miniChat && miniChat.isRunning() && miniChat.getConversationId() === id),
@@ -5334,6 +5725,17 @@ ipcMain.handle('history:completeTurn', (event, { id, runId, turnTs, payload } = 
     const run = taskLedger?.get(runId);
     if (!run || run.source?.conversationId !== id || run.metadata?.turnTs !== turnTs) {
       throw Error('回复与任务账本的原始消息不匹配。');
+    }
+    if (payload?.compact) {
+      return historyStore.withTurnChanges(id, turn => turn?.runId === runId, (record, old, commit, revision) => {
+        const index = record.turns.findIndex(turn => turn?.runId === runId);
+        const result = completeConversationTurn({ load: () => record, persist: updated => backgroundTurnHistory.persist(updated, commit) },
+          id, runId, turnTs, payload);
+        const { turns, ...metadata } = projectConversation(result.conversation);
+        return { ok: true, id, updatedAt: metadata.updatedAt, metadata, index, turnCount: turns.length,
+          turn: payload.retryWithoutResume ? null : turns[index], stale: !!result.stale,
+          reload: index !== old.turns.length - 1 || payload.knownRevision !== revision };
+      });
     }
     const result = completeConversationTurn({ load: loadConversation, persist: persistConversationRecord }, id, runId, turnTs, payload);
     return { ...result, conversation: projectConversation(result.conversation) };
@@ -5446,21 +5848,9 @@ ipcMain.handle('history:invalidateSessionForProvider', (_e, { id, routeTier } = 
   if (!c) return { ok: false, code: 'NOT_FOUND' };
 
   const requestedTier = String(routeTier || '').trim();
-  const liveRoute = RELAY_MODEL_TIERS.has(requestedTier)
-    ? providerStore.getRoutingView().chatRoutes.find((route) => route && route.tier === requestedTier
-      && route.configured && route.available)
-    : null;
-  if (!liveRoute || !liveRoute.providerId) {
-    return { ok: false, code: 'INVALID_ROUTE' };
-  }
-  // 服务商可能被连续编辑；只认主进程此刻的权威路由，不能让较早的 renderer 事件
-  // 用过期 providerId/revision 误伤一个刚建立的新 session。
-  const target = {
-    providerId: liveRoute.providerId,
-    providerRevision: Number(liveRoute.providerRevision) || 0,
-    agentEnvironment: normalizePreferences(readAppSettings()).agentEnvironment,
-    routeTier: requestedTier,
-  };
+  const runtime = RELAY_MODEL_TIERS.has(requestedTier) ? activeRelayProviderRuntime({ tier: requestedTier, required: false }) : null;
+  const target = providerSessionRoute(runtime, requestedTier);
+  if (!target) return { ok: false, code: 'INVALID_ROUTE' };
 
   const currentRoute = {
     providerId: c.sessionProviderId,
@@ -5470,9 +5860,14 @@ ipcMain.handle('history:invalidateSessionForProvider', (_e, { id, routeTier } = 
   };
   let applied = false;
   if (c.sessionId && !sessionRouteMatchesProvider(currentRoute, target)) {
-    c.sessionId = null;
-    c.carryContextOnNextTurn = 'provider';
-    c.model = requestedTier;
+    if (storedModelSwitchContinuity(c, runtime, { opening: true }) === 'resume') {
+      Object.assign(c, { sessionProviderId: target.providerId, sessionProviderRevision: target.providerRevision,
+        sessionAgentEnvironment: target.agentEnvironment, sessionRouteTier: target.routeTier, sessionModel: target.routeTier });
+    } else {
+      c.sessionId = null;
+      c.carryContextOnNextTurn = 'provider';
+      c.model = requestedTier;
+    }
     applied = true;
   } else if (!c.sessionId && c.carryContextOnNextTurn === 'provider'
       && c.model !== requestedTier) {
@@ -5569,6 +5964,7 @@ async function persistSkillUsageIndex(index) {
 }
 
 function notifySkillUsageUpdated(payload = {}) {
+  if (['draft-published', 'history-rollback'].includes(payload.reason)) scheduleSkillCandidateRefresh(payload.skillName);
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win || win.isDestroyed()) continue;
     try { win.webContents.send('skills:usageUpdated', payload); } catch (_) {}
@@ -5657,6 +6053,28 @@ function refreshSkillUsageInBackground({ force = false } = {}) {
 }
 
 // ─────────────────────────────────────────
+// 存储统计按需启动，磁盘遍历与快照持久化均在 Worker 中执行。
+const storageSettings = require('./storage/storage-service').registerStorageIpc({
+  ipcMain, shell, getWindow: () => applicationWindows.mainWindow, userDataDir: app.getPath('userData'),
+  getInput: userDataDir => {
+    const extraRoots = [
+      { path: MEMORY_DIR, category: 'other', label: 'Relay 长期记忆' },
+      { path: path.join(os.homedir(), '.claude', 'relay-agents'), category: 'other', label: '导入的 Agent 文件' },
+      { path: path.join(os.tmpdir(), 'relay-sdk-diagnostics'), category: 'sdk', label: 'SDK 诊断日志' },
+    ];
+    if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+      extraRoots.push({ path: path.join(process.env.LOCALAPPDATA, 'relay-updater'), category: 'other', label: '更新安装包' });
+    }
+    const input = { userDataDir, extraRoots: extraRoots.map(root => ({ ...root, optional: true })), locations: [] };
+    try { input.locations = getConversationWorkspaces().listStorageLocations(); }
+    catch (error) {
+      input.registryIssue = { path: path.join(userDataDir, 'conversation-workspaces.json'), code: error.code || 'INVALID_REGISTRY' };
+    }
+    return input;
+  },
+});
+app.once('will-quit', () => storageSettings.close());
+
 // IPC: 用量统计。只返回小快照；历史统计和指标持久化均在 Worker 中执行。
 const { UsageStatsService } = require('./usage/usage-stats-service');
 let usageStatsService = null;
@@ -5872,61 +6290,6 @@ ipcMain.handle('mini:mainReady', event => {
   return { ok: true, id };
 });
 
-ipcMain.handle('brand:setName', (_e, name) => {
-  const a = readAppSettings();
-  // 与渲染端使用相同的字素视觉宽度；先规范空白，超限时保留原设置。
-  const clean = String(name == null ? '' : name).replace(/[\r\n\t]/g, ' ').trim();
-  const width = toGraphemes(clean).reduce((sum, grapheme) => sum + graphemeWidth(grapheme), 0);
-  if (width > BRAND_NAME_MAX) {
-    return { ok: false, error: `应用名称过长：最多约 ${Math.floor(BRAND_NAME_MAX / 2)} 个汉字或 ${BRAND_NAME_MAX} 个英文字符。`, nameMax: BRAND_NAME_MAX };
-  }
-  if (clean) a.brandName = clean; else delete a.brandName;   // 清空 = 恢复默认名 "Relay"
-  writeAppSettings(a);
-  return { ok: true, name: clean };
-});
-
-ipcMain.handle('brand:pickLogo', async () => {
-  const r = await dialog.showOpenDialog({
-    title: '选择 Logo 图片',
-    properties: ['openFile'],
-    filters: [{ name: '图片', extensions: BRAND_IMG_EXT.map((e) => e.slice(1)) }],
-  });
-  if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true };
-  const src = r.filePaths[0];
-  const ext = path.extname(src).toLowerCase();
-  if (!BRAND_IMG_EXT.includes(ext)) return { ok: false, message: '不支持的图片格式' };
-  try {
-    const st = fs.statSync(src);
-    if (st.size > 5 * 1024 * 1024) return { ok: false, message: '图片过大(请小于 5MB)' };
-    // 先清掉旧的 brand-logo.*,避免换格式后残留多份
-    const ud = app.getPath('userData');
-    for (const e of BRAND_IMG_EXT) {
-      const old = path.join(ud, `brand-logo${e}`);
-      if (fs.existsSync(old)) { try { fs.rmSync(old, { force: true }); } catch (_) {} }
-    }
-    const destName = `brand-logo${ext}`;
-    fs.copyFileSync(src, path.join(ud, destName));
-    const a = readAppSettings();
-    a.brandLogo = destName;
-    writeAppSettings(a);
-    return { ok: true, logo: brandLogoDataUrl() };
-  } catch (e) {
-    return { ok: false, message: '导入失败：' + e.message };
-  }
-});
-
-ipcMain.handle('brand:resetLogo', () => {
-  const a = readAppSettings();
-  const ud = app.getPath('userData');
-  for (const e of BRAND_IMG_EXT) {
-    const old = path.join(ud, `brand-logo${e}`);
-    if (fs.existsSync(old)) { try { fs.rmSync(old, { force: true }); } catch (_) {} }
-  }
-  delete a.brandLogo;
-  writeAppSettings(a);
-  return { ok: true };
-});
-
 // ─────────────────────────────────────────
 // IPC: 数据中心(在 UI 内直接编辑配置 / 管理 Agent & 技能 / 导入 zip)
 // ─────────────────────────────────────────
@@ -6052,6 +6415,7 @@ async function generateSkillPresentationWithClaude(skillName, callName, descript
     const runtime = activeRelayProviderRuntime({ tier: 'haiku', fallback: true });
     const data = await claudeSdk.runStructured({ prompt, cwd: os.homedir(), model: runtime.modelId,
       runtimeEnv: getSdkRuntimeStorage().apply(runtime.env), schema: z.toJSONSchema(shape), validate: value => shape.safeParse(value),
+      auxiliaryRuntime: runtime.auxiliaryRuntime,
       runtimePolicy: buildRuntimePolicy({ settings: readAppSettings(), memoryDir: MEMORY_DIR,
         environment: runtime.agentEnvironment || 'native', mapPath: toWslPath }),
       onUsage: record => recordRelayUsage(record, 'background'), timeoutMs: 30000 });
@@ -6121,6 +6485,7 @@ async function generateRelaySkillPresentation(skillDir) {
       throw new Error('技能内容已变化，请重新生成显示信息');
     }
     writeRelaySkillPresentation(skillDir, presentation);
+    scheduleSkillCandidateRefresh(skillName);
   });
   console.log('[skill-meta] relay.yaml 已生成: %s source=%s', skillName, generated ? 'llm' : 'fallback');
   return { ...presentation, generatedBy: generated ? 'llm' : 'fallback' };
@@ -6148,6 +6513,13 @@ async function generateImportedSkillPresentations(skillDirs) {
   const concurrency = Math.min(2, skillDirs.length);
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
   return { llmCount, fallbackCount };
+}
+
+function hasInstalledSkillName(name) {
+  if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(name)) return false;
+  const directory = path.join(SKILLS_DIR, name);
+  return fs.lstatSync(directory, {throwIfNoEntry:false})?.isDirectory() === true
+    && fs.lstatSync(path.join(directory, 'SKILL.md'), {throwIfNoEntry:false})?.isFile() === true;
 }
 
 function listSkillNames() {
@@ -6557,7 +6929,11 @@ ipcMain.handle('data:writeItem', async (_e, { kind, key, content } = {}) => {
       const tmp = item.file + '.tmp';
       fs.writeFileSync(tmp, Buffer.from(String(content == null ? '' : content), 'utf8'));
       fs.renameSync(tmp, item.file);
-      if (kind === 'skill') recordSkillActivity(path.basename(String(key || '')), 'edited', { updateOwnedHash: knownSkillOwner?.verified === true });
+      if (kind === 'skill') {
+        const name = path.basename(String(key || ''));
+        recordSkillActivity(name, 'edited', { updateOwnedHash: knownSkillOwner?.verified === true });
+        scheduleSkillCandidateRefresh(name);
+      }
       // 技能 Markdown 的描述变化不影响 transcript 派生的历史用量，无需让用量索引失效。
       return { ok: true };
     };
@@ -6626,6 +7002,7 @@ ipcMain.handle('data:removeSkill', async (_e, { name }) => {
       const p = path.join(SKILLS_DIR, path.basename(String(name || '')));
       getSkillMaintenanceHost().forget(path.basename(String(name || '')));
       if (fs.existsSync(p)) fs.rmSync(p, { recursive: true, force: true });
+      scheduleSkillCandidateRefresh(path.basename(p));
       return { ok: true, items: listSkillNames() };
     });
   } catch (e) { return { ok: false, message: e.message }; }
@@ -6668,7 +7045,7 @@ function skillMaintenanceRuntimeSnapshot() {
     const now = Date.now(), systemIdle = powerMonitor.getSystemIdleTime();
     if (!Number.isFinite(systemIdle) || systemIdle < 0) return { busy: true, lastActivityAt: null };
     const runs = taskLedger.list(), scheduled = scheduler.list();
-    const busy = jobs.size > 0 || reviewInflight || pendingSkillReviews.length > 0 || pendingSkillActivity.size > 0
+    const busy = jobs.size > 0 || !!activeSkillReview || pendingSkillReviews.length > 0 || pendingSkillActivity.size > 0
       || !!skillMetadataBackfillPromise || !!_skillUsageRefreshPromise
       || [...liveSessions.values()].some(session => !session.dead && (session.busy || session.keepAliveForAsyncAgents))
       || runs.some(run => !isTerminalState(run.state)) || scheduled.some(task => task.running);
@@ -6685,6 +7062,7 @@ async function synchronizeSkillArchives(archived) {
   for (const entry of archived) sidecar[entry.name] = { ...sidecar[entry.name], state: 'archived', archivedAt: entry.archivedAt, backupId: entry.backupId };
   writeSkillUsage(sidecar);
   notifySkillUsageUpdated({ reason: 'automatic-archive', count: archived.length });
+  for (const entry of archived) scheduleSkillCandidateRefresh(entry.name);
   await reloadSkillsInLiveSessions('automatic-skill-archive');
 }
 function tickSkillMaintenance() {
@@ -6711,6 +7089,7 @@ function tickSkillMaintenance() {
 }
 // No extra model task: this quiet timer only runs deterministic maintenance.
 if (HAS_SINGLE_INSTANCE_LOCK) app.whenReady().then(() => {
+  void recoverSkillGenerationWorkspaces(app.getPath('userData'));
   const scratchStart = setTimeout(() => { void getScratchMigration().request(); }, 1500);
   scratchStart.unref?.();
   app.once('will-quit', () => { clearTimeout(scratchStart); scratchMigrationService?.dispose(); });
@@ -6920,6 +7299,7 @@ ipcMain.handle('skills:archive', async (_e, { name } = {}) => {
       sidecar[n] = rec;
       writeSkillUsage(sidecar);
     });
+    scheduleSkillCandidateRefresh(n);
     return { ok: true, liveReload: await reloadSkillsInLiveSessions('skill-archived') };
   } catch (e) { return { ok: false, message: e.message }; }
 });
@@ -6937,6 +7317,7 @@ ipcMain.handle('skills:restore', async (_e, { name } = {}) => {
       sidecar[n] = rec;
       writeSkillUsage(sidecar);
     });
+    scheduleSkillCandidateRefresh(n);
     return { ok: true, liveReload: await reloadSkillsInLiveSessions('skill-restored') };
   } catch (e) { return { ok: false, message: e.message }; }
 });
@@ -6980,9 +7361,9 @@ ipcMain.handle('skills:setStaleDays', (_e, { days } = {}) => {
 
 // ─────────────────────────────────────────
 // Curator 二期:技能候选草稿
-//   用户纠正/重试/连续工具失败等强信号命中时立即触发；每 N 轮仅作兜底。后台模型只在
+//   用户纠正/重述请求时回顾；每 N 轮兜底。普通工具失败仅记录在任务中。后台模型只在
 //   隔离的候选工作区回看并编辑技能包，完成后生成可验证、可查看差异的草稿。
-//   任何候选都不会直接覆盖 ~/.claude/skills；只有用户在技能中心显式发布后才进入正式库。
+//   自动提炼生成的候选只进入维护记录，有独立任务证据的单项改进可在交付后确认。
 //   prompt 改写自 Hermes agent/background_review.py 的 _SKILL_REVIEW_PROMPT。
 // ─────────────────────────────────────────
 const REVIEW_DEFAULT_EVERY = 6;
@@ -6994,7 +7375,8 @@ const SKILL_REVIEW_PROMPT_HEAD = [
   '',
   '候选技能工作区(已授权你读写,绝对路径):' + SKILLS_DIR + '。这是隔离副本，不是正式技能库。每个技能是一个子目录,内含 SKILL.md(带 YAML frontmatter:name/description,description 一句话、说清这个技能"做什么、什么时候用")。',
   '',
-  '要积极,但只在真有料时动手。命中下面任一信号就该更新:',
+  '只提炼当前用户任务已经体现的可复用做法。偶发报错、重试和环境问题只作观察，无明确经验就结束。',
+  '一次只提炼一条做法，优先保留用户或已验证结果中简明、完整的一句原话。',
   '· 用户纠正了你的风格/语气/格式/啰嗦程度(如「别这么啰嗦」「别这样排版」「直接给答案」「你总是…我不喜欢」)——把这条偏好写进相关技能,让下次开局就照做。',
   '· 用户纠正了你的工作流/步骤/顺序——把纠正作为一条 pitfall 或明确步骤写进管这类任务的技能。',
   '· 冒出了一个非平凡的技巧/修复/绕过办法/调试路径/工具用法,以后同类任务用得上——固化它。',
@@ -7013,28 +7395,29 @@ const SKILL_REVIEW_PROMPT_HEAD = [
   '· 用 Write/Edit/Read 工具只在上面的候选工作区建/改文件。新建技能就建 <技能名>/SKILL.md；完成后 Relay 会生成待审核草稿，未经用户发布不会影响正式技能。',
   '· patch 已有技能前必须先 Read 它的 SKILL.md；自动提炼只允许修改 SKILL.md,不要改 scripts/references/assets 等配套文件。',
   '· 绝对不要读取或修改技能目录下任何 . 开头的目录或文件,尤其是 .history/.archive/.usage.json。',
-  '· 一次最多动 1~2 个技能,不要刷一堆。',
+  '· 一次只针对一个实际用过的技能，或一项没有现成技能覆盖的新流程。',
   '· description 要精炼准确(它会被用来检索这个技能)。',
   '· 如果这次对话平顺、没有纠正、也没冒出新技巧——就直接回一句「无需更新」然后停下,不要硬凑。',
   '',
 ].join('\n');
 
-let reviewInflight = false;   // 并发护栏:同时只允许一个 review 在跑
+let activeSkillReview = null;
 const pendingSkillReviews = []; // 忙时排队；不能因上一轮 review 尚未结束就吞掉新的纠正信号
 const MAX_PENDING_SKILL_REVIEWS = 6;
 
-function buildSkillReviewPrompt(conversationText, triggerReason = '', targetDir = SKILLS_DIR) {
+function buildSkillReviewPrompt(conversationText, triggerReason = '', targetDir = SKILLS_DIR, displayPath = file => file, usedNames = null) {
   let listText = '(技能库为空,如确有可复用经验可新建类级技能。)';
   try {
     const sidecar = readSkillUsage();
-    const skills = listSkillNames();
+    const skills = listSkillNames().filter(skill => !usedNames || usedNames.includes(skill.name));
+    if (usedNames && !skills.length) listText = '本轮未使用现有技能。只在确实发现可复用的新流程时创建一个新技能。';
     if (skills.length) {
       listText = skills.map((skill) => {
         const usage = sidecar[skill.name] || {};
         const tags = [usage.pinned ? 'PINNED' : '', usage.createdBy === 'agent' ? '自动生成' : '']
           .filter(Boolean).join(' / ');
         const desc = String(skill.desc || skill.summary || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-        return `· ${skill.name}${skill.callName && skill.callName !== skill.name ? ` (调用 ID: ${skill.callName})` : ''}${tags ? ` [${tags}]` : ''}\n    ${desc || '(无 description)'}\n    文件: ${path.join(targetDir, skill.name, 'SKILL.md')}`;
+        return `· ${skill.name}${skill.callName && skill.callName !== skill.name ? ` (调用 ID: ${skill.callName})` : ''}${tags ? ` [${tags}]` : ''}\n    ${desc || '(无 description)'}\n    文件: ${displayPath(path.join(targetDir, skill.name, 'SKILL.md'))}`;
       }).join('\n');
     }
   } catch (e) {
@@ -7042,7 +7425,7 @@ function buildSkillReviewPrompt(conversationText, triggerReason = '', targetDir 
     listText = '(清单读取失败；先用 Glob 查看技能目录,确认没有现有技能可 patch 后才能新建。)';
   }
   return [
-    SKILL_REVIEW_PROMPT_HEAD.replaceAll(SKILLS_DIR, targetDir),
+    SKILL_REVIEW_PROMPT_HEAD.replaceAll(SKILLS_DIR, displayPath(targetDir)),
     '',
     `触发原因:${triggerReason || '定期兜底检查'}`,
     '',
@@ -7118,34 +7501,45 @@ function createStagingToolGuard(stagingRoot) {
 }
 
 // 后台跑一次技能 review。fire-and-forget;不串聊天 UI 事件、不计入对话并行数。
-function runSkillReviewJob({ conversationText, workingDir, triggerReason } = {}) {
-  if (reviewInflight) {
-    pendingSkillReviews.push({ conversationText, workingDir, triggerReason });
+async function runSkillReviewJob(job = {}) {
+  const { conversationText, triggerReason, learningContext } = job;
+  const text = String(conversationText || '').trim();
+  if (!text) return { started: false, skipped: 'empty' };
+  if (activeSkillReview) {
+    if (learningContext?.conversationId && learningContext.runId) {
+      const sameTurn = review => review.learningContext?.conversationId === learningContext.conversationId
+        && review.learningContext.runId === learningContext.runId;
+      if (sameTurn(activeSkillReview) || pendingSkillReviews.some(sameTurn)) {
+        return { started: false, queued: false, skipped: 'duplicate' };
+      }
+    }
+    pendingSkillReviews.push(job);
     if (pendingSkillReviews.length > MAX_PENDING_SKILL_REVIEWS) {
       pendingSkillReviews.splice(0, pendingSkillReviews.length - MAX_PENDING_SKILL_REVIEWS);
     }
     console.log('[skill-review] 上一次 review 仍在跑,已排队触发 queue=%d', pendingSkillReviews.length);
     return { started: false, queued: true };
   }
-  const text = String(conversationText || '').trim();
-  if (!text) return { started: false, skipped: 'empty' };
-
-  reviewInflight = true;
+  activeSkillReview = job;
   try { fs.mkdirSync(SKILLS_DIR, { recursive: true }); } catch (_) {}
   const reviewId = `review-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const workspaceRoot = path.join(app.getPath('userData'), 'skill-review-staging', reviewId);
-  let stagingRoot, baseDir;
+  let workspace, environment;
   try {
-    ({ stagingRoot, baseDir } = prepareSkillGenerationWorkspace({ skillsDir: SKILLS_DIR, workspaceRoot }));
+    environment = readAppSettings().agentEnvironment === 'wsl' ? 'wsl' : 'native';
+    workspace = await prepareSkillGenerationWorkspace({ skillsDir: SKILLS_DIR, workspaceRoot, io: skillDraftService,
+      lazyBase: supportsSkillWriteCapture(environment, workspaceRoot) });
   } catch (e) {
-    reviewInflight = false;
+    advanceSkillReviewQueue();
     return { started: false, queued: false, skipped: 'staging_failed', error: e.message };
   }
 
+  const { stagingRoot } = workspace;
   // 输出静默消费(不串聊天 UI);只在结束时看有没有新技能。
   //   工具白名单 + 主进程路径守卫只授权隔离候选目录；90s 硬超时防模型卡死。
-  runRelayText({
-    prompt: buildSkillReviewPrompt(text, triggerReason, stagingRoot),
+  Promise.resolve().then(async () => runRelayText({
+    prompt: await withSkillValidationFeedback(buildSkillReviewPrompt(text, triggerReason, stagingRoot,
+      environment === 'wsl' && workspace.beforeSkillWrite ? toWslPath : undefined, learningContext?.skillNames), skillDraftService),
     cwd: stagingRoot,
     model: 'haiku',                       // review 走 haiku 档(用户选定;出问题再调)
     additionalDirectories: [stagingRoot],
@@ -7153,52 +7547,55 @@ function runSkillReviewJob({ conversationText, workingDir, triggerReason } = {})
     tools: ['Read', 'Write', 'Edit', 'Glob', 'Grep'],
     canUseTool: createStagingToolGuard(stagingRoot),
     timeoutMs: 90000,
-  }).then(async () => {
+    beforeSkillWrite: workspace.beforeSkillWrite, skillGenerationEnvironment: environment,
+    awaitProcessExit: true,
+  })).then(async () => {
     const drafts = [];
     if (!skillDraftService) throw new Error('Skill 草稿服务不可用');
     // Admit the complete finalized batch before yielding so shutdown drains all candidates.
-    await Promise.all(fs.readdirSync(stagingRoot, { withFileTypes: true }).map(async entry => {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) return;
-      const packageDir = path.join(stagingRoot, entry.name);
-      if (!fs.existsSync(path.join(packageDir, 'SKILL.md'))) return;
+    const writes = workspace.draftCandidates().map(async candidate => {
+      // A reviewer may inspect the catalogue. An inference about one observed
+      // skill must not create maintenance work for unrelated installed skills.
+      if (learningContext && (learningContext.skillNames.length
+        ? !learningContext.skillNames.includes(candidate.skillName) : candidate.expectedBaseTreeHash != null)) return;
       try {
         const draft = await skillDraftService.createDraft({
-          skillName: entry.name,
-          stagingDir: packageDir,
-          baseDir,
-          sourceRef: { type: 'conversation-review', reviewId, triggerReason: triggerReason || null },
+          ...candidate,
+          learningContext,
+          sourceRef: { type: 'conversation-review', reviewId, triggerReason: triggerReason || null,
+            ...(learningContext ? { conversationId: learningContext.conversationId, runId: learningContext.runId } : {}) },
           note: '由 Relay 对话回看生成，发布前需要人工审核。',
         });
         drafts.push(draft);
-        broadcastSkillDraftEvent(draft.deduplicated ? 'skillDraft.updated' : 'skillDraft.created', { draft });
       } catch (e) {
         if (!e || e.code !== 'NO_CHANGES') {
-          console.warn('[skill-review] 候选技能 %s 无法生成草稿: %s', entry.name, e.message);
+          console.warn('[skill-review] 候选技能 %s 无法生成草稿: %s', candidate.skillName, e.message);
         }
       }
-    }));
-    const newDrafts = drafts.filter(draft => !draft.deduplicated);
-    if (newDrafts.length) {
-      try {
-        if (Notification.isSupported()) {
-          new Notification({
-            title: 'Relay 有新的技能更新',
-            body: `有 ${newDrafts.length} 个技能更新等待审核。`,
-            icon: currentAppIcon() || undefined,
-          }).show();
-        }
-      } catch (_) {}
-      console.log('[skill-review] 已生成待审草稿: %s', drafts.map((item) => item.skillName).join(', '));
-    } else console.log('[skill-review] 本次无可发布的技能改动');
+    });
+    // The audit can fail independently of a valid, already frozen candidate.
+    // Drain every accepted write before reporting the audit or releasing files.
+    const [, auditIssue] = await Promise.all([Promise.all(writes),
+      workspace.auditWrites?.().catch(error => error)]);
+    reportGeneratedDrafts(drafts, broadcastSkillDraftEvent, learningContext);
+    if (auditIssue) throw auditIssue;
   }).catch((e) => {
     console.error('[skill-review] 执行出错:', e && e.message);
-  }).finally(() => {
-    try { fs.rmSync(workspaceRoot, { recursive: true, force: true }); } catch (_) {}
-    reviewInflight = false;
-    const pending = pendingSkillReviews.shift();
-    if (pending) setImmediate(() => runSkillReviewJob(pending));
+  }).finally(async () => {
+    try { await releaseSkillGenerationWorkspace(workspaceRoot); }
+    finally { advanceSkillReviewQueue(); }
   });
   return { started: true, queued: false };
+}
+
+function advanceSkillReviewQueue() {
+  const pending = pendingSkillReviews.shift();
+  // Keep the next turn reserved until it actually starts on the next tick.
+  activeSkillReview = pending || null;
+  if (pending) setImmediate(() => {
+    activeSkillReview = null;
+    void runSkillReviewJob(pending);
+  });
 }
 
 // 读/写 二期配置(总开关 + 频率)
@@ -7214,10 +7611,27 @@ function getReviewConfig() {
 }
 
 // renderer 在 finishRun 里按强信号或周期兜底调它(已在 renderer 侧判好节奏/排除条件,这里只管跑)
-ipcMain.handle('skills:autoReview', (_e, { conversationText, workingDir, triggerReason } = {}) => {
+ipcMain.handle('skills:autoReview', async (_e, { conversationText, workingDir, triggerReason, task } = {}) => {
   try {
     if (!getReviewConfig().enabled) return { ok: false, skipped: 'disabled' };
-    return { ok: true, ...runSkillReviewJob({ conversationText, workingDir, triggerReason }) };
+    const { conversationId, runId, turnIndex } = task || {};
+    if (![conversationId, runId].every(id => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(id))) return { ok: true, skipped: 'identity' };
+    if (!conversationText && !skillDraftService.hasLearningIndex()) return { ok: true, observed: 0 };
+    const { readSkillLearningContext } = require('./skills/skill-learning-context');
+    const review = editHistoryTurns(conversationId, (turn, index) => turn?.runId === runId || index === turnIndex - 1, saved => {
+      if (conversationText && saved.skillReviewThroughTurn > 0) {
+        const index = saved.turns.findIndex(turn => turn?.runId === runId);
+        if (index >= 0 && index < saved.skillReviewThroughTurn) return { reviewed: true };
+      }
+      return { evidence: readSkillLearningContext(saved, runId, listSkillNames, hasInstalledSkillName) };
+    });
+    if (review?.reviewed) return { ok: true, skipped: 'reviewed' };
+    const evidence = review?.evidence;
+    if (!evidence) return { ok: true, skipped: 'unfinished' };
+    const observed = await skillDraftService.observeTaskCompletion(evidence);
+    reportGeneratedDrafts(observed, broadcastSkillDraftEvent, evidence);
+    if (!conversationText) return { ok: true, observed: observed.length };
+    return { ok: true, ...await runSkillReviewJob({ conversationText, workingDir, triggerReason, learningContext: evidence }) };
   } catch (e) { return { ok: false, message: e.message }; }
 });
 
@@ -7308,20 +7722,28 @@ function buildSkillCuratorPrompt(targetDir = null) {
   return SKILL_CURATOR_PROMPT_HEAD + rootHint + '当前已安装技能清单(共 ' + count + ' 个):\n\n' + listText;
 }
 
-function prepareSkillCurator() {
+async function prepareSkillCurator() {
   refreshSkillUsageInBackground({ force: true }).catch(() => {});
   if (!skillDraftService) throw new Error('Skill 草稿服务不可用');
   const id = `curator-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const workspaceRoot = path.join(app.getPath('userData'), 'skill-curator-staging', id);
-  const workspace = prepareSkillGenerationWorkspace({ skillsDir: SKILLS_DIR, workspaceRoot });
+  const environment = readAppSettings().agentEnvironment === 'wsl' ? 'wsl' : 'native';
+  const workspace = await prepareSkillGenerationWorkspace({ skillsDir: SKILLS_DIR, workspaceRoot, io: skillDraftService,
+    lazyBase: supportsSkillWriteCapture(environment, workspaceRoot) });
   const { stagingRoot } = workspace;
-  return {
-    id,
-    ...workspace,
-    createdAt: new Date().toISOString(),
-    prompt: buildSkillCuratorPrompt(stagingRoot),
-    canUseTool: createStagingToolGuard(stagingRoot),
-  };
+  try {
+    return {
+      id,
+      ...workspace,
+      skillGenerationEnvironment: environment,
+      createdAt: new Date().toISOString(),
+      prompt: await withSkillValidationFeedback(buildSkillCuratorPrompt(environment === 'wsl' && workspace.beforeSkillWrite ? toWslPath(stagingRoot) : stagingRoot), skillDraftService),
+      canUseTool: createStagingToolGuard(stagingRoot),
+    };
+  } catch (error) {
+    void releaseSkillGenerationWorkspace(workspaceRoot);
+    throw error;
+  }
 }
 
 // scheduler 在隔离体检完成后调用。成功时把每个发生变化的完整技能包转成持久草稿；
@@ -7333,55 +7755,38 @@ async function finalizeSkillCuratorDrafts(result, context) {
     if (!result || result.ok !== true || !stagingRoot || !fs.existsSync(stagingRoot)) return { drafts };
     if (!context.baseDir || !fs.existsSync(context.baseDir)) throw new Error('技能生成基线缺失，请重新运行体检');
     // Admit the complete finalized batch before yielding so shutdown drains all candidates.
-    await Promise.all(fs.readdirSync(stagingRoot, { withFileTypes: true }).map(async entry => {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) return;
-      const packageDir = path.join(stagingRoot, entry.name);
-      if (!fs.existsSync(path.join(packageDir, 'SKILL.md'))) return;
+    const writes = context.draftCandidates().map(async candidate => {
       try {
         const draft = await skillDraftService.createDraft({
-          skillName: entry.name,
-          stagingDir: packageDir,
-          baseDir: context.baseDir,
+          ...candidate,
           sourceRef: { type: 'skill-curator', reviewId: context.id || null },
           note: '由定期技能体检生成。请先查看完整包差异与校验结果，再决定是否发布；归档建议需另行确认。',
         });
         drafts.push(draft);
-        broadcastSkillDraftEvent(draft.deduplicated ? 'skillDraft.updated' : 'skillDraft.created', { draft });
       } catch (e) {
         if (!e || e.code !== 'NO_CHANGES') {
-          console.warn('[skill-curator] 候选技能 %s 无法生成草稿: %s', entry.name, e.message);
+          console.warn('[skill-curator] 候选技能 %s 无法生成草稿: %s', candidate.skillName, e.message);
         }
       }
-    }));
-    const newDrafts = drafts.filter(draft => !draft.deduplicated);
-    if (newDrafts.length) {
-      result.summary = `有 ${newDrafts.length} 个技能更新等待审核`;
-      if (Notification.isSupported()) {
-        new Notification({
-          title: '技能库体检完成',
-          body: `有 ${newDrafts.length} 个技能更新等待审核，正式技能尚未改变。`,
-          icon: currentAppIcon() || undefined,
-        }).show();
-      }
-    } else {
-      result.summary = drafts.length ? '本次提炼已归并到现有待处理更新' : (result.summary || '技能库体检完成，没有产生包变更');
+    });
+    const [, auditIssue] = await Promise.all([Promise.all(writes),
+      context.auditWrites?.().catch(error => error)]);
+    const { ready, repair } = reportGeneratedDrafts(drafts, broadcastSkillDraftEvent);
+    if (ready) result.summary = `${ready} 个技能的改进已记入维护记录`;
+    else if (repair) result.summary = `${repair} 个技能的候选需要修复，可在维护记录中查看原因`;
+    else if (drafts.some(draft => !draft.ignored)) result.summary = '候选已保存在技能维护记录';
+    else result.summary ||= '技能库体检完成';
+    if (auditIssue) {
+      console.warn('[skill-curator] 校验候选工作区失败: %s', auditIssue.message);
+      result.ok = false;
+      result.error = auditIssue.message;
+      result.summary = drafts.length ? `已保存 ${drafts.length} 份候选；其余改动未通过工作区校验` : '候选工作区校验失败，请重新运行体检';
     }
     return { drafts };
   } finally {
-    if (stagingRoot) {
-      try { fs.rmSync(context.workspaceRoot || stagingRoot, { recursive: true, force: true }); }
-      catch (e) { console.warn('[skill-curator] 清理隔离目录失败: %s', e.message); }
-    }
+    if (context?.workspaceRoot) await releaseSkillGenerationWorkspace(context.workspaceRoot);
   }
 }
-
-// 定时任务只保存声明，不保存正式技能目录；每次真正执行时由 prepareSkillCurator 动态创建隔离副本。
-ipcMain.handle('skills:getDir', () => ({ ok: true, dir: null, isolated: true }));
-ipcMain.handle('skills:curatorPrompt', () => ({
-  ok: true,
-  prompt: '运行隔离的技能库体检，并把任何候选变更提交为待审核草稿。',
-  isolated: true,
-}));
 
 // 点击导入区时只负责选择文件；真正开始安装后 renderer 才切换“正在安装”状态。
 ipcMain.handle('data:pickImportZip', async (_e, { kind } = {}) => {
@@ -7483,6 +7888,7 @@ ipcMain.handle('data:importZip', async (_e, { kind, zipPath } = {}) => {
               const dest = path.join(SKILLS_DIR, e.name);
               getSkillMaintenanceHost().forget(e.name);
               fs.cpSync(path.join(pkgSkills, e.name), dest, { recursive: true, force: true });
+              scheduleSkillCandidateRefresh(e.name);
               directories.push(dest);
             }
           }
@@ -7509,6 +7915,7 @@ ipcMain.handle('data:importZip', async (_e, { kind, zipPath } = {}) => {
         const dest = path.join(SKILLS_DIR, name);
         getSkillMaintenanceHost().forget(name);
         fs.cpSync(d, dest, { recursive: true, force: true });
+        scheduleSkillCandidateRefresh(name);
         directories.push(dest);
       }
       return directories;
@@ -7537,6 +7944,16 @@ require('./memory/memory-ipc').registerMemoryIpc({
   refreshSkillUsageInBackground, readMemoryUsage, memoryReadStats, flushMemoryUsage, rebuildMemoryIndex,
   getProjects: () => getProjectStore().list(),
   getLearningStatus: () => getMemoryLearningService().status(),
+  markInstructionUndone(identity) {
+    const { conversationId, runId, turnTs, undoId } = identity;
+    withLiveHistory(conversationId, runId, (record, save) => {
+      const turn = record.turns.find(item => item?.runId === runId && item.ts === turnTs);
+      if (turn?.memoryInstruction?.undoId !== undoId || turn.memoryInstruction.undone) return;
+      turn.memoryInstruction.undone = true;
+      save();
+    });
+    miniChat?.recordMemoryInstructionUndone(identity);
+  },
   invalidateMemory: file => memoryRetriever.invalidate(file),
 });
 
@@ -7592,7 +8009,6 @@ function initScheduler() {
       getMainWindow: () => applicationWindows.mainWindow,    // 推送 sched:update 给 renderer
       onSkillCuratorStart: prepareSkillCurator,              // 创建隔离副本与动态体检 prompt
       onSkillCuratorDone: finalizeSkillCuratorDrafts,        // 只生成待审草稿并清理隔离副本
-      onMemoryMaintenanceStart: () => refreshSkillUsageInBackground({ force: true }), // 整理前刷新记忆实读遥测
       taskRunStart: startScheduledShadowRun,
       taskRunHistory: () => taskLedger ? taskLedger.list().filter((run) => run.source?.type === 'schedule') : [],
       taskRunAcquire: async (runId, actionType) => {

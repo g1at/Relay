@@ -73,3 +73,58 @@ test('long output projection indexes child ownership while preserving receipt de
   assert.equal(merged.at(-1).result, 'root text 1499');
   assert.equal(h.context.activityOutputItems(output, []).at(-1).result, 'child retained text');
 });
+
+test('a thinking frame sharing the native message ID never replays recorded child text or swallows a new reply', () => {
+  const h = harness();
+  const message = { id: 'child', parent: 'agent', order: 1, fullFrameIds: ['thinking', 'written'], blocks: [
+    { type: 'thinking', full: true, wireUuids: ['thinking'] },
+    { type: 'text', text: 'first reply', full: true, wireUuids: ['written'] }
+  ] };
+  const output = h.output.createState();
+  output.messages.push(message);
+  const task = { id: 'agent', type: 'task', toolUseId: 'agent', childResults: [{ uuid: 'written', text: 'first reply' }] };
+  function remaining() {
+    h.context.activityOutputItems(output, [task]);
+    return task.childOutput;
+  }
+  assert.equal(remaining(), undefined);
+  message.blocks.push({ type: 'text', text: 'new text', full: false });
+  assert.equal(remaining(), 'new text');
+  message.blocks.pop();
+  delete message.blocks[1].wireUuids;
+  assert.equal(remaining(), undefined, 'legacy message-level IDs and matching receipt text');
+  message.fullFrameIds = ['independent'];
+  assert.equal(remaining(), 'first reply', 'identical text from an independent frame remains visible');
+});
+
+test('subsequent root and child tokens patch their own rows and protocol or retracted frames reconcile structurally', () => {
+  const h = harness('plain', { mounted: true }), batches = [];
+  h.context.window.RelayActivity.updateItems = (_el, items) => { batches.push([...items]); return true; };
+  h.context.syncSubagentHistoryEntry = h.context.scrollToBottom = () => {};
+  const token = (text, extra) => stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }, extra);
+  h.send(full('older', 'Older progress'));
+  h.send({ type: 'assistant', message: { id: 'launch', content: [{ type: 'tool_use', id: 'agent', name: 'Agent', input: {} }] } });
+  h.send(stream({ type: 'message_start', message: { id: 'current' } }));
+  h.send(token('Main'));
+  const child = { parent_tool_use_id: 'agent' };
+  h.send(stream({ type: 'message_start', message: { id: 'child' } }, child));
+  h.send(token('Child', child));
+  h.flush();
+  const snapshot = h.run.activityState.items, previous = snapshot.find(item => item.result === 'Older progress');
+  h.send(token(' continues')); h.send(token(' continues privately', child));
+  h.context.syncRunOutputActivity(h.run, true, true);
+  assert.equal(h.run.activityState.items, snapshot);
+  assert.equal(h.updates.length, 1);
+  assert.equal(batches.length, 1);
+  assert.deepEqual(batches[0].map(item => item.result || item.childOutput).sort(), ['Child continues privately', 'Main continues']);
+  assert.equal(previous.result, 'Older progress');
+  h.send(token('\n<tool_call><function=Read></function></tool_call>'));
+  h.context.syncRunOutputActivity(h.run, true, true);
+  assert.equal(h.updates.length, 2);
+  assert.ok(h.run.activityState.items.some(item => item.type === 'diagnostic' && item.result.includes('Read')));
+  h.send(full('current', 'Accepted output', { uuid: 'accepted' }));
+  h.send(full('replacement', 'Replacement', { uuid: 'replacement', supersedes: ['accepted'] }));
+  h.context.syncRunOutputActivity(h.run, true, true);
+  assert.equal(h.run.activityState.items.some(item => item.result === 'Accepted output'), false);
+  assert.equal(h.run.activityState.items.some(item => item.result === 'Replacement'), true);
+});

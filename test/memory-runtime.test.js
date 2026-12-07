@@ -134,8 +134,8 @@ test('memory diagnostics distinguish revision inputs and redact memory text and 
 
 test('memory diagnostics cannot fail successful operations or replace their original errors', t => {
   const logger = { info() { throw new Error('logger unavailable'); }, warn() { throw new Error('logger unavailable'); } };
-  const { runtime } = setup(t, { userConfirmed: true }, { logger });
-  const saved = runtime.propose({ file: 'logged.md', content: 'A confirmed fact.', type: 'reference', expectedRevision: 'null' });
+  const { runtime, store } = setup(t, {}, { logger });
+  const saved = store.write('logged.md', 'A confirmed fact.');
   assert.equal(runtime.read({ file: saved.file }).revision, saved.revision);
   assert.throws(() => runtime.propose({ file: saved.file, content: 'Stale write.', type: 'reference', expectedRevision: null }),
     error => error.code === 'MEMORY_CONFLICT');
@@ -181,7 +181,23 @@ test('host alone controls confirmation and source; candidates cannot forge globa
   assert.equal(saved.meta.projectId, 'a');
   assert.equal(saved.meta.sourceRef, 'conversation:a/run:1');
   setContext({ userConfirmed: true });
-  assert.equal(runtime.propose({ type: 'reference', file: 'remember.md', content: 'requested fact', expectedRevision: null }).meta.status, 'active');
+  assert.equal(runtime.propose({ type: 'reference', file: 'remember.md', content: 'requested fact', expectedRevision: null }).meta.status, 'draft');
+});
+test('explicit turn ownership blocks extra memory and skill proposals through both SDK entry points', async t => {
+  const { runtime, setContext } = setup(t);
+  for (const instructionOwner of ['memory', 'skill', 'clarify', 'ordinary']) {
+    const skillDirectory = path.join(os.tmpdir(), 'relay-owned-skills');
+    setContext({ instructionOwner, skillDirectory });
+    assert.throws(() => runtime.propose({ type: 'reference', file: 'extra.md', content: '推测的额外事实', expectedRevision: null }),
+      error => error.code === 'MEMORY_PERMISSION');
+    for (const tool_name of ['mcp__relay-memory__propose', 'ProposeSkills']) {
+      assert.equal((await runtime.hook({ tool_name })).hookSpecificOutput.permissionDecision, 'deny');
+    }
+    assert.deepEqual(await runtime.hook({ tool_name: 'mcp__relay-memory__list' }), {});
+    const tool_input = { file_path: path.join(skillDirectory, 'weekly', 'SKILL.md') };
+    assert.equal((await runtime.hook({ tool_name: 'Edit', tool_input })).hookSpecificOutput.permissionDecision, 'deny');
+    assert.deepEqual(await runtime.hook({ tool_name: 'Read', tool_input }), {});
+  }
 });
 test('list searches body content and exposes stable offset pagination while full reads remain explicit', t => {
   const { store, runtime, reads } = setup(t);

@@ -38,6 +38,27 @@ function fixture(overrides = {}) {
   return { controller, deps, history, calls, saves, states, changed, pauses, steers, finish };
 }
 
+test('mini refresh restores a legacy Read argument echo from its tool receipt without rewriting history', async () => {
+  const f = fixture();
+  const sent = await f.controller.submit({ text: 'Review the calendar' });
+  await f.finish('Done');
+  const saved = f.history.get(sent.conversationId);
+  const input = { file_path: 'agenda.md' }, text = JSON.stringify(input);
+  saved.turns[0].output = { version: 5, status: 'complete', messages: [{ id: 'read-agenda', parent: '', blocks: [
+    { index: 0, type: 'text', text, full: true, wireUuids: ['text-frame'] },
+    { index: 1, type: 'tool_use', full: true, wireUuids: ['tool-frame'] },
+  ] }] };
+  saved.turns[0].activity = { items: [{ id: 'reader', type: 'tool', toolName: 'Read', toolUseId: 'reader',
+    input, sourceMessageId: 'read-agenda', sourceMessageUuids: ['tool-frame'], status: 'success' }] };
+  const before = copy(saved);
+  const turn = (await f.controller.refresh()).conversation.turns[0];
+  const output = require('../renderer/assistant-output');
+  assert.deepEqual(output.processItems(output.createState(turn.output), { includeChildren: true }), []);
+  assert.deepEqual(turn.activity.items[0].input, input);
+  assert.deepEqual(f.history.get(sent.conversationId), before);
+  f.controller.destroy();
+});
+
 test('mini completion is published after its final save and before the history reload notification', async () => {
   const gate = deferred(), completed = [], events = []; let held = false;
   const f = fixture({
@@ -1590,4 +1611,54 @@ test('the first logical mini task still generates its title when completion foll
   assert.equal(titles[0], '用户:original title subject\n助手:delivered result');
   assert.equal(f.history.get(sent.conversationId).title, '完成原任务');
   f.controller.destroy();
+});
+
+test('a native session write warning reaches its completed mini turn while a later turn is running', async () => {
+  const f = fixture();
+  const first = await f.controller.submit({ text: 'first' });
+  await f.finish('first answer');
+  await f.controller.submit({ text: 'second' });
+  const turn = f.controller.state().conversation.turns[0];
+  const notice = { conversationId: first.conversationId, runId: turn.runId, turnTs: turn.ts,
+    sdkSessionWritesLost: { error_code: 'ENOSPC', lost: ['transcript'] } };
+  f.controller.recordSessionWritesLost({ ...notice, turnTs: 'stale' });
+  assert.equal(f.controller.state().conversation.turns[0].sdkSessionWritesLost, undefined);
+  f.controller.recordSessionWritesLost(notice);
+  const { conversation, running } = f.controller.state();
+  assert.equal(running, true);
+  assert.equal(conversation.turns[0].assistant, 'first answer');
+  assert.deepEqual(conversation.turns[0].sdkSessionWritesLost, notice.sdkSessionWritesLost);
+  assert.equal(conversation.turns[1].sdkSessionWritesLost, undefined);
+  await f.finish('second answer');
+  f.controller.destroy();
+});
+
+test('mini retains terminal memory receipt when the launch acknowledgement is late', async () => {
+  const launch = deferred();
+  const f = fixture({ run: (request, emit) => { f.calls.push({ request, emit }); return launch.promise; } });
+  const sent = await f.controller.submit({ text: '记住，这个项目每周四发布' });
+  const { request, emit } = f.calls[0];
+  assert.equal(request.taskContext.turnRef.ts, f.history.get(sent.conversationId).turns[0].ts);
+  assert.equal(request.taskContext.userPrompt, '记住，这个项目每周四发布');
+  const receipt = { owner: 'memory', fact: '这个项目每周四发布', undoId: 'item-undo', file: 'release.md', revision: 'rev-2' };
+  emit({ type: 'job-done', jobId: request.runId, exitCode: 0, finalResult: success('已记住'), memoryInstruction: receipt });
+  launch.resolve({ jobId: request.runId, memoryInstruction: { owner: 'memory' } });
+  await waitFor(() => !f.controller.isRunning());
+  assert.deepEqual(f.history.get(sent.conversationId).turns[0].memoryInstruction, receipt);
+  f.controller.recordMemoryInstructionUndone({ conversationId: sent.conversationId, runId: request.runId,
+    turnTs: request.taskContext.turnRef.ts, undoId: receipt.undoId });
+  assert.equal(f.controller.state().conversation.turns[0].memoryInstruction.undone, true);
+});
+
+test('mini completion preserves a memory undo made while the model was answering', async () => {
+  const receipt = { owner: 'memory', undoId: 'item-undo', fact: '周四发布' };
+  const f = fixture({ run: (request, emit) => { f.calls.push({ request, emit }); return { jobId: request.runId, memoryInstruction: copy(receipt) }; } });
+  const sent = await f.controller.submit({ text: '更正，周四发布' });
+  await waitFor(() => f.controller.state().conversation.turns[0].memoryInstruction);
+  const turn = f.history.get(sent.conversationId).turns[0];
+  turn.memoryInstruction = { ...receipt, undone: true };
+  f.controller.recordMemoryInstructionUndone({ conversationId: sent.conversationId, runId: turn.runId, turnTs: turn.ts, undoId: receipt.undoId });
+  f.calls[0].emit({ type: 'job-done', memoryInstruction: receipt, exitCode: 0, finalResult: success('完成') });
+  await waitFor(() => !f.controller.isRunning());
+  assert.equal(f.history.get(sent.conversationId).turns[0].memoryInstruction.undone, true);
 });

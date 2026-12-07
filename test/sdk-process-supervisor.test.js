@@ -56,6 +56,24 @@ test('failed signal stays unconfirmed and an explicit retry can recover', async 
   h.child.emit('exit', null, 'SIGKILL'); await h.supervisor.whenExited();
 });
 
+test('a single stop retries rejected and accepted signals until the child actually exits', async () => {
+  const h = fixture();
+  h.child.kill = signal => {
+    h.calls.push(signal);
+    if (h.calls.length === 1) throw Object.assign(Error('temporary'), { code: 'EPERM' });
+    if (h.calls.length === 3) setImmediate(() => h.child.emit('exit', null, 'SIGKILL'));
+    return true;
+  };
+  h.supervisor.attach(h.child);
+  const timeout = setTimeout(() => h.child.emit('exit', 42, null), 2000);
+  try {
+    const receipt = await h.supervisor.stop();
+    assert.equal(receipt.signal, 'SIGKILL');
+    assert.equal(receipt.stopConfirmed, true);
+    assert.equal(h.calls.length, 3);
+  } finally { clearTimeout(timeout); }
+});
+
 test('stop before asynchronous spawn waits and supervises the late child', async () => {
   const h = fixture(); let finished = false;
   h.supervisor.stop().then(() => { finished = true; });

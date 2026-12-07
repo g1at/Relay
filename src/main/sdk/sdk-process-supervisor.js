@@ -14,6 +14,7 @@ class SdkProcessSupervisor {
     this.lastForceAt = null;
     this.forceAttempts = 0;
     this.timer = null;
+    this.forceRetry = null;
     this.result = null;
     this.rootExit = null;
     this.confirmingTree = null;
@@ -34,12 +35,13 @@ class SdkProcessSupervisor {
 
   _finish(result) {
     if (this.result) return;
+    clearTimeout(this.forceRetry); this.forceRetry = null;
+    clearTimeout(this.timer); this.timer = null;
     if (this.child?.relayProcessTree && !result.treeConfirmed) {
       this.rootExit = result;
       this._confirmTree();
       return;
     }
-    clearTimeout(this.timer); this.timer = null;
     this.result = { pid: this.child?.pid || null, exitCode: null, signal: null,
       forced: this.forceAttempts > 0, ...result, stopConfirmed: true };
     this._notify('exit', this.result);
@@ -108,7 +110,8 @@ class SdkProcessSupervisor {
   }
 
   _force() {
-    if (this.result || !this.child || this.stopRequestedAt === null) return;
+    clearTimeout(this.forceRetry); this.forceRetry = null;
+    if (this.result || this.rootExit || !this.child || this.stopRequestedAt === null) return;
     // exitCode/signalCode are native exit observations; killed only means that
     // a prior signal was sent, so it must not suppress escalation or retries.
     if (this.child.exitCode != null || this.child.signalCode != null) {
@@ -122,6 +125,16 @@ class SdkProcessSupervisor {
     } catch (error) {
       this.lastErrorCode = String(error?.code || 'KILL_FAILED');
       this._notify('force-error', { code: this.lastErrorCode });
+    }
+    // Even an accepted signal is only a request. Keep retrying while this
+    // particular child remains alive; explicit stop calls can retry sooner.
+    if (!this.result && !this.rootExit) {
+      const backoff = Math.min(60000, Math.max(250, this.retryMs) * 2 ** Math.min(8, this.forceAttempts - 1));
+      this.forceRetry = setTimeout(() => {
+        this.forceRetry = null;
+        this._scheduleForce();
+      }, backoff);
+      this.forceRetry.unref?.();
     }
   }
 

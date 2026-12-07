@@ -9,6 +9,7 @@ const MEMORY_TYPES = Object.freeze(['user', 'feedback', 'project', 'reference'])
 const VALID_TYPES = new Set(MEMORY_TYPES);
 const MAX_MEMORY_SOURCES = 32;
 const MAX_MEMORY_REPLACES = 16;
+const MEMORY_FORMAT_GUIDANCE = 'name 使用简短、可读的主题标题。description 用一句可独立理解的纯文本写明具体事实、规则或适用条件，避免重复标题或只写“调用格式：”“说明：”等引导语。body 使用 Markdown，保留完整事实、参数、代码示例和必要细节。';
 const MEMORY_TYPE_GUIDANCE = '每条记忆必须按正文主旨明确选择 type：user（用户）用于稳定背景、身份及长期个人偏好；feedback（反馈）用于用户对助手做事方式的要求、纠正和避免再犯的规则；project（项目）用于具体项目事实、状态、约束及项目或车型关系；reference（参考）用于可查阅资源、文档、工具或环境入口及固定查阅资料。个人喜好属于 user，要求助手如何回应或操作属于 feedback；项目事实属于 project，去哪里查资料属于 reference。按实际内容分类，不从文件名前缀推断；多个独立主旨应拆成多条记忆。type 与 scope 独立，项目类型不自动决定使用范围。调用 propose 时必须提供 type；正文元数据如也填写 type，须与参数一致。';
 
 function text(value, max = 500) {
@@ -144,7 +145,7 @@ function parseMemoryDocument(content) {
   return { frontmatter, meta, body, hasFrontmatter: !!match, errors: meta.schemaErrors };
 }
 
-function serializeMemoryFrontmatter(meta = {}) {
+function serializeMemoryFrontmatter(meta = {}, original = null) {
   const value = normalizeMemoryMeta(meta);
   const fields = [
     ['name', value.name], ['description', value.description], ['type', value.type],
@@ -154,17 +155,25 @@ function serializeMemoryFrontmatter(meta = {}) {
     ['supersedes_revision', value.supersedesRevision], ['core', value.core ? 'true' : null],
     ['sources', value.sources.length ? value.sources : null], ['replaces', value.replaces.length ? value.replaces : null],
   ];
+  let extras = [];
+  if (original) {
+    // Manual memories can carry their own YAML fields. Regenerating the
+    // managed fields during a single-fact correction must preserve those.
+    const managed = new Set([...fields.map(([key]) => key), 'pinned', 'projectId', 'expiresAt', 'sourceRef', 'supersedesRevision', 'schemaErrors']);
+    const unknown = Object.entries(original).filter(([key]) => !managed.has(key));
+    if (unknown.length) extras = [yaml.dump(Object.fromEntries(unknown), { schema: yaml.JSON_SCHEMA }).trimEnd()];
+  }
   return ['---', ...fields.filter(([, item]) => item != null && item !== '').map(([key, item]) => {
     if (Array.isArray(item)) return `${key}: ${JSON.stringify(item)}`;
     const string = String(item);
     const safe = /^[a-zA-Z_][a-zA-Z0-9_./-]*$/.test(string) && !/^(true|false|null|yes|no|on|off)$/i.test(string)
       ? string : JSON.stringify(string);
     return `${key}: ${key === 'core' ? 'true' : safe}`;
-  }), '---'].join('\n');
+  }), ...extras, '---'].join('\n');
 }
 
 module.exports = {
   VALID_SCOPES, VALID_STATUS, VALID_CONFIDENCE, MEMORY_TYPES, VALID_TYPES, MAX_MEMORY_SOURCES, MAX_MEMORY_REPLACES,
-  MEMORY_TYPE_GUIDANCE, normalizeMemoryMeta,
+  MEMORY_TYPE_GUIDANCE, MEMORY_FORMAT_GUIDANCE, normalizeMemoryMeta,
   memoryEligibility, memoryScopeEligibility, parseMemoryDocument, serializeMemoryFrontmatter,
 };

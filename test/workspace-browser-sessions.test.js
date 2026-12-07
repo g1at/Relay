@@ -18,7 +18,8 @@ function fixture({ holdFiles = false } = {}) {
     return nodes.get(id);
   };
   const sandbox = { URL, $, app: { dataset: { view: 'chat' } }, document: { hidden: false },
-    window: { RelayBrowserInternalPages: { parse: () => null }, relayWorkspacePanel: {} },
+    window: { RelayBrowserInternalPages: { parse: () => null }, relayWorkspacePanel: {},
+      RelaySubagentHistory: { create: () => ({ open() {}, close() {}, update() {} }) } },
     panel: { contains: () => false, querySelectorAll: () => [] }, toggle: { focus() {} },
     clearSnapAnimation() {}, savePreviewScroll() {}, syncFileLayout() {}, renderPreview() {}, ensureReview() {},
     clearTimeout, requestAnimationFrame() {}, currentTerminal: () => null,
@@ -58,7 +59,7 @@ function fixture({ holdFiles = false } = {}) {
     }
     function setMaximized(value) { maximized = opened && !!value; automaticMaximized = false; }
     ${between('  const activeTab =', '  const fileLayout =')}
-    ${between('  function activate(', '  function dispatchTab(')}
+    ${between('  let subagentView =', '  function dispatchTab(')}
     ${between('  function open(', '  function close(')}
     ${between('  function browserRoutes(', '  function nativeCanGo(')}
     ${between('  function syncContext()', '  async function resolveRoot(')}
@@ -72,7 +73,7 @@ function fixture({ holdFiles = false } = {}) {
     ${between('  function closedBrowserPages(', '  let browserPreferences')}
     function browserCall(payload) { globalThis.calls.push(payload); return new Promise(resolve => { pendingCreates.set(payload.conversationId, resolve); }); }
     globalThis.control = {
-      add: applyBrowserState, activate, createBrowser, open, present: presentAutomationTab, refreshFiles,
+      add: applyBrowserState, activate, createBrowser, open, present: presentAutomationTab, refreshFiles, openSubagent, subagentSelection,
       state: () => ({ activeId, tab, opened, navigationRevision, revision, filesRevision, previewRevision,
         preferredWidth, restoreWidth, maximized, automaticMaximized, contextLoading,
         loadingFiles, fileEntries: [...entries.entries()],
@@ -111,6 +112,24 @@ test('switching conversations filters pages and restores each last page without 
   assert.equal(c.state().opened, true);
   assert.ok(c.state().all.includes(a1));
   assert.deepEqual(calls, [], 'presentation changes must not revoke automation');
+});
+
+test('agent work records restore only for their owning conversation alongside browser tabs', () => {
+  const { c } = fixture();
+  const browser = c.add({ id: 'b-page', ownerConversationId: 'b', url: 'https://b.test/' });
+  const record = { convId: 'a', runId: 'run-1', agentId: 'agent-a' };
+  c.openSubagent(record);
+  const firstTab = c.state().activeId;
+  assert.equal(c.subagentSelection(), record);
+  c.switchTo('b');
+  assert.deepEqual(Array.from(c.state().tabs, item => item.id), [browser.id]);
+  c.activate(browser.id);
+  c.openSubagent(record);
+  assert.equal(c.state().activeId, browser.id);
+  assert.equal(c.subagentSelection(), null);
+  c.switchTo('a');
+  assert.equal(c.state().activeId, firstTab);
+  assert.equal(c.subagentSelection(), record);
 });
 
 test('an empty conversation stays closed without disposing background pages or closing the source panel', () => {

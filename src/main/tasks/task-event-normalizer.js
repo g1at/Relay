@@ -260,6 +260,7 @@ function normalizeClaudeTaskEventBase(event, currentRun = {}, now = new Date().t
   if (event.type === 'result') {
     const sdk = resultSdkMetadata(event);
     const hasPendingInput = Number(event.queued_turn_count || 0) > 0 || Number(event.relay_pending_inputs || 0) > 0;
+    const hasPendingTasks = Number(event.relay_pending_background_tasks || 0) > 0;
     if (currentState === RUN_STATES.STOPPING || currentRun.cancelRequestedAt) {
       return {
         kind: 'terminal', status: RUN_STATES.CANCELED,
@@ -292,12 +293,12 @@ function normalizeClaudeTaskEventBase(event, currentRun = {}, now = new Date().t
       kind: 'update',
       patch: {
         state: RUN_STATES.RUNNING,
-        phase: hasPendingInput ? 'running' : 'finalizing',
+        phase: hasPendingInput || hasPendingTasks ? 'running' : 'finalizing',
         health: 'ok',
-        executorState: hasPendingInput ? 'active' : 'draining',
+        executorState: hasPendingInput || hasPendingTasks ? 'active' : 'draining',
         progress: {
           ...progress,
-          label: hasPendingInput ? '正在处理排队消息' : '正在完成',
+          label: hasPendingInput ? '正在处理排队消息' : hasPendingTasks ? '正在等待后台任务' : '正在完成',
         },
         result: {
           ...((currentRun && currentRun.result) || {}),

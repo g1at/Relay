@@ -23,9 +23,10 @@ function imageMediaType(bytes) {
   return null;
 }
 
-async function prepareAttachmentContent(prompt, files, { environment = 'native', fileSystem = fs.promises } = {}) {
+async function prepareAttachmentContent(prompt, files, { environment = 'native', fileSystem = fs.promises, referenceManifest } = {}) {
   const attachments = snapshotAttachments(files);
   const content = [{ type: 'text', text: String(prompt || (attachments.length ? '请查看我上传的文件。' : '')) }];
+  if (referenceManifest) content.push({ type: 'text', text: referenceManifest });
   if (!attachments.length) return content;
   const lines = [], images = [];
   let totalBytes = 0;

@@ -17,6 +17,7 @@ function declaration(text, name) {
 
 function harness(initial = {}) {
   const handlers = new Map();
+  const event = { sender: {} };
   let stored = { ...initial };
   let writes = 0;
   const context = vm.createContext({
@@ -24,6 +25,8 @@ function harness(initial = {}) {
     readAppSettings: () => ({ ...stored }),
     writeAppSettings: settings => { writes++; stored = { ...settings }; },
     brandLogoDataUrl: () => null,
+    brandProfileCaller: caller => caller === event,
+    brandLogoPreviews: new WeakMap(),
     registeredMiniAccel: null,
     isQuickChatEnabled: require('../src/main/app/mini-window-host').isQuickChatEnabled,
     miniBrandCache: null, miniHost: null,
@@ -34,7 +37,7 @@ function harness(initial = {}) {
   vm.runInContext(maximum[0], context);
   for (const name of ['toGraphemes', 'graphemeWidth']) vm.runInContext(declaration(source, name), context);
   for (const name of ['brandProfileRevision', 'brandProfileSnapshot']) vm.runInContext(declaration(source, name), context);
-  for (const name of ['brand:get', 'brand:setName', 'mini:brand']) {
+  for (const name of ['brand:get', 'brand:saveProfile', 'mini:brand']) {
     const start = source.indexOf(`ipcMain.handle('${name}',`);
     const end = source.indexOf('\n});', start);
     assert.ok(start >= 0 && end > start, `missing ${name}`);
@@ -43,7 +46,9 @@ function harness(initial = {}) {
   return {
     get: () => handlers.get('brand:get')(),
     mini: () => handlers.get('mini:brand')(),
-    set: name => handlers.get('brand:setName')(null, name),
+    set: name => handlers.get('brand:saveProfile')(event, {
+      name, logoAction: 'keep', expectedRevision: handlers.get('brand:get')().revision,
+    }),
     get stored() { return stored; },
     get writes() { return writes; },
   };
@@ -77,13 +82,14 @@ test('normalization precedes validation and empty names restore Relay', () => {
   const exact = 'A'.repeat(40);
   assert.equal(h.set(` \t${exact}\n `).name, exact);
   assert.equal(h.set('  本地\tAI\n助手\r  ').name, '本地 AI 助手');
-  for (const value of ['', ' \t\n\r ', null, undefined]) {
+  for (const value of ['', ' \t\n\r ']) {
     assert.equal(h.set(value).ok, true);
     assert.equal(h.get().name, '');
     assert.equal(h.mini().name, 'Relay');
     assert.equal(Object.hasOwn(h.stored, 'brandName'), false);
     assert.equal(h.stored.theme, 'dark');
   }
+  for (const value of [null, undefined]) assert.equal(h.set(value).code, 'INVALID_PROFILE');
 });
 
 test('Unicode graphemes remain intact and match the renderer counter', () => {

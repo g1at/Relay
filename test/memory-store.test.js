@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { MemoryStore, guardMemoryToolInput } = require('../src/main/memory/memory-store');
+const { parseMemoryInstruction } = require('../src/main/memory/memory-instruction');
 const { parseMemoryDocument, memoryEligibility, serializeMemoryFrontmatter } = require('../src/main/memory/memory-schema');
 
 function fixture(t, options = {}) {
@@ -149,9 +150,146 @@ test('model writes receive host scope and provenance and cannot forge confirmati
   assert.equal(saved.meta.sourceRef, 'conv:trusted');
   assert.equal(saved.meta.supersedes, null);
   assert.equal(store.list({ projectId: 'project-a' }, { actor: 'model' }).length, 0);
-  const confirmed = store.write('explicit.md', 'Explicit remember request', { actor: 'model', memoryType: 'reference', userConfirmed: true, context: { projectId: 'project-a' } });
-  assert.equal(confirmed.meta.status, 'active');
-  assert.equal(confirmed.meta.confidence, 'user_confirmed');
+  const unbound = store.write('explicit.md', 'Explicit remember request', { actor: 'model', memoryType: 'reference', userConfirmed: true, context: { projectId: 'project-a' } });
+  assert.equal(unbound.meta.status, 'draft');
+  assert.equal(unbound.meta.confidence, 'inferred');
+});
+
+function direct(store, text, runId, projectId, extra = {}) {
+  const intent = parseMemoryInstruction(text, { projectId, projects: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] });
+  return store.applyExplicitFact(intent, { conversationId: 'test-chat', runId, userText: text, turnIndex: 1, ...extra });
+}
+
+test('explicit facts correct only one matching scope and undo restores the exact original bytes', t => {
+  const store = fixture(t);
+  const remember = '记住，例会是周四。', correction = '更正，例会从周四改到周五。';
+  const a = direct(store, remember, 'a1', 'a');
+  const b = direct(store, '记住，例会是周二。', 'b1', 'b');
+  const old = store.read(a.file).content;
+  const updated = direct(store, correction, 'a2', 'a');
+  assert.equal(updated.file, a.file);
+  assert.equal(updated.previousFact, '例会是周四。');
+  assert.equal(updated.fact, '例会是周五');
+  assert.equal(store.read(updated.file).meta.status, 'active');
+  assert.equal(store.read(updated.file).meta.confidence, 'user_confirmed');
+  assert.equal(parseMemoryDocument(store.read(updated.file).content).body.trim(), '例会是周五');
+  assert.match(store.read(updated.file).meta.sources[0].quote, /从周四改到周五/);
+  const model = { actor: 'model', context: { projectId: 'a' } };
+  const visible = store.read(updated.file, model);
+  assert.doesNotMatch(JSON.stringify(visible), /周四/);
+  assert.doesNotMatch(JSON.stringify(store.list(model.context, model)), /周四/);
+  assert.equal(visible.revision, updated.revision);
+  assert.equal(visible.meta.sourceRefs[0].turnId, 'a2');
+  assert.deepEqual(store.list({ projectId: 'b' }, { actor: 'model' }).map(entry => entry.file), [b.file]);
+  assert.throws(() => store.read(a.file, { actor: 'model', context: { projectId: 'b' } }), code('MEMORY_SCOPE'));
+  const reopened = new MemoryStore({ dir: store.dir });
+  assert.equal(reopened.undo(a.file, updated.undoId, { expectedRevision: updated.revision }).content, old);
+  assert.equal(reopened.undo(b.file, b.undoId, { expectedRevision: b.revision }).revision, null);
+  assert.equal(direct(reopened, correction, 'a2', 'a').changed, false);
+  assert.equal(reopened.read(a.file).content, old, 'replay after undo cannot apply the correction again');
+  assert.throws(() => direct(reopened, '更正，例会从周四改到周日。', 'a2', 'a'), code('MEMORY_CONFLICT'));
+});
+
+test('project aliases resolve to the same file and an older receipt cannot undo the latest correction', t => {
+  const store = fixture(t);
+  const global = direct(store, '记住，例会是周日。', 'g1');
+  const project = direct(store, '记住，A 项目的例会是周四。', 'a1', 'a');
+  const first = direct(store, '更正，本项目的例会从周四改到周五。', 'a2', 'a');
+  const latest = direct(store, '更正，A 项目的例会从周五改到周六。', 'a3', 'a');
+  assert.equal(first.file, project.file);
+  assert.equal(latest.file, project.file);
+  assert.throws(() => store.undo(first.file, first.undoId), code('MEMORY_UNDO_EXPIRED'));
+  assert.deepEqual(direct(store, '更正，本项目的例会从周四改到周五。', 'a2', 'a'), { changed: false, alreadyApplied: true });
+  assert.equal(store.read(project.file).revision, latest.revision);
+  assert.equal(store.read(global.file).revision, global.revision);
+});
+
+test('single-fact legacy edits require a unique current fact, its scope, and the expected old value', t => {
+  const store = fixture(t);
+  const content = document({ name: '例会周四', description: '周四见', scope: 'project', projectId: 'a', type: 'project' }, '# 会议\n\n- 例会是周四。')
+    .replace('---\n', '---\ntags: [weekly, team]\n');
+  const old = store.write('legacy.md', content);
+  const change = '更正，例会从周四改到周五。';
+  assert.throws(() => direct(store, change, 'wrong-project', 'b'), code('MEMORY_TARGET_MISSING'));
+  assert.throws(() => direct(store, '更正，例会从周一改到周五。', 'stale-value', 'a'), code('MEMORY_CONFLICT'));
+  assert.throws(() => direct(store, change, 'stale-revision', 'a', { expectedRevision: 'missing' }), code('MEMORY_CONFLICT'));
+  store.write('mixed.md', content + '\n- 负责人是小林。');
+  assert.throws(() => direct(store, change, 'ambiguous', 'a'), code('MEMORY_TARGET_AMBIGUOUS'));
+  store.write('mixed.md', document({ scope: 'project', projectId: 'a' }, '负责人是小林。例会是周四。'));
+  assert.throws(() => direct(store, change, 'mixed-line', 'a'), code('MEMORY_TARGET_AMBIGUOUS'));
+  store.remove('mixed.md');
+  const result = direct(store, change, 'success', 'a', { expectedRevision: old.revision });
+  assert.equal(result.file, 'legacy.md');
+  assert.doesNotMatch(store.read(result.file).meta.description, /周四/);
+  assert.doesNotMatch(store.read(result.file).meta.name, /周四/);
+  assert.deepEqual(parseMemoryDocument(store.read(result.file).content).frontmatter.tags, ['weekly', 'team']);
+  store.write(result.file, content + '\n其他编辑');
+  assert.throws(() => store.undo(result.file, result.undoId, { expectedRevision: result.revision }), code('MEMORY_UNDO_EXPIRED'));
+});
+
+test('repeat, no-op and undone requests remain consumed across restart without keeping the user content', t => {
+  let now = Date.now();
+  const store = fixture(t, { now: () => now });
+  const remember = '记住，例会是周四。';
+  const first = direct(store, remember, 'original', 'a');
+  const duplicate = direct(new MemoryStore({ dir: store.dir, now: () => now }), remember, 'original', 'a');
+  assert.equal(duplicate.changed, false);
+  assert.equal(duplicate.undoId, first.undoId);
+  assert.equal(duplicate.revision, first.revision);
+  assert.equal(direct(store, remember, 'noop', 'a').changed, false);
+  store.undo(first.file, first.undoId);
+  now += 24 * 60 * 60 * 1000;
+  const restarted = new MemoryStore({ dir: store.dir, now: () => now });
+  for (const run of ['original', 'noop']) {
+    assert.deepEqual(direct(restarted, remember, run, 'a'), { changed: false, alreadyApplied: true });
+  }
+  assert.deepEqual(restarted.list(), []);
+  assert.doesNotMatch(recoverySnapshot(restarted), /例会|周四/);
+  for (const name of fs.readdirSync(store.recovery.requestsDir)) {
+    assert.match(name, /^[a-f0-9]{64}$/);
+    assert.match(fs.readFileSync(path.join(store.recovery.requestsDir, name), 'utf8'), /^[a-f0-9]{64}$/);
+  }
+});
+
+test('a case-only correction immediately changes the stored identifier', t => {
+  const store = fixture(t);
+  const old = direct(store, '记住，发布分支是Release。', 'r1', 'a');
+  assert.throws(() => direct(store, '更正，发布分支从RELEASE改到next。', 'mismatch', 'a'), code('MEMORY_CONFLICT'));
+  const next = direct(store, '更正，发布分支从Release改到release。', 'r2', 'a');
+  assert.equal(next.changed, true);
+  assert.equal(next.file, old.file);
+  assert.equal(parseMemoryDocument(store.read(next.file).content).body.trim(), '发布分支是release');
+});
+
+test('an interrupted explicit commit restores the old state and permits a safe retry', t => {
+  const store = fixture(t);
+  const remember = '记住，例会是周四。';
+  const write = store.recovery.recordRequest.bind(store.recovery);
+  store.recovery.recordRequest = request => { write(request); throw Error('interrupted'); };
+  assert.throws(() => direct(store, remember, 'r', 'a'), /interrupted/);
+  assert.deepEqual(store.list(), []);
+  assert.deepEqual(fs.readdirSync(store.recovery.requestsDir), []);
+  const restarted = new MemoryStore({ dir: store.dir });
+  assert.equal(direct(restarted, remember, 'r', 'a').changed, true);
+});
+
+test('startup rolls back an incomplete correction and its request receipt together', t => {
+  const store = fixture(t);
+  const original = direct(store, '记住，例会是周四。', 'r1', 'a');
+  const correct = '更正，例会从周四改到周五。';
+  const save = store.recovery._save.bind(store.recovery);
+  store.recovery._save = state => {
+    if (!state.pending) throw Error('commit interrupted');
+    save(state);
+  };
+  store.recovery._rollback = () => { throw Error('process terminated'); };
+  assert.throws(() => direct(store, correct, 'r2', 'a'), /process terminated/);
+  assert.equal(fs.readdirSync(store.recovery.requestsDir).length, 2);
+
+  const restarted = new MemoryStore({ dir: store.dir });
+  assert.equal(restarted.read(original.file).revision, original.revision);
+  assert.equal(fs.readdirSync(store.recovery.requestsDir).length, 1);
+  assert.equal(direct(restarted, correct, 'r2', 'a').changed, true);
 });
 
 test('project filtering applies to both lists and file reads without suppressing global legacy memory', (t) => {
@@ -587,6 +725,41 @@ test('an identical candidate after the original changes tracks its new revision'
   assert.equal(second.meta.supersedesRevision, updated.revision);
 });
 
+test('generated writes, replacement proposals and learning candidates persist plain summary fields and keep the Markdown body', t => {
+  const store = fixture(t);
+  const fact = '提交时只包含已更改的行。';
+  const body = ['# 表格提交规则', '', '调用格式：', '', '```json', '{"rows":[]}', '```', '', fact, ''].join('\r\n');
+  const content = document({ description: '调用格式：', type: 'reference' }, body);
+  const options = { actor: 'model', memoryType: 'reference' };
+  const generated = store.write('new-note.md', content, options);
+  const manualContent = document({ description: '说明：', type: 'reference' }, '原有规则。');
+  const manual = store.write('manual.md', manualContent);
+  assert.equal(store.read(manual.file).content, manualContent);
+  const replacement = store.propose(manual.file, content, options);
+  const learnedNote = learned(store, { name: '表格提交规则', description: '调用格式：', type: 'reference', body },
+    { context: { projectId: 'another-scope' } });
+  for (const entry of [generated, replacement, learnedNote]) {
+    const parsed = parseMemoryDocument(store.read(entry.file).content);
+    assert.equal(parsed.meta.name, '表格提交规则');
+    assert.equal(parsed.meta.description, fact);
+    assert.equal(parsed.body, body);
+  }
+});
+
+test('a write with a derived title still honors matching and ignored opaque facts saved under the old empty title', t => {
+  const store = fixture(t);
+  const body = '# 行更新规则\n\n提交时只包含已更改的行。';
+  const old = store.write('old.md', document({ type: 'reference', scope: 'global', status: 'draft', confidence: 'inferred' }, body));
+  const options = { actor: 'model', memoryType: 'reference' };
+  const repeat = store.write('retry.md', body, options);
+  assert.equal(repeat.file, old.file);
+  assert.equal(repeat.revision, old.revision);
+  store.setStatus(old.file, 'expired');
+  store.archive(old.file);
+  assert.equal(store.write('again.md', body, options).suppressed, 'ignored');
+  assert.equal(fs.existsSync(path.join(store.dir, 'again.md')), false);
+});
+
 test('approval undo restores every linked participant once without creating redo history', (t) => {
   const store = fixture(t);
   const original = store.write('original.md', 'original confirmed fact');
@@ -637,7 +810,7 @@ test('undo checks the action file, token, caller revision and every linked parti
 test('only the latest approval or ignore action can be undone and ordinary edits do not create tokens', (t) => {
   const store = fixture(t);
   const first = learned(store, { file: 'first.md' });
-  const second = learned(store, { file: 'second.md', sources: [source({ conversationId: 'second' })] });
+  const second = learned(store, { file: 'second.md', body: 'Use a separate, unrelated procedure.', sources: [source({ conversationId: 'second' })] });
   const approved = store.setStatus(first.file, 'active');
   const ignored = store.setStatus(second.file, 'expired');
   assert.notEqual(approved.undoId, ignored.undoId);
@@ -698,12 +871,15 @@ test('ordinary model writes cannot forge structured sources or replacement links
   const proposed = store.write(original.file, document({ type: 'feedback', sources: [fake],
     replaces: [{ file: 'unrelated.md', revision: 'f'.repeat(64) }] }, 'Updated rule.'),
   { actor: 'model', context: { sources: [host] } });
-  assert.equal(proposed.meta.sources.some((item) => item.conversationId === 'forged'), false);
-  assert.ok(proposed.meta.sources.some((item) => item.conversationId === source().conversationId));
-  assert.ok(proposed.meta.sources.some((item) => item.conversationId === host.conversationId));
+  const evidence = store.read(proposed.file).meta.sources;
+  assert.equal(evidence.some((item) => item.conversationId === 'forged'), false);
+  assert.ok(evidence.some((item) => item.conversationId === source().conversationId));
+  assert.ok(evidence.some((item) => item.conversationId === host.conversationId));
+  assert.doesNotMatch(JSON.stringify(proposed), /Also check the saved file/);
   assert.deepEqual(proposed.meta.replaces.map((item) => item.file), [original.file]);
   const updated = store.write(proposed.file, document({ type: 'feedback', sources: [fake] }, 'Another draft edit.'), { actor: 'model' });
   assert.deepEqual(updated.meta.sources, proposed.meta.sources);
+  assert.deepEqual(store.read(updated.file).meta.sources, evidence);
   assert.deepEqual(updated.meta.replaces, proposed.meta.replaces);
   const fresh = store.write('fresh.md', document({ type: 'reference', sources: [fake],
     replaces: [{ file: original.file, revision: original.revision }] }, 'Another fact.'), { actor: 'model' });

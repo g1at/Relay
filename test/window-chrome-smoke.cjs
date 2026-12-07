@@ -45,9 +45,11 @@ const page = path.join(output, 'fixture.html');
 fs.writeFileSync(page, `<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8">
 <base href="${pathToFileURL(path.join(repo, 'renderer') + path.sep).href}">
 <link rel="stylesheet" href="window-chrome.css">
+<link rel="stylesheet" href="conversation-references.css">
 <link rel="stylesheet" href="subagent-history.css">
 <style>*{box-sizing:border-box}:root{--bg-panel:#fff;--text:#242424;--text-muted:#777;--text-dim:#555;--border:#e5e5e5}html[data-theme=dark]{--bg-panel:#222;--text:#eee;--text-muted:#aaa;--text-dim:#ccc;--border:#444}html,body{margin:0;width:100%;height:100%;overflow:hidden;font-family:Segoe UI,sans-serif}body{display:flex;flex-direction:column;background:#fafafa}main{flex:1;padding:30px;color:#555;background:var(--bg-panel)}html[data-theme=dark] body{background:#1a1a1a}html[data-theme=dark] main{color:#ddd}${searchStyles}</style>
 </head><body>${header}<main>独立标题栏验证窗口<br>所有操作均为本地界面测试</main>
+<dialog class="ref-dialog ref-picker" id="referenceDialog"><button>引用对话</button></dialog>
 <script>window.chromeClicks=0;document.getElementById('btnToggleSidebar').addEventListener('click',()=>{window.chromeClicks++;});window.addEventListener('error',event=>{window.chromeError=event.message;});</script>
 <div class="search-overlay"><div class="search-box"><div class="search-head"><input class="search-input" placeholder="搜索历史对话…"><button class="search-close" onclick="toggleSearch(false)">×</button></div><div style="padding:30px;text-align:center;color:var(--text-muted)">输入关键词搜索你的历史对话</div></div></div>
 <script src="window-chrome.js"></script><script>function toggleSearch(open){document.querySelector('.search-overlay').classList.toggle('show',open);relayWindowChrome.setSearchOpen(open)}</script><script src="subagent-history.js"></script>
@@ -173,6 +175,18 @@ app.whenReady().then(async () => {
   checks.closingSearchRestoresNativeCaption = themes.at(-1).theme==='dark'&&!themes.at(-1).dimmed&&themes.at(-1).accepted;
   if (!checks.closingSearchRestoresNativeCaption) throw new Error('Search close did not restore native caption');
   await capture('search-closed-dark');
+  for (const theme of ['light', 'dark']) {
+    await evaluate(`document.documentElement.dataset.theme='${theme}';referenceDialog.showModal()`);
+    await waitFor(`document.documentElement.dataset.windowChromeTheme==='${theme}'`);
+    await check(theme + 'ReferenceBackdropStartsBelowCaption', `(()=>{
+      const bar = windowChrome.getBoundingClientRect(), dialog = referenceDialog.getBoundingClientRect();
+      return parseFloat(getComputedStyle(referenceDialog, '::backdrop').top) === bar.bottom
+        && dialog.top >= bar.bottom + 12 && dialog.bottom <= innerHeight - 12;
+    })()`);
+    await delay(100);
+    await checkBacking(theme + 'ReferenceDialogCaption', theme);
+    await evaluate('referenceDialog.close()');
+  }
   await evaluate("document.documentElement.dataset.theme='light'");
   await waitFor("document.documentElement.dataset.windowChromeTheme==='light'");
   await evaluate('relaySubagentHistory.open({convId:"fixture-conversation",runId:"fixture-run"})');

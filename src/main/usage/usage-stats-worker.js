@@ -1,4 +1,5 @@
 'use strict';
+const { hydrateHistoryFile } = require('../app/history-record');
 
 const fs = require('node:fs');
 const fsp = fs.promises;
@@ -91,7 +92,8 @@ async function scanHistory(historyDir, previous = {}) {
       if (old && sameStamp(old.stamp, currentStamp)) next[entry.name] = old;
       else {
         scannedFiles += 1;
-        const summary = summarizeConversation(JSON.parse(await fsp.readFile(file, 'utf8')));
+        const summary = summarizeConversation(await hydrateHistoryFile(file, JSON.parse(await fsp.readFile(file, 'utf8')),
+          { maxBytes: 256 * 1024 * 1024 - stat.size }));
         // A save can replace a history JSON while it is being read. Keep the
         // previous summary until the next pass instead of caching mixed input.
         if (!sameStamp(currentStamp, stamp(await fsp.lstat(file)))) throw new Error('HISTORY_CHANGED');

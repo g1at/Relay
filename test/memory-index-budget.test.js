@@ -3,7 +3,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../src/main/bootstrap.js'), 'utf8');
 const { MEMORY_CONSOLIDATION_PROMPT } = require('../src/main/memory/memory-runtime');
-const { MEMORY_TYPE_GUIDANCE } = require('../src/main/memory/memory-schema');
+const { MEMORY_TYPE_GUIDANCE, MEMORY_FORMAT_GUIDANCE } = require('../src/main/memory/memory-schema');
 const { createMemoryRetriever, redactMemoryText } = require('../src/main/memory/memory-retrieval');
 function fn(name, next) {
   const start = source.indexOf('function ' + name + '('), end = source.indexOf(next, start);
@@ -14,9 +14,9 @@ function harness(entries) {
   const records = entries.map(entry => ({ ...entry, revision: entry.file, meta: { name: entry.title, description: entry.desc, scope: 'global', type: 'reference', status: 'active', confidence: 'user_confirmed', ...entry.meta } }));
   const memoryRetriever = createMemoryRetriever({ store: { list: () => records,
     read: file => { const entry = records.find(item => item.file === file); return { ...entry, content: entry.body || '' }; } } });
-  const ctx = vm.createContext({ Buffer, MEMORY_CONSOLIDATION_PROMPT, MEMORY_TYPE_GUIDANCE, memoryRetriever, redactMemoryText,
+  const ctx = vm.createContext({ Buffer, MEMORY_CONSOLIDATION_PROMPT, MEMORY_TYPE_GUIDANCE, MEMORY_FORMAT_GUIDANCE, memoryRetriever, redactMemoryText,
     MEMORY_INDEX_BUDGET: 8192, MEMORY_INDEX_HEAD: 40,
-    rebuildMemoryIndex: context => { contexts.push(context); return { entries }; },
+    rebuildMemoryIndex: context => { contexts.push(context); return { entries: records }; },
     recordMemoryExposures: files => exposures.push(files),
   });
   vm.runInContext(fn('memoryIndexLine', '// ── 索引由') +
@@ -55,12 +55,16 @@ test('relevance can surface older matching facts while project context is forwar
   assert.equal(contexts.length, 1);
 });
 
-test('generation and maintenance receive explicit content-based type guidance', () => {
+test('generation and maintenance receive the same memory type and format guidance', () => {
   const { build } = harness([]);
   assert.equal(typeof MEMORY_TYPE_GUIDANCE, 'string');
   assert.ok(MEMORY_TYPE_GUIDANCE.length > 0);
   assert.ok(build('full').includes(MEMORY_TYPE_GUIDANCE));
   assert.ok(build('maintenance').includes(MEMORY_TYPE_GUIDANCE));
   assert.ok(!build('read').includes(MEMORY_TYPE_GUIDANCE));
+  assert.match(MEMORY_FORMAT_GUIDANCE, /description/);
+  assert.ok(build('full').includes(MEMORY_FORMAT_GUIDANCE));
+  assert.ok(build('maintenance').includes(MEMORY_FORMAT_GUIDANCE));
+  assert.ok(!build('read').includes(MEMORY_FORMAT_GUIDANCE));
   for (const type of ['user', 'feedback', 'project', 'reference']) assert.ok(MEMORY_TYPE_GUIDANCE.includes(type));
 });

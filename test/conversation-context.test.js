@@ -119,3 +119,39 @@ test('reset ignores stale legacy final and retains only supplementary requests s
   const result = Context.build({ turns: [turn] }, { turnIndex: 1 });
   assert.doesNotMatch(result, /OLD_/); assert.match(result, /current process/); assert.match(result, /current requirement/);
 });
+
+test('rebinding a conversation carries only current-project and global memory turns into the fresh SDK session', () => {
+  const local = (projectId, value) => ({ user: '请记住' + value, assistant: '已记住' + value,
+    supplements: [{ text: value + '-supplement' }], activity: { items: [
+      { type: 'tool', toolName: 'Read', status: 'success', result: value + '-tool' },
+    ] }, memoryInstruction: { owner: 'memory', projectId } });
+  const turns = [local('A', 'A-meeting-Thursday'), local('B', 'B-meeting-Tuesday'), local(null, 'global-format'),
+    {user: '继续整理', assistant: 'ordinary progress'}];
+  for (const projectId of ['A', 'B', null]) {
+    const prompt = Context.build({ projectId, turns });
+    for (const value of ['A-meeting-Thursday', 'B-meeting-Tuesday']) {
+      assert.equal(prompt.includes(value), value[0] === projectId);
+      assert.equal(prompt.includes(value + '-supplement'), value[0] === projectId);
+      assert.equal(prompt.includes(value + '-tool'), value[0] === projectId);
+    }
+    assert.match(prompt, /global-format/);
+    assert.match(prompt, /ordinary progress/);
+  }
+});
+
+test('earlier locator recovery after rebinding excludes only foreign-project memory turns', () => {
+  const link = name => 'https://fixture.invalid/' + name;
+  const turns = ['A', 'B', 'global', 'ordinary'].map(name => ({
+    user: '资料在 ' + link(name), assistant: '收到',
+    ...(name !== 'ordinary' && { memoryInstruction: { owner: 'memory', projectId: name === 'global' ? null : name } }),
+  }));
+  for (let i = 0; i < 18; i++) turns.push({ user: '继续工作', assistant: '过程'.repeat(800) });
+  for (const projectId of ['A', 'B', null]) {
+    const prompt = Context.build({ projectId, turns }, { maxChars: 700 });
+    assert.match(prompt, /较早用户消息提供的资料链接/);
+    assert.equal(prompt.includes(link('A')), projectId === 'A');
+    assert.equal(prompt.includes(link('B')), projectId === 'B');
+    assert.ok(prompt.includes(link('global')));
+    assert.ok(prompt.includes(link('ordinary')));
+  }
+});

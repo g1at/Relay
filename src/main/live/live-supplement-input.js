@@ -1,6 +1,8 @@
 'use strict';
 const ID = /^[0-9a-f][0-9a-f-]{15,63}$/i;
 const { normalize: normalizePresentation } = require('../../../renderer/supplement-timeline');
+const ReferenceContent = require('../../../renderer/reference-content');
+const { referenceManifest } = require('../sdk/conversation-reference-tools');
 // A transport receipt and a durable write are separate facts. Keep failed writes
 // out of serialized user input, and retry at a later boundary or final settlement.
 const pendingUpdates = new WeakMap();
@@ -42,7 +44,9 @@ function normalizeSupplement(value = {}) {
     displayName: String(value.skill.displayName || value.skill.name).slice(0, 200),
   } : null;
   const presentation = normalizePresentation(value.presentation);
+  const references = ReferenceContent.normalize(value.conversationReferences);
   return { id: value.messageId, text, files, skill, ts: new Date().toISOString(), status: 'queued', followUpMode: value.followUpMode || 'steer',
+    ...(references.length ? { conversationReferences: references } : {}),
     ...(presentation ? { presentation } : {}) };
 }
 function supplementPrompt(input, { includeAttachments = true } = {}) {
@@ -58,11 +62,12 @@ function supplementPrompt(input, { includeAttachments = true } = {}) {
       + '结束前核对原任务与全部补充要求是否都已完成；若无法满足，请明确说明原因。';
   if (input.skill) text += `\n\n请调用 Skill 工具加载「${input.skill.callName}」技能并用于这项补充要求。`;
   if (includeAttachments && input.files.length) text += '\n\n用户补充附件（绝对路径；文件用 Read 读取，文件夹用 Glob/Grep 按需查找后读取，不改变当前工作目录）：\n' + input.files.map(file => `- ${file.path}`).join('\n');
-  return text;
+  return ReferenceContent.withReferences(text, input.conversationReferences);
 }
 function sameSupplement(a, b) {
   return a.text === b.text && JSON.stringify(a.files) === JSON.stringify(b.files) && JSON.stringify(a.skill) === JSON.stringify(b.skill)
-    && (a.followUpMode || 'steer') === (b.followUpMode || 'steer');
+    && (a.followUpMode || 'steer') === (b.followUpMode || 'steer')
+    && JSON.stringify(a.conversationReferences || []) === JSON.stringify(b.conversationReferences || []);
 }
 function submitLiveSupplement({ session, jobId, input, persist, emit }) {
   if (!session || session.dead || !session.busy || session.jobId !== jobId || session.turnRouter.interruptRequested) {
@@ -97,9 +102,11 @@ function submitLiveSupplement({ session, jobId, input, persist, emit }) {
     try {
       // 'now' interrupts the CLI; neither Relay follow-up mode uses it.
       // 'next' may join a tool/model boundary; 'later' waits until the turn drains.
+      const manifest = referenceManifest(input.conversationReferences);
       if (!session.child.push(supplementPrompt(input, { includeAttachments: false }), {
         uuid: input.id, priority: input.followUpMode === 'queue' ? 'later' : 'next',
         ...(input.files.length ? { files: input.files } : {}),
+        ...(manifest ? { referenceManifest: manifest } : {}),
       })) throw Error('closed');
     } catch (_) {
       input.status = 'rejected'; session.turnRouter.unregisterSupplement(input.id); publish(input);

@@ -22,6 +22,76 @@ async function waitFor(code) { await evaluate(`new Promise((resolve,reject)=>{co
 async function check(name, code) { step=name;checks[name]=!!await evaluate(code);save();console.log(name+': '+checks[name]);if(!checks[name])throw Error(name); }
 async function capture(name) { await settle(); fs.writeFileSync(path.join(output, name + '.png'), (await win.webContents.capturePage()).toPNG()); }
 async function openFile(name) { await act(`relayWorkspacePanel.open('files');document.querySelector('[data-path="${name}"]').click();`); await waitFor(`document.getElementById('workspacePreviewTitle').textContent===${JSON.stringify(name)}`); await settle(); }
+async function verifyConversationFiles() {
+  const select = id => act(`fileReview.switchTo(${JSON.stringify(id)});`);
+  const tabState = 'relayWorkspacePanel.getState()';
+  await openFile('README.md');
+  await act(`if ($('workspacePreviewBody').classList.contains('is-source')) $('workspacePreviewMode').click();
+    $('workspacePreviewBody').scrollTop=180;fileReview.documentY=$('workspacePreviewBody').scrollTop;
+    fileReview.fileA=${tabState}.activeId;fileReview.savedFiles=${tabState}.tabs.filter(t=>t.path).map(t=>t.id).join();`);
+  await select('html-life-b');
+  await check('SwitchDropsOldPreviewDomAndKeepsFilesPrivate', `!${tabState}.tabs.some(t=>t.path)&&!$('workspacePreviewBody').childElementCount`);
+  await act(`fileReview.files['README.md']=fileReview.files['README.md'].replace('项目文档','刷新后的文档');
+    fileReview.readCount=fileReview.reads.length;`);
+  await select('html-life-a');
+  await waitFor(`$('workspacePreviewBody').querySelector('h1')?.textContent==='刷新后的文档'`);
+  await check('SelectedFileRestoresFreshAtBookmarkAndOtherFilesStayLazy', `
+    ${tabState}.activeId===fileReview.fileA&&${tabState}.tabs.filter(t=>t.path).map(t=>t.id).join()===fileReview.savedFiles
+    &&fileReview.documentY>0&&$('workspacePreviewBody').scrollTop===fileReview.documentY
+    &&fileReview.reads.length===fileReview.readCount+1&&fileReview.reads.at(-1)==='README.md'`);
+  await act(`document.querySelector('[data-tab-id="'+fileReview.fileA+'"] .workspace-tab-close').click();`);
+  await select('html-life-b');
+  await select('html-life-a');
+  await check('ClosedPreviewStaysClosedOnReturn', `!${tabState}.tabs.some(t=>t.id===fileReview.fileA)`);
+
+  await evaluate(`relayWorkspacePanel.openFileLink({href:'C:/Shared/note.md'})`);
+  await select('html-life-b');
+  await act('fileReview.linkDenied=true;');
+  await select('html-life-a');
+  await waitFor(`$('workspacePreviewBody').textContent.includes('当前对话无权读取')`);
+  await check('RevokedLinkNeverDisplaysCachedContents', `
+    !$('workspacePreviewBody').textContent.includes('已授权的内容')&&$('workspacePreviewOpen').disabled
+    &&fileReview.linkReads.at(-1).context.conversationId==='html-life-a'`);
+  await act(`fileReview.linkDenied=false;$('workspacePreviewBody').querySelector('button').click();`);
+  await waitFor(`$('workspacePreviewBody').textContent.includes('已授权的内容')`);
+
+  await act('relayWorkspacePanel.close();');
+  await select('html-life-b');
+  await act('fileReview.readCount=fileReview.linkReads.length;');
+  await select('html-life-a');
+  await check('ClosedPanelRestoresMetadataWithoutReadingFiles', `!${tabState}.open&&fileReview.linkReads.length===fileReview.readCount`);
+  await act('fileReview.holdLink=true;relayWorkspacePanel.open();');
+  await waitFor("typeof fileReview.releaseLink==='function'");
+  await select('html-life-b');
+  await act('fileReview.releaseLink();');
+  await settle();
+  await check('LateRestoreCannotReopenFileInAnotherConversation', `
+    !${tabState}.open&&!${tabState}.tabs.some(t=>t.path)&&!$('workspacePreviewBody').childElementCount`);
+  await select('html-life-a');
+  await waitFor(`$('workspacePreviewBody').textContent.includes('已授权的内容')`);
+
+  await act(`const id=relayWorkspacePanel.getState().tabs.find(t=>t.path==='danger.html').id;
+    fileReview.files['danger.html']='<main style="height:4500px">可滚动的文件</main>';
+    document.querySelector('[data-tab-id="'+id+'"] .workspace-tab').click();`);
+  await waitFor(`!$('workspacePreviewOpen').disabled`);
+  await act(`if ($('workspacePreviewBody').classList.contains('is-source')) $('workspacePreviewMode').click();`);
+  await waitFor(`$('workspacePreviewBody').querySelector('iframe[srcdoc]') && !$('workspacePreviewBody').hasAttribute('aria-busy')`);
+  const htmlFrame = () => win.webContents.mainFrame.frames.find(frame => frame.url === 'about:srcdoc');
+  await htmlFrame().executeJavaScript('window.scrollTo(0,560)');
+  await waitFor('fileReview.htmlScroll===560');
+  await select('html-life-b');
+  await select('html-life-a');
+  await waitFor(`$('workspacePreviewBody').querySelector('iframe[srcdoc]') && !$('workspacePreviewBody').hasAttribute('aria-busy')`);
+  await check('RestoredHtmlKeepsItsSandboxedDocumentPosition', String(await htmlFrame().executeJavaScript('scrollY===560')));
+
+  await select('html-life-b');
+  await act(`fileReview.missingPath='danger.html';`);
+  await select('html-life-a');
+  await waitFor(`$('workspacePreviewBody').textContent.includes('文件已删除')`);
+  await check('DeletedFileHasNoPreviewFromPreviousRead', `!$('workspacePreviewBody').querySelector('iframe')&&$('workspacePreviewCopy').disabled`);
+  await act(`fileReview.context.workingDir='C:/Synthetic/RelayProjects/changed';window.dispatchEvent(new CustomEvent('relay:conversation-changed'));`);
+  await check('ChangedWorkspaceDropsBookmarksForOriginalRoot', `!${tabState}.tabs.some(t=>t.path)`);
+}
 app.whenReady().then(async () => {
   session.defaultSession.webRequest.onBeforeRequest((details, done) => { if (/^https?:/i.test(details.url)) requests.push(details.url); done({ cancel: /^https?:/i.test(details.url) }); });
   const fixture = fs.readFileSync(path.join(root, 'test/ui-api-fixture.js'), 'utf8');
@@ -41,6 +111,19 @@ app.whenReady().then(async () => {
     window.addEventListener('unhandledrejection',e=>fileReview.errors.push(String(e.reason)));
     Object.defineProperty(navigator,'clipboard',{value:{writeText:async value=>{fileReview.copied=value;}}});
     const ws={resolve:async()=>({ok:true,root:'C:/Synthetic/RelayProjects/files'}),list:async()=>({ok:true,entries:[{name:'src',path:'src',type:'directory'},...Object.keys(files).map(name=>({name,path:name,type:'file',size:files[name].length}))]}),read:async({path})=>{fileReview.reads.push(path);return{ok:true,path,content:files[path],binary:path.endsWith('.pdf')};},readLink:async input=>{fileReview.linkReads.push(input);if(input.href==='slow.js')return new Promise(resolve=>{fileReview.releaseAsset=()=>resolve({ok:true,path:'slow.js',content:'parent.postMessage({probe:"html-lifecycle",stage:"late-asset"},"*");'});});return{ok:false,error:'合成资源不存在'};},open:async payload=>{fileReview.opens.push(payload);return{ok:true,target:fileReview.target};},onTerminalEvent:()=>()=>{}};
+    const readAsset=ws.readLink, readTree=ws.read;
+    ws.read=input=>input.path===fileReview.missingPath ? {ok:false,error:'文件已删除'} : readTree(input);
+    window.addEventListener('message',e=>{if(e.data?.type==='relay-html-scroll')fileReview.htmlScroll=e.data.top;});
+    ws.readLink=async input=>{
+      if(input.href!=='C:/Shared/note.md') return readAsset(input);
+      fileReview.linkReads.push(input);
+      if(fileReview.holdLink){fileReview.holdLink=false;await new Promise(resolve=>fileReview.releaseLink=resolve);}
+      return fileReview.linkDenied?{ok:false,error:'当前对话无权读取'}:{ok:true,kind:'file',path:'note.md',absolutePath:input.href,content:'已授权的内容'};
+    };
+    fileReview.switchTo=id=>{
+      fileReview.context={conversationId:id,workingDir:'C:/Synthetic/RelayProjects/'+(id==='html-life-a'?'files':'files-b'),title:'合成会话 '+id};
+      window.dispatchEvent(new CustomEvent('relay:conversation-changed'));
+    };
     window.api=new Proxy(base,{get(target,key){if(key==='workspace')return ws;if(key==='windowChrome')return{overlay:true,initialTheme:'light',setTheme(){}};return target[key];}});
   })();`;
   const page = path.join(output, 'fixture.html');
@@ -120,6 +203,7 @@ app.whenReady().then(async () => {
   await check('DefaultEditorOpensWithoutReadingOrReplacingInternalPreview', "fileReview.opens.at(-1).target==='default'&&fileReview.opens.at(-1).path==='main.ts'&&fileReview.reads.length===fileReview.beforeEditorReads&&$('workspacePreviewTitle').textContent==='settings.json'");
   await act("fileReview.target='relay';document.querySelector('[data-path=\"main.ts\"]').click();"); await waitFor("$('workspacePreviewTitle').textContent==='main.ts'");
   await check('ReturningDefaultToRelayRestoresInternalFilePreview', "fileReview.reads.at(-1)==='main.ts'&&document.querySelector('.workspace-source-code').textContent===fileReview.files['main.ts']");
+  await verifyConversationFiles();
   await check('NoRuntimeErrorsOrConversationSideEffects', `fileReview.errors.length===0&&!uiFixture.calls.includes('runClaude')&&!uiFixture.calls.includes('history.save')&&typeof require==='undefined'`);
   if(requests.length)throw Error('Unexpected source network request');
   step='completed';save();clearTimeout(deadline);win.destroy();app.exit(0);

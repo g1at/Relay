@@ -575,7 +575,7 @@ class ProviderStore {
       const route = state.chatRoutes[tier];
       if (!route) return { tier, configured: false, providerId: null, providerName: '', modelId: '' };
       const profile = state.profiles.find((item) => item.id === route.providerId);
-      const available = !!this.runtimeForProfile(profile, tier, route.modelId);
+      const available = !!this.runtimeForProfile(profile, tier, route.modelId, state);
       return {
         tier,
         configured: true,
@@ -630,7 +630,7 @@ class ProviderStore {
     const key = cleanText(id);
     if (!key) return null;
     const state = this.ensureInitialized();
-    return this.runtimeForProfile(state.profiles.find((profile) => profile.id === key), tier);
+    return this.runtimeForProfile(state.profiles.find((profile) => profile.id === key), tier, '', state);
   }
 
   getChatRuntime(tier) {
@@ -643,7 +643,7 @@ class ProviderStore {
     const route = state && state.chatRoutes && state.chatRoutes[tier];
     if (!route) return null;
     const profile = state.profiles.find((item) => item.id === route.providerId);
-    return this.runtimeForProfile(profile, tier, route.modelId);
+    return this.runtimeForProfile(profile, tier, route.modelId, state);
   }
 
   getConnectionRuntime(id) {
@@ -681,7 +681,7 @@ class ProviderStore {
     };
   }
 
-  runtimeForProfile(profile, tier = '', explicitModelId = '') {
+  runtimeForProfile(profile, tier = '', explicitModelId = '', state = null) {
     const connection = this.connectionRuntimeForProfile(profile);
     if (!connection) return null;
     const selectedTier = MODEL_TIERS.has(tier) && cleanText(explicitModelId, profile.models[tier])
@@ -693,21 +693,48 @@ class ProviderStore {
     if (!modelId) return null;
     const env = {
       ...connection.env,
-      // 一条 SDK Query 只能携带一个服务商连接。缺失档位全部回落到本路由模型，
-      // 防止 Claude Code 内部子任务因别名未映射而意外访问其它默认上游。
+      // Unassigned profile fields must not become implicit SDK routes. The SDK
+      // transport receives the complete auxiliary connection separately below.
       ANTHROPIC_MODEL: modelId,
-      ANTHROPIC_DEFAULT_OPUS_MODEL: profile.models.opus || modelId,
-      ANTHROPIC_DEFAULT_SONNET_MODEL: profile.models.sonnet || modelId,
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: profile.models.haiku || modelId,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: modelId,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: modelId,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: modelId,
     };
+    const auxiliaryRoute = state?.chatRoutes?.haiku;
+    const auxiliaryModelId = cleanText(auxiliaryRoute?.modelId);
+    const auxiliaryConnection = auxiliaryModelId
+      ? this.connectionRuntimeForProfile(state.profiles.find(item => item.id === auxiliaryRoute.providerId)) : null;
+    // Resolve from this snapshot without recursively building another chat
+    // runtime. An unavailable fast route falls back to the current connection.
+    const auxiliaryRuntime = {
+      id: auxiliaryConnection?.id || connection.id,
+      revision: auxiliaryConnection?.revision ?? connection.revision,
+      modelId: auxiliaryConnection ? auxiliaryModelId : modelId,
+      env: { ...(auxiliaryConnection || connection).env },
+    };
+    // Only assigned chat routes use this connection. Profile defaults can still
+    // name models that belong to an unassigned tier or another provider.
+    const selectable = new Set();
+    for (const chatTier of MODEL_TIER_IDS) {
+      const route = state?.chatRoutes?.[chatTier];
+      if (route?.providerId === profile.id && route.modelId) selectable.add(route.modelId);
+    }
+    const selectableModelIds = [...selectable].sort();
+    const auxiliaryFollowsPrimary = !auxiliaryConnection;
+    const modelRoutingRevision = JSON.stringify([auxiliaryRuntime.id, auxiliaryRuntime.revision,
+      auxiliaryFollowsPrimary ? null : auxiliaryRuntime.modelId, selectableModelIds]);
     return {
       ...connection,
       tier: selectedTier,
       modelId,
       routeId: chatRouteId(profile.id, selectedTier),
-      routeRevision: `${profile.id}:${profile.revision}:${selectedTier}:${modelId}`,
+      routeRevision: JSON.stringify([profile.id, profile.revision, selectedTier, modelId, modelRoutingRevision]),
+      modelRoutingRevision,
+      selectableModelIds,
+      auxiliaryFollowsPrimary,
       defaultModel: selectedTier,
       env,
+      auxiliaryRuntime,
     };
   }
 

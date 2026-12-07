@@ -1,4 +1,6 @@
 'use strict';
+const { hydrateHistoryFile } = require('./history-record');
+const { nativePath } = require('./paths');
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -12,20 +14,6 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'NotebookEdit', 'MultiEdit']);
 const missing = error => ['ENOENT', 'ENOTDIR'].includes(error?.code);
-
-// Only the drive mount has a portable mapping. Do not guess a Linux distro for
-// /home paths when running on Windows, or a Windows share when running on Linux.
-function nativePath(value) {
-  if (typeof value !== 'string' || !value || value.includes('\0')) return null;
-  const mounted = /^\/mnt\/([a-z])(?:\/|$)/i.exec(value);
-  const drive = /^([a-z]):[\\/]/i.exec(value);
-  if (process.platform === 'win32') {
-    if (mounted) return path.win32.resolve(mounted[1] + ':\\' + value.slice(mounted[0].length).replace(/\//g, '\\'));
-    return path.win32.isAbsolute(value) && (drive || /^(?:\\\\|\/\/)/.test(value)) ? path.win32.resolve(value) : null;
-  }
-  if (drive) return path.posix.resolve('/mnt/' + drive[1].toLowerCase(), value.slice(3).replace(/\\/g, '/'));
-  return path.posix.isAbsolute(value) && !value.startsWith('//') ? path.posix.resolve(value) : null;
-}
 
 async function listOutputLibrary({ locations = [], historyDir, projectsDir, typeOf = () => 'other', limits = {} } = {}) {
   const cap = Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([key, value]) => [key,
@@ -207,7 +195,10 @@ async function listOutputLibrary({ locations = [], historyDir, projectsDir, type
       const text = await boundedRead(candidate);
       if (text === null) continue;
       let conversation;
-      try { conversation = JSON.parse(text); }
+      try { conversation = await hydrateHistoryFile(candidate.path, JSON.parse(text), {
+        maxBytes: Math.min(cap.maxFileBytes - Buffer.byteLength(text), cap.maxReadBytes - counts.bytes),
+        readFile: part => boundedRead({ path: part }),
+      }); }
       catch (_) { warn('INVALID_HISTORY', candidate.path); continue; }
       const location = byConversation.get(candidate.conversationId);
       const cwd = location?.cwd || (typeof conversation?.workingDir === 'string' ? conversation.workingDir : conversation?.workingDir?.path);

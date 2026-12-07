@@ -108,9 +108,11 @@ test('only a host-observed root lost-session failure authorizes one retry of the
   host.observe('second', { type: 'stderr', data: 'No conversation found with session ID fixture' });
   host.observe('second', { type: 'job-done', exitCode: 1, parentToolUseId: 'child' });
   assert.throws(() => host.resolve(retry), { code: 'INVALID_TASK_CONTINUITY' });
-  host.observe('second', { type: 'job-done', exitCode: 1 });
+  const receipt = { owner: 'memory', file: 'meeting.md', undoId: 'original' };
+  host.observe('second', { type: 'job-done', exitCode: 1, memoryInstruction: receipt });
   assert.throws(() => host.resolve({ ...retry, conversationId: 'other' }), { code: 'INVALID_TASK_CONTINUITY' });
   const result = host.resolve(retry);
+  assert.deepEqual(result.retryReceipt, receipt);
   assert.deepEqual(result.taskRun, original.taskRun);
   assert.equal(new TaskClock({ taskRun: result.taskRun, now: () => 167000 }).finish().relay_task_duration_ms, 103000);
   assert.throws(() => host.resolve({ ...retry, runId: 'again' }), { code: 'INVALID_TASK_CONTINUITY' });

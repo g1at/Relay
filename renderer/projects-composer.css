@@ -80,6 +80,7 @@
 .composer-add-menu[data-compact="true"] .project-picker-footer{grid-column:1/-1;grid-row:3;display:flex;gap:4px;min-width:0;margin:0;padding:1px 0 0}
 .composer-add-menu[data-compact="true"] .project-picker-footer .composer-menu-item{flex:1;min-width:0;width:50%;min-height:32px;height:32px;padding:5px 8px}
 .composer-add-menu[data-variant="composer-add"] .composer-menu-item{min-height:36px;padding:8px 10px}
+.composer-add-menu[data-tight-actions="true"] .composer-add-home > .composer-menu-item{min-height:29px;padding-block:4px}
 .composer-add-menu[data-variant="composer-add"] .composer-menu-label{flex-direction:row;align-items:baseline;gap:12px;overflow:hidden}
 .composer-add-menu[data-variant="composer-add"] .composer-menu-label>span{flex:0 1 auto;max-width:48%;font-weight:450}
 .composer-add-menu[data-variant="composer-add"] .composer-menu-label small{flex:1;min-width:0;font-size:11.5px;line-height:1.5;text-overflow:clip}
