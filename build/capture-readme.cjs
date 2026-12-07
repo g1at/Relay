@@ -46,22 +46,67 @@ function installWebsiteData() {
   localStorage.setItem('relay.sidebar.layout.v2',JSON.stringify({version:2,width:208,collapsed:false}));
   localStorage.setItem('relay.workspace-file-layout.v1',JSON.stringify({version:1,width:180,collapsed:true}));
   const base=window.api;
-  const report = '# 把想法，推进到下一步\n\n项目启动 · 第 1 周\n\n我们整理了访谈、需求与参考资料，形成一份可以直接开始执行的工作计划。\n\n## 本周聚焦\n\n| 方向 | 下一步行动 | 交付物 |\n| --- | --- | --- |\n| 用户体验 | 梳理关键使用路径 | 体验流程图 |\n| 产品设计 | 确认首页信息结构 | 页面原型 |\n| 项目协作 | 对齐里程碑与分工 | 行动清单 |\n\n## 已整理的资料\n\n- **用户访谈**：归纳 3 个最常见的使用场景\n- **需求笔记**：合并重复条目，保留关键背景\n- **参考案例**：为每个方向补充可追溯的来源\n\n## 接下来\n\n1. 确认本周优先级与交付边界\n2. 根据已对齐的方案生成第一版原型\n3. 收集反馈，更新项目记录\n\n> 让每一次讨论，都成为下一步工作的起点。\n';
-  const files={'项目计划.md':report,'访谈要点.md':'# 访谈要点\n\n合成演示资料。','行动清单.md':'# 行动清单\n\n- 确认优先级\n- 准备首版原型','设计简报.md':'# 设计简报\n\n清晰、专注、连续。'};
-  const items=[
-    {file:'writing-preferences.md',name:'我的写作偏好',description:'先说结论，再给依据；内容清楚，表达简洁。',type:'user',scope:'global',status:'active'},
-    {file:'collaboration-habits.md',name:'我的协作习惯',description:'保留关键决策、交付标准与下一步行动。',type:'user',scope:'global',status:'active'},
-    {file:'weekly-review.md',name:'每周复盘的固定结构',description:'本周进展、遇到的问题、下周计划。',type:'reference',scope:'global',status:'active'},
-    {file:'research-method.md',name:'资料整理与引用习惯',description:'原始资料保留来源，事实与推断分别标注。',type:'reference',scope:'global',status:'active'}
+  const project = { id: 'demo-reading', name: '阅读活动', path: 'C:/Relay-Demo/阅读活动' };
+  const report = `# 周末阅读活动筹备清单
+
+周六下午在社区阅览室举办。读者可自带一本书参加交换，每场限 24 人。
+
+## 当天安排
+
+| 时间 | 环节 | 准备事项 |
+| --- | --- | --- |
+| 13:45 | 签到换书 | 打印名单，准备书签 |
+| 14:00 | 分组共读 | 摆好四组桌椅 |
+| 14:40 | 读者分享 | 每组推荐一本书 |
+
+## 周五前确认
+
+- **报名**：周五 18:00 截止，请志愿者导出最终名单。
+- **分组**：每组 6 人，现场保留一个安静阅读区。
+- **书单**：在入口张贴推荐书目，方便第一次参加的读者选择。
+
+## 待确认
+
+阅览室投影仪是否可用？如果不方便投影，就把分享问题印在每组桌卡上。
+`;
+  const files = {
+    '筹备清单.md': report,
+    '读者访谈.md': '# 读者访谈\n\n第一次参加的读者希望提前收到活动书单。',
+    '推荐书单.md': '# 推荐书单\n\n每组在分享环节推荐一本书。',
+  };
+  const items = [
+    { file: 'weekly-review.md', name: '周报格式', description: '先写本周决定，再列负责人和下周行动。', type: 'user', scope: 'global' },
+    { file: 'event-notice.md', name: '活动通知要包含什么', description: '写明时间、地点、报名截止时间，以及是否需要自带书籍。', type: 'reference', scope: 'project', projectId: project.id },
+    { file: 'group-size.md', name: '现场分组人数', description: '每组最多 6 人，给第一次参加的读者留一个安静阅读区。', type: 'project', scope: 'project', projectId: project.id },
+    { file: 'meeting-notes.md', name: '会议记录习惯', description: '待确认的问题单独列出，保留讨论过的备选方案。', type: 'user', scope: 'global' },
   ];
-  const memoryText='# 我的写作偏好\n\n把注意力留给内容，让表达自然、清楚。\n\n## 先讲重点\n\n开头直接说明结论和建议，再补充必要的背景与依据。\n\n## 保持可执行\n\n- 每个建议都对应一个具体的下一步\n- 比较方案时，说明适用条件和取舍\n- 文档交付时，保留来源和行动清单\n\n## 使用熟悉的语言\n\n以中文为主，语气自然。减少重复和空泛的修饰，技术细节只保留帮助理解的部分。\n\n> 随着协作继续，把确认过的偏好留在这里。';
-  const overrides={
-    projects:{list:async()=>({ok:true,projects:[{id:'demo-product',name:'项目空间',path:'C:/Relay-Demo/项目空间'}],workspace:'C:/Relay-Demo'})},
-    workspace:{resolve:async()=>({ok:true,root:'C:/Relay-Demo/项目空间'}),list:async()=>({ok:true,entries:Object.keys(files).map(name=>({name,path:name,type:'file',size:files[name].length}))}),read:async({path})=>({ok:true,path,content:files[path]}),readLink:async()=>({ok:true,kind:'file',absolutePath:'C:/Relay-Demo/项目空间/项目计划.md',content:report}),onTerminalEvent:()=>()=>{}},
-    memory:{list:async()=>({ok:true,items:items.map(x=>({...x,revision:'1'}))}),read:async file=>({ok:true,content:file==='writing-preferences.md'?memoryText:'# '+items.find(x=>x.file===file)?.name+'\n\n合成演示内容。',revision:'1'}),archived:async()=>({ok:true,items:[]}),history:async()=>({ok:true,items:[]})}
+  const overrides = {
+    projects: { list: async () => ({ ok: true, projects: [project], workspace: 'C:/Relay-Demo' }) },
+    workspace: {
+      resolve: async () => ({ ok: true, root: project.path }),
+      list: async () => ({ ok: true, entries: Object.entries(files).map(([name, content]) => ({
+        name, path: name, type: 'file', size: new TextEncoder().encode(content).length,
+      })) }),
+      read: async ({ path }) => ({ ok: true, path, content: files[path] }),
+      readLink: async () => ({ ok: true, kind: 'file', absolutePath: project.path + '/筹备清单.md', content: report }),
+      onTerminalEvent: () => () => {},
+    },
+    settings: {
+      ...base.settings,
+      read: async () => {
+        const settings = await base.settings.read();
+        return { ...settings, app: { ...settings.app, relayInstructions: '请用中文。汇总活动资料时，保留来源和需要我确认的问题。' } };
+      },
+    },
+    memory: {
+      list: async () => ({ ok: true, items: items.map(item => ({ ...item, revision: '1', status: 'active' })) }),
+      archived: async () => ({ ok: true, items: [
+        { file: 'past-venue.md', archiveId: 'archived-venue', meta: { name: '上期活动场地', scope: 'project', projectId: project.id } },
+      ] }),
+    },
   };
   window.api=new Proxy(base,{get(target,key){return overrides[key]||target[key]}});
-  window.websiteSynthetic={files,memory:items,allDataSynthetic:true};
+  window.websiteSynthetic={project,files,memory:items,allDataSynthetic:true};
 }
 app.whenReady().then(async()=>{
   session.defaultSession.webRequest.onBeforeRequest((details,done)=>{if(/^https?:/i.test(details.url))requests.push(details.url);done({cancel:/^https?:/i.test(details.url)});});
@@ -74,12 +119,18 @@ app.whenReady().then(async()=>{
   win.webContents.setZoomFactor(1.25);
   await waitFor('providerRoutingLoaded&&!restoringActiveRuns&&!!relayWorkspacePanel');
   await evaluate(`(async()=>{
-    const conv={projectId:'demo-product',id:'website-demo',title:'一起推进新的项目',mode:'plain',model:'opus',memoryMode:'read',workingDir:{path:'C:/Relay-Demo/项目空间',name:'项目空间'},createdAt:'2026-09-21T01:00:00Z',updatedAt:'2026-09-21T01:00:00Z',turns:[{user:'把这些资料整理成项目计划，帮我理清下一步。',assistant:'已整理好项目计划，放在右侧工作区。\\n\\n我将访谈、需求和参考资料归纳成了三个方向：\\n\\n- **用户体验**：找到关键使用路径\\n- **产品设计**：明确第一版的重点\\n- **项目协作**：把讨论转成行动清单\\n\\n每个方向都标出了下一步与交付物。你可以直接查看文档，继续补充想法。',status:'complete'}]};
+    const {project} = websiteSynthetic;
+    const conv = { id: 'reading-plan', projectId: project.id, title: '周末阅读活动筹备', mode: 'plain', model: 'opus',
+      memoryMode: 'read', workingDir: {path: project.path, name: project.name}, turns: [{
+        user: '把读者访谈和推荐书单整理成周六的活动清单，待确认的事情也标出来。',
+        assistant: '已整理好《筹备清单》，右侧可以查看当天的安排。\\n\\n- **报名**：按 24 人准备，周五 18:00 收齐名单。\\n- **分组**：安排四组，每组六人。\\n- **分享**：每组推荐一本书，提前准备桌卡。\\n\\n还要确认阅览室能否使用投影仪。我把纸质桌卡作为备选方案写进了清单。',
+        status: 'complete',
+      }] };
     await api.history.save(conv);await loadConversation(conv.id);
-    inputEl.value='接下来，帮我展开第一版的设计简报';inputEl.dispatchEvent(new Event('input',{bubbles:true}));
-    await relayWorkspacePanel.openFileLink({href:'C:/Relay-Demo/项目空间/项目计划.md'});
+    inputEl.value='把报名截止时间和自带书籍的要求写进通知。';inputEl.dispatchEvent(new Event('input',{bubbles:true}));
+    await relayWorkspacePanel.openFileLink({href:project.path+'/筹备清单.md'});
   })()`);
-  await waitFor("!!document.querySelector('#workspacePreviewBody h1')");
+  await waitFor("document.querySelector('#workspacePreviewBody h1')?.textContent === '周末阅读活动筹备清单'");
   if ((await evaluate('relayWorkspacePanel.getState().tabs.length')) !== 1) throw new Error('Expected one document tab');
   await capture('workspace-light');
   await evaluate("applyThemeToDOM('dark')");
@@ -88,6 +139,7 @@ app.whenReady().then(async()=>{
   await evaluate("applyThemeToDOM('light')");
   await evaluate("relayWorkspacePanel.close();openSettings('memory')");
   await waitFor("document.querySelectorAll('#memorySection .dp-item').length===4");
+  await waitFor("document.querySelector('[data-memory-tab=trash] .mem-count')?.textContent === '1' && !!document.querySelector('.mem-footer-actions [data-memory-maintenance]')");
   await capture('memory');
   await evaluate("document.getElementById('btnPlugins').click()");
   await waitFor("document.querySelectorAll('#skillSection > [data-list] > .dp-item:not(.skill-list-skeleton)').length===6");
@@ -95,7 +147,8 @@ app.whenReady().then(async()=>{
   const evidence=await evaluate('({errors:uiFixture.errors,synthetic:websiteSynthetic.allDataSynthetic,fixtureCalls:uiFixture.calls,hasNode:typeof require!=="undefined",hasProcess:typeof process!=="undefined",settingsWrites:workspaceFixture.settingsWrites,pluginWrites:pluginsFixture.writes})');
   const miniSeed=`(()=>{
     localStorage.clear();const base=api;
-    const snapshot={running:false,pinned:true,brand:{name:'Relay',theme:'light'},conversation:{id:'website-quick',model:'sonnet',turns:[{user:'把这个想法整理成一段简洁的项目介绍。',assistant:'让零散的想法，变成可以开始的工作。\\n\\n我们希望让团队在同一个项目里整理资料、对齐决策，并持续推进下一步。\\n\\n**第一步**：明确目标，列出本周最重要的三项行动。',status:'complete'}]}};
+    const snapshot={running:false,pinned:true,brand:{name:'Relay',theme:'light'},conversation:{id:'reading-notice',model:'sonnet',
+      turns:[{user:'帮我写一段周末阅读活动的报名提醒，发在读者群里。',assistant:'**周六共读，报名到周五 18:00 截止。**\\n\\n周六 13:45 起在社区阅览室签到，14:00 开始分组共读。欢迎带一本喜欢的书来交换。\\n\\n本场共 24 个名额。想参加的读者请在群里接龙，方便我们提前分组。',status:'complete'}]}};
     window.api=new Proxy(base,{get(target,key){
       if(key==='mini')return{state:async()=>snapshot,brand:async()=>snapshot.brand,onState:()=>()=>{},onFocus:()=>()=>{},resize:async()=>({ok:true})};
       if(key==='providers')return new Proxy(target.providers,{get(original,method){return method==='list'?async()=>({ok:true,routes:uiFixture.routes}):original[method];}});
@@ -107,7 +160,7 @@ app.whenReady().then(async()=>{
   const oldWin=win;win=new BrowserWindow({width:800,height:780,frame:false,show:false,transparent:true,webPreferences:{nodeIntegration:false,contextIsolation:true,sandbox:true,backgroundThrottling:false}});oldWin.destroy();
   await win.loadFile(miniFile);win.webContents.setZoomFactor(1.5);
   await waitFor("!!document.querySelector('.mini-answer:not([hidden])')");
-  await evaluate("document.getElementById('miniInput').value='再给我一个更精简的版本';document.getElementById('miniInput').dispatchEvent(new Event('input',{bubbles:true}))");
+  await evaluate("document.getElementById('miniInput').value='压缩成一条不超过 80 字的群公告';document.getElementById('miniInput').dispatchEvent(new Event('input',{bubbles:true}))");
   await capture('quick-chat');
   const miniErrors = await evaluate('uiFixture.errors');
   if (miniErrors.length) throw new Error(JSON.stringify(miniErrors));

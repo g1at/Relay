@@ -1,31 +1,25 @@
-# README 界面素材
+# README 界面截图
 
-这些图片使用 **Relay 3.0.1 当前源码的真实 renderer** 渲染，内容全部为合成演示数据。它们展示产品界面，不代表真实模型执行、真实用户项目或安装即自带的技能。
+以下图片采自 Relay 3.2.0 的 Windows Electron 界面。演示项目是一场虚构的周末阅读活动。会话、记忆、技能和存储统计均使用合成数据。
 
-| 文件 | 内容 | 尺寸 |
+| 截图 | 展示内容 | 像素尺寸 |
 | --- | --- | --- |
-| [workspace-light.png](workspace-light.png) | 浅色主题下的项目对话与 Markdown 文件预览 | 1680 × 1050 |
-| [workspace-dark.png](workspace-dark.png) | 同一工作区的深色主题 | 1680 × 1050 |
-| [skills.png](skills.png) | 插件页面与六项演示技能 | 1680 × 1050 |
-| [memory.png](memory.png) | 个性化说明、记忆与维护选项 | 1680 × 1050 |
-| [quick-chat.png](quick-chat.png) | 浮动快捷对话窗口 | 800 × 780 |
+| [浅色工作区](workspace-light.png) · [深色工作区](workspace-dark.png) | 在对话旁预览 Markdown 格式的活动筹备清单 | 1680 × 1050 |
+| [引用对话](conversation-reference.png) | 从六轮读者访谈中选取第 1、3 轮 | 1680 × 1050 |
+| [设备存储](storage.png) | 存储概览、按用途排列的占用和单独列出的项目成果 | 1680 × 1050 |
+| [记忆](memory.png) | 全局偏好、项目记忆、回收站和整理入口 | 1680 × 1050 |
+| [技能](skills.png) | 在插件页查找或导入技能，卡片中展示六个示例技能 | 1680 × 1050 |
+| [快捷对话](quick-chat.png) | 在桌面小窗中起草活动报名提醒 | 800 × 780 |
 
-Logo 直接引用应用的 `renderer/logo.svg` 与 `renderer/logo-dark.svg`。截图中的 `C:/Relay-Demo/` 是虚构路径；未包含真实账户、凭据或业务数据。
+## 重新采集
 
-## 重新生成
-
-在已安装依赖的 Windows 开发环境中运行：
+在已安装项目依赖的 Windows 环境中，从仓库根目录运行下列命令。两份脚本都加载仓库的实际界面，在独立的 Electron 配置目录中注入内存测试数据，并阻止远程网络请求。
 
 ```powershell
 .\node_modules\.bin\electron.cmd build/capture-readme.cjs
+.\node_modules\.bin\electron.cmd build/capture-readme-reference-storage.cjs
 ```
 
-[生成脚本](../../build/capture-readme.cjs) 加载真实界面和仓库内的内存 API fixture，不加载 Relay 主进程或 preload。它使用独立的 `.codex-tmp/readme-capture/isolated-profile/`，阻止 HTTP(S) 请求，也不访问服务商或个人配置。
+[工作区、记忆、技能与小窗的采集脚本](../../build/capture-readme.cjs) 将图片写入 `.codex-tmp/readme-capture/`。[引用对话与设备存储的采集脚本](../../build/capture-readme-reference-storage.cjs) 写入 `.codex-tmp/readme-reference-storage/`。两个目录各有一份 `capture-evidence.json`，记录版本、采集时间、界面错误、网络请求和图片哈希。
 
-输出位于 `.codex-tmp/readme-capture/`。`capture-evidence.json` 记录捕获时间、源码哈希、图片哈希、界面错误与网络拦截结果；临时页面、配置与完整证据不随素材提交。脚本验证单个文档标签、界面无横向溢出、无运行错误和网络请求，不修改生产界面或样式。
-
-重新生成后，请目视检查上表五张图片，再按文件名替换本目录素材并更新 [manifest.json](manifest.json) 的采集信息、字节数和 SHA-256。不要复制失败截图或整个临时配置目录。
-
-## 本次素材
-
-采集日期：2026-09-21。五张图总计小于 650 KiB，使用 Electron `capturePage()` 直接捕获，无后期重绘。截图采用应用字体，字体本身继续适用其独立许可，见 [第三方声明](../../THIRD_PARTY_NOTICES.md)。
+目视检查后，从上述目录复制对应 PNG，按采集结果更新 [manifest.json](manifest.json)，再运行 `node build/check-public-docs.cjs` 核对文档链接与图片哈希。截图使用应用自带的 MiSans 字体，许可见[第三方声明](../../THIRD_PARTY_NOTICES.md)。

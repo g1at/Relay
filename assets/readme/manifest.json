@@ -1,35 +1,64 @@
 {
-  "capturedAt": "2026-09-21T07:28:05.843Z",
-  "appVersion": "3.0.1",
-  "generator": "build/capture-readme.cjs",
+  "appVersion": "3.2.0",
   "data": "Synthetic demonstration data; no model execution",
   "networkRequests": 0,
   "rendererErrors": [],
+  "captures": [
+    {
+      "generator": "build/capture-readme.cjs",
+      "capturedAt": "2026-12-07T07:48:29.259Z",
+      "files": [
+        "workspace-light.png",
+        "workspace-dark.png",
+        "memory.png",
+        "skills.png",
+        "quick-chat.png"
+      ]
+    },
+    {
+      "generator": "build/capture-readme-reference-storage.cjs",
+      "capturedAt": "2026-12-07T07:48:01.344Z",
+      "files": [
+        "conversation-reference.png",
+        "storage.png"
+      ]
+    }
+  ],
   "screenshots": [
     {
       "file": "workspace-light.png",
-      "sha256": "150e4fbb54da45bd61fdaa7df43eaab507e41a6c39de558931ca6f9b71f7d220",
-      "bytes": 173517
+      "sha256": "562ca2c335723a7b355fb663bb96305769554bdd6dd373f486cc411b36ffa15b",
+      "bytes": 168742
     },
     {
       "file": "workspace-dark.png",
-      "sha256": "b27bb431826df9b4c97546b559ee0d1021323f02df0a364200375754017f8892",
-      "bytes": 173009
+      "sha256": "46a27eb5bfa3726069f20758678e30abb5f4a6a455a40b58cf3455d3fd15da8d",
+      "bytes": 168874
     },
     {
       "file": "memory.png",
-      "sha256": "d82e713c4f5f3b75e83d35cae38a39c5152f19ad6bd7279f0e8be3c0956437c7",
-      "bytes": 125546
+      "sha256": "27924fac2c803e81449d5a57902d3e5d261fd18b75798bd0da78a13df4e16e74",
+      "bytes": 109739
     },
     {
       "file": "skills.png",
-      "sha256": "6f1ac1fe244a3b2c7e94861d6eeded097f05384b423284717c84e7e117d6f1b5",
-      "bytes": 105017
+      "sha256": "14d1cdfdfeb1438fedd764439d717c18507ec206d9cfd4be05901bf703c5bd2b",
+      "bytes": 105335
     },
     {
       "file": "quick-chat.png",
-      "sha256": "481377cf885447d74f2519ace0fecada2d6193da2d02ac7f8526cd368b5fd1bd",
-      "bytes": 72768
+      "sha256": "677d56cf7447d803d6617ea7e1e0f589d6eafd6a1afd011dda92c1d8696ea837",
+      "bytes": 88060
+    },
+    {
+      "file": "conversation-reference.png",
+      "sha256": "73f1a4218fe756431c463d531079c26918e26ceffdb125037c74e2e8c0647424",
+      "bytes": 182711
+    },
+    {
+      "file": "storage.png",
+      "sha256": "c4eba0b61f25fd0bf49a7d371ee18433994d3ab910edebb8be0d779ecd9aed17",
+      "bytes": 119885
     }
   ]
 }
