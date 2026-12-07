@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "version": "3.2.0",
+  "tag": "v3.2.0",
+  "platform": "win32",
+  "arch": "x64",
+  "installer": {
+    "name": "Relay-3.2.0-Setup.exe",
+    "url": "https://github.com/g1at/Relay/releases/download/v3.2.0/Relay-3.2.0-Setup.exe",
+    "size": 345623321,
+    "sha256": "8ac5f6f62aef6462d1547245e8abbb8595c0dc94a17470e93b75c288ecbdc319",
+    "closeRunningAppGuard": false
+  }
+}
